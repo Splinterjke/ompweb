@@ -21,7 +21,8 @@ import type { ThinkingModelMeta } from "@/lib/thinking-levels";
 import { isLocalUri } from "@/lib/local-uri";
 import { HostOfflineError, TransportLostError, getOutboxScope, rememberOutboxScope, sendAgentCommand, setSessionAdvisorSpawn } from "@/lib/agent-client";
 import { addToOutbox, dropFromOutbox, newOutboxId, subscribeOutbox, type LocalOutboxEntry } from "@/lib/event-stream";
-import { EMPTY_SERVER_OUTBOX, applyOutboxSnapshot, mergeHeldMessages, type ServerOutbox } from "./useAgentSession-queue";
+import { EMPTY_SERVER_OUTBOX, applyOutboxSnapshot, markOutboxUncertain, mergeHeldMessages, rememberLocalOutbox, rememberOutboxEntries, representOutboxIds, type ServerOutbox } from "./useAgentSession-queue";
+import { readQueueSnapshot } from "@/lib/client-message-ids";
 import type { HostStatus } from "@/lib/hosts/host";
 import type { WorkspaceFileSource } from "@/lib/workspace-types";
 import { newChatDraftKey, remoteHostId } from "@/lib/project-ordering";
@@ -36,7 +37,7 @@ import { toastBtwError, useBtw } from "@/hooks/useBtw";
 import { isUnknownSlashCommand, slashCommandName } from "@/hooks/useAgentSession-commands";
 import { looksLikeRunningTurn } from "@/lib/chat-segments";
 import { createMessageUpdateCoalescer, type MessageUpdateCoalescer } from "@/lib/message-update-coalescer";
-import type { BashResultInfo } from "@/lib/pi-types";
+import type { BashResultInfo, ClientMessageStatus } from "@/lib/pi-types";
 import { getToolNamesForPreset, type ToolPreset } from "@/lib/tool-presets";
 import { getPreferredToolPreset, setPreferredToolPreset } from "@/lib/tool-preset-preference";
 import { expandWebSlashCommand } from "@/lib/web-slash-commands";
@@ -82,6 +83,8 @@ export interface SessionData {
     thinkingLevel: string;
     model: { provider: string; modelId: string } | null;
     todoPhases: TodoPhase[];
+    persistedClientMessageIds?: string[];
+    resolvedClientMessageIds?: string[];
   };
 }
 
@@ -246,14 +249,6 @@ const MAX_HANDLED_EDIT_HISTORY_MARKERS = 64;
 const RUNNING_LOOKUP_RETRIES = 3;
 
 const EMPTY_QUEUE: QueuedMessages = { steering: [], followUp: [] };
-
-/** Parse a queue snapshot from an RPC frame or state; null when absent. */
-function readQueueSnapshot(value: unknown): QueuedMessages | null {
-  if (!value || typeof value !== "object" || !("steering" in value) || !("followUp" in value)) return null;
-  const [steering, followUp] = [value.steering, value.followUp].map((list) =>
-    Array.isArray(list) ? list.filter((item): item is string => typeof item === "string") : []);
-  return { steering, followUp };
-}
 
 /**
  * `lib/rpc-manager.ts` answers a prompt/steer with this when a web shell
@@ -979,13 +974,29 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // and SSE frames can arrive in any order).
   const queueSeqRef = useRef(0);
   const queueAppliedSeqRef = useRef(0);
+  // Bridge reconciliation (#430): a server-confirmed (`nativeSettled`) row is
+  // retired only once this browser has seen the exact message. The revision
+  // counts snapshot replacements; the token fences one concurrent status read
+  // against a newer stream, view or snapshot. Declared before the queue path:
+  // queue chips are representations too, and only reference the outbox refs
+  // when they actually run.
+  const outboxRevisionRef = useRef(0);
+  const handoffReadRef = useRef<{ source: EventSubscription | null; view: number; revision: number; startedAt: number } | null>(null);
+  const reconcileHandoffRef = useRef<() => Promise<void>>(async () => {});
+  const markOutboxRepresented = useCallback((ids: Iterable<string>) => {
+    const next = representOutboxIds(serverOutboxRef.current, ids);
+    if (next === serverOutboxRef.current) return;
+    serverOutboxRef.current = next;
+    setServerOutbox(next);
+  }, []);
   const updateQueuedMessages = useCallback((next: QueuedMessages) => {
+    markOutboxRepresented([...(next.clientMessageIds?.steering ?? []), ...(next.clientMessageIds?.followUp ?? [])].filter((id): id is string => id !== null));
     // Unchanged snapshots keep their identity (the Delete confirmation is
     // bound to the queue object it was opened against).
     if (JSON.stringify(next) === JSON.stringify(queuedMessagesRef.current)) return;
     queuedMessagesRef.current = next;
     setQueuedMessages(next);
-  }, []);
+  }, [markOutboxRepresented]);
   /** Apply a get_state queue snapshot unless a newer snapshot or queue_update was applied. */
   const applyQueueStateSnapshot = useCallback((seq: number, value: unknown) => {
     if (seq <= queueAppliedSeqRef.current) return;
@@ -1214,6 +1225,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     });
   }
   const eventCoalescer = eventCoalescerRef.current;
+
 
   const setToolPresetState = opts.setToolPreset ?? setToolPreset;
 
@@ -1610,6 +1622,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const loadSession = useCallback(async (sid: string, showLoading = false, includeState = false, fenceRunId?: number) => {
     let messagesLoaded = false;
+
     try {
       if (showLoading) setLoading(true);
       if (sessionIdRef.current !== sid) {
@@ -1671,6 +1684,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setEntryIds(d.context.entryIds ?? []);
       setShowPreCompactionHistory(false);
       setTodoPhases(d.context.todoPhases ?? []);
+      // A readable transcript represents its own rows (#430): every saved or
+      // child-resolved client message id is now visibly delivered in this view.
+      markOutboxRepresented([
+        ...d.context.messages.flatMap((message) => (message.role === "user" || message.role === "custom") && message.clientMessageId ? [message.clientMessageId] : []),
+        ...(d.context.persistedClientMessageIds ?? []),
+        ...(d.context.resolvedClientMessageIds ?? []),
+      ]);
       // Reset per-session state before loading the next one so a failed plan
       // fetch can never leak the previous session's plan into this view.
       setPlanInfo(null);
@@ -1707,13 +1727,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           // #403: a host outage answers 503 with the session's held messages
           // in the body — the held bubbles must survive the outage (O2).
           if (stateRes.status === 503) {
-            const body = await stateRes.json().catch(() => ({})) as { outbox?: OutboxEntry[]; outboxScope?: string; outboxSettledIds?: string[] };
+            const body = await stateRes.json().catch(() => ({})) as { outbox?: OutboxEntry[]; outboxScope?: string; outboxSettledIds?: string[]; nativeSettledIds?: string[] };
             if (typeof body.outboxScope === "string") rememberOutboxScope(body.outboxScope);
-            if (Array.isArray(body.outbox)) applyStateOutboxRef.current(sid, body.outbox, body.outboxSettledIds ?? []);
+            if (Array.isArray(body.outbox)) applyStateOutboxRef.current(sid, body.outbox, body.outboxSettledIds ?? [], body.nativeSettledIds ?? []);
           }
           throw new Error(`HTTP ${stateRes.status}`);
         }
-        const agentState = await stateRes.json() as { running: boolean; state?: AgentStateResponse; external?: boolean; exited?: ExitedRpcSession; outbox?: OutboxEntry[]; outboxScope?: string; outboxSettledIds?: string[] };
+        const agentState = await stateRes.json() as { running: boolean; state?: AgentStateResponse; external?: boolean; exited?: ExitedRpcSession; outbox?: OutboxEntry[]; outboxScope?: string; outboxSettledIds?: string[]; nativeSettledIds?: string[] };
         if (!hookAliveRef.current) return null;
         if (sessionIdRef.current !== sid) {
           if (showLoading) setLoading(false);
@@ -1726,7 +1746,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // #403: the outbox answer arrives even when the host is offline (the
         // route's 503 body carries it), so the held bubbles survive an outage.
         if (typeof agentState.outboxScope === "string") rememberOutboxScope(agentState.outboxScope);
-        if (Array.isArray(agentState.outbox)) applyStateOutboxRef.current(sid, agentState.outbox, agentState.outboxSettledIds ?? []);
+        if (Array.isArray(agentState.outbox)) applyStateOutboxRef.current(sid, agentState.outbox, agentState.outboxSettledIds ?? [], agentState.nativeSettledIds ?? []);
 
         const liveState = agentState.state;
         applySkillDiagnosticsSnapshot(skillDiagnosticsRevision, liveState?.skillDiagnostics);
@@ -1780,6 +1800,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const loadContext = useCallback(async (sid: string, leafId: string | null, includePreCompaction = false) => {
     const seq = ++contextRequestSeqRef.current;
+
     try {
       const params = new URLSearchParams({ deferThinking: "1", deferMedia: "1" });
       if (leafId) params.set("leafId", leafId);
@@ -1787,7 +1808,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const url = `/api/sessions/${encodeURIComponent(sid)}/context?${params}`;
       const res = await fetch(url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const d = await res.json() as { context: { messages: AgentMessage[]; entryIds: string[]; todoPhases: TodoPhase[] }; leafId?: string | null };
+      const d = await res.json() as { context: { messages: AgentMessage[]; entryIds: string[]; todoPhases: TodoPhase[]; persistedClientMessageIds?: string[]; resolvedClientMessageIds?: string[] }; leafId?: string | null };
       // Fence like loadSession: drop the response if the session changed or a
       // newer navigate started while this request was in flight.
       if (!hookAliveRef.current || sessionIdRef.current !== sid || contextRequestSeqRef.current !== seq) return;
@@ -1800,14 +1821,94 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setEntryIds(d.context.entryIds ?? []);
       setShowPreCompactionHistory(includePreCompaction);
       setTodoPhases(d.context.todoPhases ?? []);
+      // A readable transcript represents its own rows (#430), exactly like the
+      // mount load — a peer's persisted read can retire a held bubble.
+      markOutboxRepresented([
+        ...d.context.messages.flatMap((message) => (message.role === "user" || message.role === "custom") && message.clientMessageId ? [message.clientMessageId] : []),
+        ...(d.context.persistedClientMessageIds ?? []),
+        ...(d.context.resolvedClientMessageIds ?? []),
+      ]);
     } catch (e) {
       console.error("Failed to load context:", e);
     }
   }, []);
 
+  // Bridge reconciliation (#430): rows the server confirmed as natively
+  // delivered (`nativeSettled`) but this browser has not shown yet are asked
+  // about through any server sharing the session — a peer's child holds the
+  // native truth. Persisted ids are confirmed only by the reloaded transcript
+  // (it represents them); ids the child never saw become uncertain — a
+  // dismissible "Not sent" — instead of holding the bubble forever. While a
+  // branch or pre-compaction view is open the reload would replace that view,
+  // so the read waits for the next live snapshot.
+  const reconcileHandoff = useCallback(async () => {
+    const sid = sessionIdRef.current;
+    if (!sid || !hookAliveRef.current || activeLeafIdRef.current || showPreCompactionHistoryRef.current) return;
+    const current = serverOutboxRef.current;
+    const ids = [...current.nativeSettled].filter((id) =>
+      !current.represented.has(id) && !current.uncertain.has(id) && current.known.get(id)?.sessionId === sid);
+    if (ids.length === 0) return;
+    const token = {
+      source: eventSourceRef.current, view: contextRequestSeqRef.current,
+      revision: outboxRevisionRef.current, startedAt: Date.now(),
+    };
+    const pending = handoffReadRef.current;
+    if (pending && pending.source === token.source && pending.view === token.view && pending.revision === token.revision
+      && token.startedAt - pending.startedAt < 30_000) return;
+    handoffReadRef.current = token;
+    const owned = () => hookAliveRef.current && sessionIdRef.current === sid && handoffReadRef.current === token
+      && eventSourceRef.current === token.source && contextRequestSeqRef.current === token.view
+      && outboxRevisionRef.current === token.revision;
+    // Native has no trace of these (or no child is left to ask, after the
+    // history reload): stop waiting, let the user dismiss.
+    const giveUp = (list: string[]) => {
+      serverOutboxRef.current = markOutboxUncertain(serverOutboxRef.current, list.filter((id) => !serverOutboxRef.current.represented.has(id)));
+      setServerOutbox(serverOutboxRef.current);
+    };
+    try {
+      for (let index = 0; index < ids.length && owned(); index += 32) {
+        const clientMessageIds = ids.slice(index, index + 32).filter((id) => !serverOutboxRef.current.represented.has(id));
+        if (clientMessageIds.length === 0) continue;
+        const requested = new Set(clientMessageIds);
+        const queueRevision = ++queueSeqRef.current;
+        let status: ClientMessageStatus | null;
+        try {
+          status = await sendAgentCommand<ClientMessageStatus>(sid, { type: "get_client_message_status", clientMessageIds });
+        } catch (error) {
+          if ((error as { code?: unknown })?.code !== "handoff_child_unavailable" || !owned()) throw error;
+          // The child ended: only its saved history can still show these messages.
+          await loadContext(sid, null);
+          if (owned()) giveUp(clientMessageIds);
+          return;
+        }
+        if (!owned() || !status) return;
+        // A selective read shares the queue's ordering fence; a rejected
+        // snapshot never represents bridge ids.
+        if (readQueueSnapshot(status.queuedMessages)) applyQueueStateSnapshot(queueRevision, status.queuedMessages);
+        const persisted = (status.persistedClientMessageIds ?? []).filter((id) => requested.has(id));
+        // Only the reloaded transcript can confirm the peer actually read those persisted ids.
+        if (persisted.length > 0) await loadContext(sid, null);
+        if (owned()) giveUp((status.unresolvedClientMessageIds ?? []).filter((id) => requested.has(id)));
+      }
+    } catch {
+      // Missing/failed/older native reads leave the original intent visible
+      // until a later reconciliation.
+    } finally {
+      if (handoffReadRef.current === token) handoffReadRef.current = null;
+    }
+  }, [applyQueueStateSnapshot, loadContext]);
+  reconcileHandoffRef.current = reconcileHandoff;
+  useEffect(() => {
+    if (!session?.id) return;
+    void reconcileHandoff();
+    const timer = setInterval(() => { void reconcileHandoff(); }, 2000);
+    return () => clearInterval(timer);
+  }, [reconcileHandoff, serverOutbox, session?.id]);
+
   const reloadActiveSessionHistory = useCallback((sid: string) => {
     setActiveLeafId(null);
     setShowPreCompactionHistory(false);
+
     eventCoalescer.reset();
     dispatch({ type: "reset" });
     clearLiveToolResults();
@@ -2116,6 +2217,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // omp, so re-register them for every connection, not just the
         // fatal-reconnect path below.
         reconnectActionsRef.current?.(sid);
+        // A fresh stream means a fresh chance to ask about held rows: another
+        // server may have delivered them since the last connection (#430).
+        void reconcileHandoffRef.current();
         eventCoalescer.push(frame as unknown as AgentEvent);
       },
       onEvent: (frame) => {
@@ -2188,11 +2292,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   // The state route's held messages (its answer can arrive before any frame
   // exists, e.g. a cold visit to a session with an undispatched outbox).
-  const applyStateOutboxRef = useRef<(sid: string, entries: OutboxEntry[], settledIds: string[]) => void>(() => {});
-  applyStateOutboxRef.current = (sid, entries, settledIds) => {
+  const applyStateOutboxRef = useRef<(sid: string, entries: OutboxEntry[], settledIds: string[], nativeSettledIds: string[]) => void>(() => {});
+  applyStateOutboxRef.current = (sid, entries, settledIds, nativeSettledIds) => {
     if (!hookAliveRef.current || sessionIdRef.current !== sid) return;
     if (!outboxFrameSeenRef.current) {
-      serverOutboxRef.current = applyOutboxSnapshot(serverOutboxRef.current, entries, settledIds);
+      outboxRevisionRef.current += 1;
+      serverOutboxRef.current = applyOutboxSnapshot(serverOutboxRef.current, entries, settledIds, nativeSettledIds);
       setServerOutbox(serverOutboxRef.current);
     }
     // Held messages open the session channel even without a wrapper: follow
@@ -2207,11 +2312,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   useEffect(() => subscribeOutbox((event) => {
     if ("entries" in event) {
       setLocalOutbox(event.entries);
+      serverOutboxRef.current = rememberLocalOutbox(serverOutboxRef.current, event.entries, sessionIdRef.current);
+      setServerOutbox(serverOutboxRef.current);
       return;
     }
     const { stored } = event;
     const sid = sessionIdRef.current;
     if (stored.sessionId !== sid) return;
+    serverOutboxRef.current = rememberOutboxEntries(serverOutboxRef.current, [stored]);
+    setServerOutbox(serverOutboxRef.current);
     // An add reply may arrive after the frame that removed its already-
     // delivered entry: never resurrect it.
     if (!serverOutboxRef.current.seen.has(stored.id)) {
@@ -2924,7 +3033,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
    *  queue snapshot; resolves to the removed message's images (empty when it
    *  had none or omp does not return them) only when omp confirms the
    *  removal, else false. */
-  const removeQueuedMessage = useCallback(async (text: string, queue: keyof QueuedMessages): Promise<ChatDraftImage[] | false> => {
+  const removeQueuedMessage = useCallback(async (text: string, queue: "steering" | "followUp"): Promise<ChatDraftImage[] | false> => {
     const sid = sessionIdRef.current;
     if (!hookAliveRef.current || !sid || !text) return false;
     if (queuedRemovalRef.current?.sessionId === sid) return false;
@@ -2974,6 +3083,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [addNotice]);
 
   const handleAgentEvent = useCallback((event: AgentEvent) => {
+    // Correlation (#430): a user/custom shell opened with a client id is the
+    // exact message of a held row — the row already IS that message, so the
+    // stream must not open a bubble for it too. The committed copy arrives on
+    // message_end, where the user branch appends it and represents the row.
+    // (Upstream bridges such echoes through a correlated-messages view; this
+    // port keeps the held row itself as the bridge until the copy lands.)
+    if ((event.type === "message_start" || event.type === "message_end") && typeof event.clientMessageId === "string" && event.message) {
+      const message = event.message as AgentMessage;
+      if (event.type === "message_start" && (message.role === "user" || message.role === "custom")) return;
+    }
     switch (event.type) {
       case "session_history_changed": {
         const sid = sessionIdRef.current;
@@ -3006,10 +3125,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // retire this browser's stored copies the server has confirmed.
         if (!Array.isArray(event.entries)) break;
         outboxFrameSeenRef.current = true;
+        outboxRevisionRef.current += 1;
         const next = applyOutboxSnapshot(
           serverOutboxRef.current,
           event.entries as OutboxEntry[],
           Array.isArray(event.settledIds) ? (event.settledIds as string[]) : [],
+          Array.isArray(event.nativeSettledIds) ? (event.nativeSettledIds as string[]) : [],
         );
         serverOutboxRef.current = next;
         setServerOutbox(next);
@@ -3033,6 +3154,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         applyGoal(parseGoalResult(event));
         break;
       case "agent_start":
+
         interruptReplyPendingRef.current = false;
         agentRunningRef.current = true;
         setAgentRunning(true);
@@ -3289,6 +3411,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           // messages. The run's initial prompt also emits one, but handleSend
           // already appended it optimistically. Consume only the still-adjacent
           // optimistic bubble; later same-text queue deliveries must render.
+          // Correlated (#430): omp echoes the exact message its dispatcher
+          // admitted, so this browser's held row for that id is delivered —
+          // the appended copy is its visible form from here on.
+          if (typeof completed.clientMessageId === "string" && completed.clientMessageId) markOutboxRepresented([completed.clientMessageId]);
           const delivered = normalizeToolCalls(completed);
           const deliveredKey = userMessageKey(delivered);
           const optimisticKey = optimisticUserMessageKeyRef.current;
@@ -4810,18 +4936,25 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const heldMessagesRef = useRef(heldMessages);
   heldMessagesRef.current = heldMessages;
+  const localOutboxRef = useRef(localOutbox);
+  localOutboxRef.current = localOutbox;
   const heldDeletionsRef = useRef(new Set<string>());
-  /** Delete of a held bubble: one this browser still holds leaves IndexedDB;
-   * the server's only until dispatched (omp may have it from then on, answered
-   * 409 `outbox_dispatched`). The only editing the outbox allows — nothing
-   * omp may already have can be unsent. */
+  /** Delete of a held bubble: one this browser still holds leaves IndexedDB; the server's only until dispatched (omp
+   * may have it from then on, answered 409 outbox_dispatched). An uncertain bridge is a view of an id the server
+   * settled, so only the browser's own copy of it (the worker still holds it if the server settled the id before the
+   * worker saw its add receipt) leaves IndexedDB, and the row hides once that commits: a reload cannot bring it back. */
   const deleteHeldMessage = useCallback(async (id: string) => {
     const sid = sessionIdRef.current;
     const held = heldMessagesRef.current.find((entry) => entry.id === id);
     if (!sid || !held || held.state === "sending" || held.state === "delivering" || heldDeletionsRef.current.has(id)) return;
     heldDeletionsRef.current.add(id);
     try {
-      if (held.local) await dropFromOutbox(id);
+      if (serverOutboxRef.current.uncertain.has(id)) {
+        if (localOutboxRef.current.some((entry) => entry.id === id)) await dropFromOutbox(id);
+        markOutboxRepresented([id]);
+        setStoredOutbox((entries) => entries.filter((entry) => entry.id !== id));
+        setLocalOutbox((entries) => entries.filter((entry) => entry.id !== id));
+      } else if (held.local) await dropFromOutbox(id);
       else await sendAgentCommand(sid, { type: "outbox_remove", id });
     } catch (e) {
       if (hookAliveRef.current && sessionIdRef.current === sid) {
@@ -4830,7 +4963,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     } finally {
       heldDeletionsRef.current.delete(id);
     }
-  }, [addNotice]);
+  }, [addNotice, markOutboxRepresented]);
 
   const handleAbortCompaction = useCallback(async () => {
     const sid = sessionIdRef.current;

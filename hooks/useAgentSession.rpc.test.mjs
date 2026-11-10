@@ -226,6 +226,7 @@ const world = {
   btwHistory: new Map(), // sid -> BtwRecord[] served by get_btw_history
   // #403 outbox: the worker's IndexedDB ledger, the dispatcher's gates and
   // the last add (shape {op, n, entry}) the fake worker saw.
+  clientMessageStatuses: new Map(), // sid -> explicit native selective-read result, never reconstructed from submitted text
   outbox: [],
   outboxHold: false,
   outboxCommit: null,
@@ -341,6 +342,17 @@ async function fetchStub(url, init = {}) {
     // route answers it for any id, even one it cannot resolve.
     if (body?.type === "outbox_scope") {
       return jsonResponse(200, { success: true, data: { scope: "harness-scope" } });
+    }
+    if (method === "POST" && body?.type === "get_client_message_status") {
+      const data = world.clientMessageStatuses.get(sid);
+      if (!data) return jsonResponse(400, { error: "Unknown command: get_client_message_status", code: "rpc_command_failed" });
+      if (data.status) return jsonResponse(data.status, { error: data.error, code: data.code });
+      assert.ok(Array.isArray(body.clientMessageIds) && body.clientMessageIds.length > 0 && body.clientMessageIds.length <= 32);
+      const requested = new Set(body.clientMessageIds);
+      assert.equal(requested.size, body.clientMessageIds.length, "selective reads contain unique IDs");
+      const selected = { ...data, messages: data.messages.filter((envelope) => requested.has(envelope.clientMessageId)) };
+      for (const key of ["resolvedClientMessageIds", "persistedClientMessageIds", "unresolvedClientMessageIds"]) selected[key] = data[key].filter((id) => requested.has(id));
+      return jsonResponse(200, { success: true, data: selected });
     }
     if (method === "GET") {
       // Faithful to the real route: an id with neither a live wrapper nor an
@@ -473,7 +485,7 @@ function sessionInfo(sid) {
   };
 }
 
-async function mountSession(sid, onAgentEnd, options = {}, strictMode = false) {
+async function mountSession(sid, onAgentEnd, options = {}, strictMode = false, onCommit) {
   const session = sid === null ? null : sessionInfo(sid);
   const { result, unmount } = renderHook(() => useAgentSession({
     session, newSessionCwd: null, ...(onAgentEnd ? { onAgentEnd } : {}), ...options,
@@ -508,6 +520,7 @@ function resetWorld() {
   world.streams.clear();
   world.streamWeb.clear();
   world.btwHistory.clear();
+  world.clientMessageStatuses.clear();
   world.abortRestoreQueue = null;
   world.outbox.length = 0;
   world.outboxHold = false;
@@ -3938,6 +3951,7 @@ test("a running lookup is dropped when the chat's session identity moves meanwhi
 
 
 
+
 // Port of upstream 0b34f526: a stored profile the validator would now reject
 // surfaces its localized reason on a fresh chat, and the draft stays put.
 test("a rejected saved profile is shown on a fresh chat and leaves the draft recoverable", async () => {
@@ -3953,4 +3967,5 @@ test("a rejected saved profile is shown on a fresh chat and leaves the draft rec
   assert.ok(w.latest.notices.some((notice) => notice.type === "error" && notice.message.includes(translate("errors.stored_invalid_profile"))));
   assert.equal(world.calls.some((call) => call.body?.type === "prompt"), false);
 });
+
 

@@ -2,7 +2,7 @@ import { clearExitedRpcSession, getExitedRpcSession, getRpcSession } from "@/lib
 import { apiErrorResponse, opErrorResponse, resolveSessionHostOr404 } from "@/lib/api-utils";
 import { LOCAL_HOST_ID } from "@/lib/hosts/registry";
 import { isExternallyActive, heldSessionsWithLivePendingTurn, EXTERNAL_ACTIVITY_WINDOW_MS } from "@/lib/session-watcher";
-import { outboxEntries, outboxScope, outboxSettledIds } from "@/lib/message-outbox";
+import { outboxScope, outboxSnapshot } from "@/lib/message-outbox";
 
 // An external omp goes quiet while the model is thinking or a long tool runs
 // (no session-file writes). Silence alone must not idle the page: a LIVE
@@ -18,11 +18,13 @@ export async function GET(
 ) {
   const { id } = await params;
   const response = await sessionState(id);
+  const { entries, settledIds, ...settlements } = outboxSnapshot(id);
   return Response.json({
     ...(await response.json() as object),
-    outbox: outboxEntries(id),
+    outbox: entries,
     outboxScope: outboxScope(),
-    outboxSettledIds: outboxSettledIds(id),
+    outboxSettledIds: settledIds,
+    ...settlements,
   }, { status: response.status });
 }
 

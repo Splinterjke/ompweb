@@ -220,11 +220,10 @@ interface Props {
   advisorModel?: { name: string; reasoning: string | null } | null;
   /** Compact the session context from the composer toolbar. */
   onCompact?: () => void;
-  /** Cancel one queued message in omp (Edit/Delete/Steer); resolves to its
-   *  images once omp confirms the removal (empty when it had none or omp
-   *  does not return them), else false, so the UI can gate busy state on it. */
-  onRemoveQueuedMessage?: (text: string, queue: keyof QueuedMessages) => Promise<ChatDraftImage[] | false>;
-  /** Promote a queued follow-up to a steering message in omp. */
+  /** Cancel one pending message in omp before removing it from the queue
+   *  panel; resolves to its images once omp confirms, else false. */
+  onRemoveQueuedMessage?: (text: string, queue: "steering" | "followUp") => Promise<ChatDraftImage[] | false>;
+  /** Promote the first matching native follow-up into steering. */
   onPromoteQueuedToSteer?: (text: string) => void | Promise<void>;
   slashCommands?: SlashCommandInfo[];
   slashCommandsLoading?: boolean;
