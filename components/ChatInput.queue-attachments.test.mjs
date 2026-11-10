@@ -11,7 +11,7 @@ const { cleanup, fireEvent, render, screen, waitFor } = await import("@testing-l
 // assertion is dropped and the picker attaches only an image; and the
 // textarea is driven with fireEvent instead of user.type()/keyboard().
 const { ChatInput } = await import("./ChatInput.tsx");
-const { clearDraft, getDraft } = await import("@/lib/draft-store");
+const { clearDraft, getDraft, setDraft } = await import("@/lib/draft-store");
 
 const KEY = "queue-attachments";
 // 1x1 transparent PNG.
@@ -92,7 +92,7 @@ function typeText(text) {
 async function renderWithAttachments({ queued = true, queueCallbacks = true, ...props } = {}) {
   const calls = [];
   const record = (name) => async (message, ...rest) => {
-    calls.push({ name, message, images: rest.at(-1) });
+    calls.push({ name, message, images: rest[0] });
     const ok = await queued;
     return name === "onSend" ? { status: ok ? "accepted" : "rejected" } : ok;
   };
@@ -292,6 +292,7 @@ test("recovered images past the attachment cap all stay in the composer", async 
 // (and the marker side effect) happens with the attachments riding along.
 test("an idle web command with an attached image goes to the builtin with the image", async () => {
   const calls = [];
+
   const ref = React.createRef();
   render(React.createElement(ChatInput, {
     ref,
@@ -354,3 +355,25 @@ test("an action command with an attached image keeps the raw send", async () => 
   assert.equal(calls[0].name, "onSend", "the attachment must travel with the raw text, not be dropped");
   assertQueuedWithImage(calls[0], "/copy the last reply");
 });
+
+test("a rejected attachment prompt retains its files rather than becoming a shell command on retry", async () => {
+  const file = { name: "notes.txt", mimeType: "text/plain", content: "echo attachment-content", size: 23 };
+  setDraft(KEY, { value: "!!explain this", images: [], files: [file] });
+  let attempts = 0;
+  const submissions = [];
+  render(React.createElement(ChatInput, {
+    draftKey: KEY, isStreaming: false, onAbort() {},
+    onSend: async (...args) => {
+      submissions.push(args);
+      return { status: ++attempts === 1 ? "rejected" : "accepted" };
+    },
+  }));
+  fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+  await waitFor(() => assert.deepEqual(getDraft(KEY), { value: "!!explain this", images: [], files: [file], promptOnly: true }));
+  assert.equal(document.querySelector(".chat-input-shell").hasAttribute("data-shell"), false);
+  fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+  await waitFor(() => assert.equal(submissions.length, 2));
+  assert.equal(submissions[1][0], "!!explain this\n\nAttached file: notes.txt\n```text\necho attachment-content\n```");
+  assert.deepEqual(submissions[1][4], { promptOnly: true });
+});
+

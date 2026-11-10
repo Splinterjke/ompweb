@@ -900,6 +900,7 @@ test("upload ids ride the prompt and follow-up bodies; a files-only prompt is se
   assert.deepEqual(callsTo("POST", "/api/agent/").find((call) => call.body?.type === "follow_up")?.body.uploads, [id]);
 });
 
+
 test("a shell-queued outbox prompt and steer use queue_update without a phantom turn or reply notice", async () => {
   resetWorld();
   primeSession("bash-queue", [userMsg("u0", "q")]);
@@ -2360,7 +2361,7 @@ for (const order of ["identity/history before HTTP", "HTTP before history delive
     assert.equal(w.view.getByRole("textbox"), composer, "ownership relocation preserves the live composer instance");
     assert.equal(w.view.getByRole("textbox").value, "U2-original");
     assert.equal(new URL(window.location.href).searchParams.get("session"), target);
-    assert.deepEqual(getDraft(target), { value: "U2-original", images, files });
+    assert.deepEqual(getDraft(target), { value: "U2-original", images, files, promptOnly: true });
     assert.equal(getDraft(sid), null, "the draft moves rather than remaining on the abandoned branch");
     assert.deepEqual(world.sessions.get(sid), original, "the non-owned source file remains historical");
     assert.equal(native.persistedFiles.get(original.filePath), originalJsonl, "copy-on-write must never append the Edit marker to the source file");
@@ -2560,7 +2561,7 @@ test("relocation at draft capacity preserves every unrelated draft and its attac
   await settle();
   assert.equal(w.view.getByRole("textbox"), composer);
   assert.equal(composer.value, "U2-original");
-  assert.deepEqual(getDraft(target), { ...source, value: "U2-original" });
+  assert.deepEqual(getDraft(target), { ...source, value: "U2-original", promptOnly: true });
   assert.equal(getDraft(sid), null);
   for (const [id, draft] of unrelated) {
     assert.deepEqual(getDraft(id), draft, `relocation must preserve ${id}, including its attachments`);
@@ -3936,6 +3937,7 @@ test("a running lookup is dropped when the chat's session identity moves meanwhi
 });
 
 
+
 // Port of upstream 0b34f526: a stored profile the validator would now reject
 // surfaces its localized reason on a fresh chat, and the draft stays put.
 test("a rejected saved profile is shown on a fresh chat and leaves the draft recoverable", async () => {
@@ -3951,3 +3953,4 @@ test("a rejected saved profile is shown on a fresh chat and leaves the draft rec
   assert.ok(w.latest.notices.some((notice) => notice.type === "error" && notice.message.includes(translate("errors.stored_invalid_profile"))));
   assert.equal(world.calls.some((call) => call.body?.type === "prompt"), false);
 });
+

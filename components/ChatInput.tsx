@@ -3,16 +3,16 @@ import { Tooltip } from "./ui/primitives";
 
 import React, { useRef, useState, useCallback, useEffect, useLayoutEffect, useImperativeHandle, forwardRef, memo, KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
-import { Ban, ChevronDown, ClipboardPaste, Clock3, CornerDownRight, ListChecks, Loader2, Mic, Paperclip, Pause, Play, Plus, Radar, RotateCw, Search, Shrink, Snail, Sparkles, Target, Wrench, X, Zap } from "lucide-react";
- import { ContextDetailPanel } from "./ComposerPanels";
+import { Ban, ChevronDown, ClipboardPaste, Clock3, CornerDownRight, ListChecks, Loader2, Mic, Paperclip, Pause, Play, Plus, Radar, RotateCw, Search, Shrink, Snail, Sparkles, Target, Terminal, Wrench, X, Zap } from "lucide-react";
+import { ContextDetailPanel } from "./ComposerPanels";
 import { SessionInfoButton } from "./SessionInfoPopover";
 import type { ToolPreset } from "@/lib/tool-presets";
 import type { ComposerAccentBg, ContextRingMobilePlacement } from "./AppShell";
- import type { GenerationSpeedInfo, SessionStatsInfo, SlowModeScope, UsageLimitState } from "@/lib/pi-types";
+import type { GenerationSpeedInfo, SessionStatsInfo, SlowModeScope, UsageLimitState } from "@/lib/pi-types";
 import type { SttAfter } from "@/lib/stt";
 import { formatCompactNumber, formatPercent } from "@/lib/format";
 import { getSubmitDuringRunBehavior, isWordCompletionEnabled } from "@/lib/composer-prefs";
-import type { BuiltinSlashCommandResult, CompactResultInfo, PromptSubmissionResult, QueuedMessages, SlashCommandInfo } from "@/hooks/useAgentSession";
+import type { BuiltinSlashCommandResult, CompactResultInfo, PromptSendOptions, PromptSubmissionResult, QueuedMessages, SlashCommandInfo } from "@/hooks/useAgentSession";
 import { useWordPrediction, type PredictWord, type PredictWordFeedback } from "@/hooks/useWordPrediction";
 import { acceptGhost } from "@/lib/word-prediction";
 import { GhostMirror } from "./GhostMirror";
@@ -25,7 +25,7 @@ import { useDictation } from "@/hooks/useDictation";
 import { toastBtwError } from "@/hooks/useBtw";
 import { RecordingDeck } from "./RecordingDeck";
 import { ConfirmDialog } from "@/components/ui/field";
-import { clearDraft, getDraft, mergeRecoveredText, recoverDraft, setDraft, subscribeDraftRecovery, type ChatDraft, type ChatDraftImage } from "@/lib/draft-store";
+import { clearDraft, getDraft, mergeRecoveredText, recoverDraft, requiresPromptMode, setDraft, subscribeDraftRecovery, type ChatDraft, type ChatDraftImage } from "@/lib/draft-store";
 import { WEB_SLASH_COMMANDS, expandWebSlashCommand, extractSlashQuery, buildSlashInsertText, type SlashQueryMatch } from "@/lib/web-slash-commands";
 import { CHAT_COLUMN_GUTTER, CHAT_COLUMN_MAX_WIDTH } from "@/lib/chat-layout";
 import type { AttachedImage, AttachedTextFile } from "./ChatInput-draft-attachments";
@@ -159,9 +159,13 @@ interface ModelOption {
 }
 
 interface Props {
-  /** Only a rejected submission is restored; completed/superseded runs must not be replayed. `uploads`: the ids of
-   *  files sent As file, passed only when there are some. */
-  onSend: (message: string, images?: AttachedImage[], uploads?: string[], uploadProofs?: Record<string, string>) => Promise<PromptSubmissionResult>;
+  /** Without `outbox`, only a rejected submission is restored; completed/superseded runs must not be replayed.
+   *  `uploads`: the ids of files sent As file, passed only when there are some. `options` preserves explicit model-input
+   *  intent when attachments or prefills would otherwise leave a shell-looking string. */
+  onSend: (message: string, images?: AttachedImage[], uploads?: string[], uploadProofs?: Record<string, string>, options?: PromptSendOptions) => Promise<PromptSubmissionResult>;
+  /** Sends go through the message outbox (an existing session): the composer clears once `onSend` (or a queue
+   *  callback) reports the message stored, and keeps it otherwise. */
+  outbox?: boolean;
   /** Ghost-text word completion for the draft (omp `predict_word`); absent = no ghost text. */
   onPredictWord?: PredictWord;
   onPredictWordFeedback?: PredictWordFeedback;
@@ -282,7 +286,7 @@ interface Props {
 
 export interface ChatInputHandle {
   insertText: (text: string) => void;
-  insertIfEmpty: (text: string) => void;
+  insertIfEmpty: (text: string, options?: PromptSendOptions) => void;
   prependText: (text: string) => void;
   /** Retarget pending sends and captured queue recoveries before a confirmed move can render. */
   retargetPendingRecovery: (from: string, to: string) => void;
@@ -751,6 +755,12 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     [locale],
   );
   const [value, setValue] = useState(() => (draftKey ? getDraft(draftKey)?.value ?? "" : ""));
+  const [promptOnly, setPromptOnlyState] = useState(() => Boolean(draftKey && getDraft(draftKey)?.promptOnly));
+  const promptOnlyRef = useRef(promptOnly);
+  const setPromptOnly = useCallback((next: boolean) => {
+    promptOnlyRef.current = next;
+    setPromptOnlyState(next);
+  }, []);
   const [queuedDeleteTarget, setQueuedDeleteTarget] = useState<{
     text: string;
     kind: "follow-up" | "steer";
@@ -770,13 +780,19 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const [attachedUploads, setAttachedUploads] = useState<AttachedUpload[]>(() => (
     draftKey ? draftUploadsToAttachedUploads(getDraft(draftKey)?.uploads) : []
   ));
-
+  useLayoutEffect(() => {
+    if (promptOnly && !value && !attachedImages.length && !attachedTextFiles.length && !attachedUploads.length) {
+      setPromptOnly(false);
+    }
+  }, [promptOnly, value, attachedImages.length, attachedTextFiles.length, attachedUploads.length, setPromptOnly]);
   const [attachError, setAttachError] = useState<string | null>(null);
   /** An informational note about the last batch (images that went As file). */
   const [attachNotice, setAttachNotice] = useState<string | null>(null);
   const trimmedValue = value.trimStart();
-  const bashMode = attachedImages.length === 0 && attachedTextFiles.length === 0 && attachedUploads.length === 0 && trimmedValue.startsWith("!");
+  const bashMode = !promptOnly && attachedImages.length === 0 && attachedTextFiles.length === 0 && attachedUploads.length === 0 && trimmedValue.startsWith("!");
   const bashExcluded = bashMode && trimmedValue.startsWith("!!");
+  // "!" shares output with the model (riskier, root-style warning); "!!" stays local (plain terminal).
+  const shellMode = bashMode ? (bashExcluded ? "local" : "model") : undefined;
   const [slashMenuOpen, setSlashMenuOpen] = useState(false);
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const [atQuery, setAtQuery] = useState<AtQueryMatch | null>(null);
@@ -867,6 +883,20 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   attachedTextFilesRef.current = attachedTextFiles;
   attachedUploadsRef.current = attachedUploads;
   uploadHostIdRef.current = uploadHostId;
+  const captureDraft = useCallback((): ChatDraft => {
+    const uploads = attachedUploadsRef.current;
+    const draft: ChatDraft = {
+      value: valueRef.current,
+      images: attachedImagesRef.current.map(imageToDraftImage),
+      files: attachedTextFilesRef.current.map(textFileToDraftFile),
+      ...(promptOnlyRef.current ? { promptOnly: true } : {}),
+      uploads,
+    };
+    // Establish intent from every live chip before unfinished upload payloads are omitted.
+    if (requiresPromptMode(draft)) draft.promptOnly = true;
+    draft.uploads = attachedUploadsToDraftUploads(uploads);
+    return draft;
+  }, []);
   const insertTextAtCursor = useCallback((text: string) => {
     const ta = textareaRef.current;
     if (!ta) {
@@ -891,7 +921,6 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       ta.style.height = `${Math.min(ta.scrollHeight, 200)}px`;
     });
   }, []);
-
   const {
     isRecording,
     isPaused,
@@ -987,10 +1016,11 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     focus() {
       textareaRef.current?.focus();
     },
-    insertIfEmpty(text: string) {
+    insertIfEmpty(text: string, options?: PromptSendOptions) {
       const ta = textareaRef.current;
       const current = ta ? ta.value : value;
       if (current.trim()) return;
+      if (options?.promptOnly && text.trim()) setPromptOnly(true);
       setValue(text);
       setAtQuery(null);
       setSlashMatch(null);
@@ -1346,6 +1376,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
 
   const clearInput = useCallback(() => {
     setValue("");
+    setPromptOnly(false);
     setAtQuery(null);
     setSlashMatch(null);
     setHistoryMenuOpen(false);
@@ -1365,15 +1396,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
 
   useLayoutEffect(() => {
     if (!draftKey || draftKeyRef.current !== draftKey) return;
-    const draft = {
-      value,
-      images: attachedImages.map(imageToDraftImage),
-      files: attachedTextFiles.map(textFileToDraftFile),
-      uploads: attachedUploadsToDraftUploads(attachedUploads),
-    };
+    const draft = captureDraft();
     persistedDraftRef.current = draft;
     setDraft(draftKey, draft);
-  }, [attachedImages, attachedTextFiles, attachedUploads, draftKey, value]);
+  }, [attachedImages, attachedTextFiles, attachedUploads, draftKey, value, promptOnly, captureDraft]);
 
   useLayoutEffect(() => {
     const previousDraftKey = draftKeyRef.current;
@@ -1388,6 +1414,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       // Add only live deltas to its merged snapshot, not the source twice.
       const source = draftIdentityMove.sourceDraft ?? persistedDraftRef.current;
       const draft = getDraft(draftKey);
+      setPromptOnly(promptOnlyRef.current || Boolean(draft?.promptOnly));
       draftKeyRef.current = draftKey;
       setValue((current) => {
         const transferred = draft?.value ?? "";
@@ -1440,16 +1467,12 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     setQueuedDeleteTarget(null);
 
     if (previousDraftKey) {
-      setDraft(previousDraftKey, {
-        value: valueRef.current,
-        images: attachedImagesRef.current.map(imageToDraftImage),
-        files: attachedTextFilesRef.current.map(textFileToDraftFile),
-        uploads: attachedUploadsToDraftUploads(attachedUploadsRef.current),
-      });
+      setDraft(previousDraftKey, captureDraft());
     }
 
     const draft = draftKey ? getDraft(draftKey) : null;
     draftKeyRef.current = draftKey;
+    setPromptOnly(Boolean(draft?.promptOnly));
     setValue(draft?.value ?? "");
     setAtQuery(null);
     setSlashMatch(null);
@@ -1467,7 +1490,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       for (const upload of prev) if (upload.previewUrl) URL.revokeObjectURL(upload.previewUrl);
       return draftUploadsToAttachedUploads(draft?.uploads);
     });
-  }, [draftKey, draftIdentityMove]);
+  }, [draftKey, draftIdentityMove, setPromptOnly, captureDraft]);
 
   // Recover text returned from a dismissed question-answer dialog or an
   // edited queued message: the recovery payload may target this composer's
@@ -1475,11 +1498,16 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   useLayoutEffect(() => subscribeDraftRecovery((key, recovery) => {
     if (draftKeyRef.current !== key) return;
     const { text } = recovery;
+    if (recovery.promptOnly) setPromptOnly(true);
     // Merge with pending edits rather than replacing them with a store snapshot.
     setValue((current) => mergeRecoveredText(current, recovery));
     const images = recovery.images ?? [];
     if (images.length) {
       setAttachedImages((prev) => [...prev, ...draftImagesToAttachedImages(images)]);
+    }
+    const files = draftFilesToAttachedFiles(recovery.files);
+    if (files.length) {
+      setAttachedTextFiles((prev) => [...prev, ...files]);
     }
     const uploads = draftUploadsToAttachedUploads(recovery.uploads);
     if (uploads.length) {
@@ -1602,8 +1630,11 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     setAttachError(null);
     const key = draftKeyRef.current;
     const images = attachedImages.length ? attachedImages : undefined;
-    const recovery = { text: composedMessage, images: images?.map(imageToDraftImage), ...uploadRecovery(attachedUploads) };
-    const pending = onSend(composedMessage, images, ...uploadArgs(attachedUploads));
+    const recovery = { text: msg, images: images?.map(imageToDraftImage), files: attachedTextFiles.length ? attachedTextFiles.map(textFileToDraftFile) : undefined, ...uploadRecovery(attachedUploads), ...(promptOnlyRef.current ? { promptOnly: true } : {}) };
+    // Preserve explicit prompt intent when attachments would otherwise leave a shell-looking string.
+    const sendTail: [uploads?: string[], proofs?: Record<string, string>, options?: PromptSendOptions] = uploadArgs(attachedUploads);
+    if (attachedTextFiles.length || promptOnlyRef.current) sendTail[2] = { promptOnly: true };
+    const pending = onSend(composedMessage, images, ...sendTail);
     clearInput();
     try {
       const result = await pending;
@@ -1966,7 +1997,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     if (rejectsPendingUploads()) return;
     // `!cmd` runs right away during a run too, as in omp's terminal (upstream
     // #376); it is never queued as text. handleSend's shell branch dispatches it.
-    if (msg.startsWith("!") && !attachedImages.length && !attachedTextFiles.length && !attachedUploads.length) {
+    // A prompt-only draft (attachments restored with prompt intent) is never a shell command.
+    if (!promptOnlyRef.current && msg.startsWith("!") && !attachedImagesRef.current.length && !attachedTextFilesRef.current.length && !attachedUploadsRef.current.length) {
       void handleSend(overrideText);
       return;
     }
@@ -2073,6 +2105,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   // The button follows the same Settings choice as Enter: soft keyboards have no
   // Enter to submit with, so this button is how touch devices steer.
   const primaryActionMode = primaryActionQueuesMessage && onSteer && getSubmitDuringRunBehavior() === "steer" ? "steer" : "followup";
+  // `!cmd` runs at once even during a run (sendQueued hands it to handleSend), so the button must not offer to queue it.
+  const primaryActionRunsShell = primaryActionQueuesMessage && bashMode;
 
   // ── Queued follow-up bar ────────────────────────────────────────────────
   // omp reports only a queued count over RPC; the texts are tracked in a
@@ -2125,6 +2159,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         const restoredText = entry.text === "[Image]" && removed.length > 0 ? "" : entry.text;
         setValue(restoredText);
         setAttachedImages((prev) => [...prev, ...draftImagesToAttachedImages(removed)]);
+        // A queue Edit retains the prompt-mode intent (upstream 165fe048): the
+        // recovered text must not become a shell command just because it starts with "!".
+        setPromptOnly(true);
         setAtQuery(null);
         setSlashMatch(null);
         setHistoryMenuOpen(false);
@@ -2140,7 +2177,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         // The user switched sessions during the round-trip; write the text
         // and images back through the draft store so they reappear if that
         // session is reopened.
-        recoverDraft(recoveryIdentity.key, { text: entry.text === "[Image]" && removed.length > 0 ? "" : entry.text, images: removed });
+        recoverDraft(recoveryIdentity.key, { text: entry.text === "[Image]" && removed.length > 0 ? "" : entry.text, images: removed, promptOnly: true });
       }
     } catch (error) {
       setQueuedDeleteTarget(null);
@@ -3397,17 +3434,20 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
           </div>
         )}
           <div
+            data-shell={shellMode}
             className={`chat-input-shell ${isStreaming ? "chat-input-shell-streaming" : ""}`}
             style={{
               display: "flex",
               flexDirection: "column",
               background:
-                composerAccentBg === "themed"
-                  ? "color-mix(in srgb, var(--accent) 8%, var(--bg))"
-                  : composerAccentBg === "dimmed"
-                    ? "var(--bg-panel)"
-                    : "var(--bg)",
-              border: `1px solid ${bashMode ? "var(--tool-bg)" : isStreaming ? "color-mix(in srgb, var(--accent) 25%, transparent)" : "color-mix(in srgb, var(--border) 70%, transparent)"}`,
+                bashMode
+                  ? "var(--shell-bg, var(--bg))"
+                  : composerAccentBg === "themed"
+                    ? "color-mix(in srgb, var(--accent) 8%, var(--bg))"
+                    : composerAccentBg === "dimmed"
+                      ? "var(--bg-panel)"
+                      : "var(--bg)",
+              border: `1px solid ${bashMode ? "var(--shell-border, var(--tool-bg))" : isStreaming ? "color-mix(in srgb, var(--accent) 25%, transparent)" : "color-mix(in srgb, var(--border) 70%, transparent)"}`,
               borderRadius: "var(--radius-card)",
               padding: "12px 12px 10px 14px",
               boxShadow: isStreaming ? "0 0 14px -2px color-mix(in srgb, var(--accent) 18%, transparent), var(--shadow-card)" : "var(--shadow-card)",
@@ -3472,6 +3512,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
             value={value}
             onChange={(e) => {
               setValue(e.target.value);
+              if (!e.target.value) setPromptOnly(false);
               setHistoryMenuOpen(false);
               updateAtQuery(e.target.value, e.target.selectionStart);
               updateSlashQuery(e.target.value, e.target.selectionStart);
@@ -3508,7 +3549,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
               color: "var(--text)",
               fontSize: "calc(14px * var(--ui-font-scale-lg, 1))",
               lineHeight: 1.6,
-              fontFamily: "inherit",
+              fontFamily: bashMode ? "var(--font-mono)" : "inherit",
               minHeight: 24,
               maxHeight: 200,
               overflow: "auto",
@@ -4184,6 +4225,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                   else sendQueued(primaryActionMode);
                 }}
                 disabled={submissionBlocked || isTranscribing}
+                title={primaryActionRunsShell ? t("chatInput.runShell") : t(primaryActionMode === "steer" ? "chatInput.steerNowTitle" : "chatInput.queueMessage")}
                 style={{
                   display: "flex", alignItems: "center", gap: 6,
                   height: 28,
@@ -4198,10 +4240,12 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                   transition: "background var(--dur-fast) var(--ease-out-warm)",
                 }}
               >
-                {primaryActionMode === "steer"
+                {primaryActionRunsShell
+                  ? <Terminal size={13} strokeWidth={2} aria-hidden="true" />
+                  : primaryActionMode === "steer"
                   ? <CornerDownRight size={13} strokeWidth={2} aria-hidden="true" />
                   : <ListChecks size={13} strokeWidth={2} aria-hidden="true" />}
-                {t(primaryActionMode === "steer" ? "chatInput.steer" : "chatInput.queue")}
+                {t(primaryActionRunsShell ? "chatInput.runShell" : primaryActionMode === "steer" ? "chatInput.steer" : "chatInput.queue")}
               </button>
               </Tooltip>
             ) : sendPending ? (
@@ -4312,7 +4356,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
 
         {/* Bash mode status label */}
         {bashMode && (
-          <div className="text-xs px-2 py-1" style={{ color: bashExcluded ? "var(--text-muted)" : "var(--accent)", marginTop: 4 }}>
+          <div className="shell-mode-label text-xs px-2 py-1" data-shell={shellMode} style={{ marginTop: 4 }}>
             {bashExcluded ? t("chatInput.shellLocal") : t("chatInput.shellToModel")}
           </div>
         )}
