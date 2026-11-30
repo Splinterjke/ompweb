@@ -9,6 +9,7 @@ All notable changes to **omp-web** (`@kahme247/ompweb`) are documented in this f
 ### Fixed
 
 - **Late subagent frames stay rate-limited after completion.** Completed, failed and aborted lifecycle events retain the child's progress and streaming-event timestamps, so delayed frames cannot bypass the current interval. Pending progress still flushes before the lifecycle event, and terminal progress remains immediate.
+- **Open subagent details refresh when the child finishes.** Completed, failed and aborted lifecycle events invalidate the on-disk result and transcript even when the last streaming events were throttled. Final revisions remain available to open dialogs when the main run ends in the same batch; the revision map stays bounded across prompt runs.
 
 ## [v0.7.4] - 2026-11-20
 

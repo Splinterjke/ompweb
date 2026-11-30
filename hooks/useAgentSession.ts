@@ -1049,9 +1049,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, [mergeSubagents, refreshSubagentHistory]);
 
-  // Clear per-run activity state at run end. MUST also cancel the pending
-  // version-flush rAF: a queued subagent_event flush would otherwise repopulate
-  // the version map for dead subagent ids right after the clear.
+  // Clear per-run activity and cancel its pending rAF. Keep the bounded
+  // transcript versions: an open dialog must still observe a child's final
+  // revision when its lifecycle and the main agent_end arrive in one batch.
   const resetSubagentActivityState = useCallback(() => {
     if (subagentVersionFlushFrameRef.current !== null) {
       cancelAnimationFrame(subagentVersionFlushFrameRef.current);
@@ -1060,7 +1060,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     subagentVersionFlushRef.current = null;
     subagentActivityFlushRef.current = null;
     setSubagentEvents({});
-    setSubagentTranscriptVersions({});
+    // Versions are capped by pruneSubagentIdMap, including across prompt runs.
   }, []);
 
   // Monotonic sequence for authoritative model syncs. Every async sync
@@ -2190,8 +2190,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setSubagents([]);
       setAdvisorActiveAt(0);
       subagentRosterGenerationRef.current += 1;
-      // Bound per-run activity state: without this, subagentEvents and the
-      // transcript-version map retain one entry per subagent id forever.
+      // Drop per-run activity; retain bounded transcript versions for open dialogs.
       resetSubagentActivityState();
       // loadSession above already hydrated on-disk history, but it may have
       // resolved BEFORE this clear — re-issue so finished runs repopulate the
@@ -3050,6 +3049,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         const info = parseSubagentLifecycle(event.payload);
         if (!info) break;
         mergeSubagents([info]);
+        if (info.status !== "started") {
+          // The final child event may have been throttled. Consume any queued
+          // bump for this child and invalidate its disk transcript immediately.
+          subagentVersionFlushRef.current?.delete(info.id);
+          setSubagentTranscriptVersions((prev) => pruneSubagentIdMap({ ...prev, [info.id]: (prev[info.id] ?? 0) + 1 }));
+        }
         break;
       }
       case "host_tool_call": {

@@ -417,6 +417,7 @@ const toastCalls = testToastCalls;
 const { MessageView } = await import("@/components/MessageView");
 const { translate } = await import("@/lib/i18n");
 const { ChatWindow } = await import("@/components/ChatWindow");
+const { SubagentTranscriptDialog } = await import("@/components/SubagentTranscriptDialog");
 const { SessionSidebar } = await import("@/components/SessionSidebar");
 const { AppShell } = await import("@/components/AppShell");
 const { FileExplorer } = await import("@/components/FileExplorer");
@@ -3317,6 +3318,53 @@ test("subagent roster is restored from the get_subagents snapshot after reconnec
     "reconnect must restore the roster from the fresh snapshot",
   );
 });
+
+for (const [status, endRun] of [["completed", false], ["failed", false], ["aborted", false], ["completed", true]]) {
+  test(`an open child transcript refreshes on ${status}${endRun ? " alongside agent_end" : ""} without a final child event`, async () => {
+    resetWorld();
+    primeSession("s1", [userMsg("u0", "q")]);
+    const { w, es } = await startStreamingRun("s1");
+    const child = { id: "quiet-child", agent: "explore", status: "started", source: "live" };
+    let finished = false;
+    world.respond = (method, url) => {
+      if (method !== "GET" || !url.includes("/subagents/quiet-child?")) return null;
+      if (url.includes("mode=completion")) {
+        return jsonResponse(200, { completion: finished ? "Final child result" : "Partial child result", truncated: false });
+      }
+      const fromByte = Number(new URL(url, "http://localhost").searchParams.get("fromByte"));
+      return jsonResponse(200, {
+        sessionFile: "/sessions/quiet-child.jsonl",
+        fromByte,
+        nextByte: finished ? 84 : 42,
+        totalBytes: finished ? 84 : 42,
+        messages: finished
+          ? [{ role: "assistant", content: [{ type: "text", text: "Final transcript message" }] }]
+          : [{ role: "user", content: "Initial transcript message" }],
+      });
+    };
+    const dialog = () => React.createElement(SubagentTranscriptDialog, {
+      subagent: child,
+      sessionId: "s1",
+      transcriptVersion: w.latest.subagentTranscriptVersions[child.id] ?? 0,
+      onClose() {},
+    });
+    const view = ownRoot(render(dialog()));
+    await until(() => document.body.textContent.includes("Partial child result"), "initial completion loads");
+    await act(async () => { fireEvent.click(view.getByRole("button", { name: "Show transcript" })); });
+    await until(() => document.body.textContent.includes("Initial transcript message"), "initial transcript loads");
+
+    // No subagent_event reaches the browser after its last partial read.
+    finished = true;
+    await act(async () => {
+      es.emit({ type: "subagent_lifecycle", payload: { id: child.id, status } });
+      if (endRun) es.emit({ type: "agent_end", isTerminal: true });
+    });
+    view.rerender(dialog());
+    await until(() => document.body.textContent.includes("Final transcript message"), "lifecycle completion must refresh the still-open transcript");
+    await until(() => document.body.textContent.includes("Final child result"), "lifecycle completion must refresh the result too");
+    assert.match(document.body.textContent, /Initial transcript message/, "the refresh appends without losing earlier messages");
+  });
+}
 
 test("unknown running progress restores a missed subagent without activating the chat", async () => {
   resetWorld();
