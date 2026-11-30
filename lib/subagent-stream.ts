@@ -194,10 +194,7 @@ export class SubagentStreamLimiter {
     if (id !== undefined) {
       // The newest snapshot must not land after the status change that supersedes it.
       this.flushProgress(id);
-      if (isRecord(payload) && isTerminalStatus(payload.status)) {
-        this.progressSentAt.delete(id);
-        this.noisySentAt.delete(id);
-      }
+      // Keep the rate-limit timestamps so late frames cannot bypass the current interval.
     }
     this.emit(frame);
   }
