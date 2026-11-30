@@ -29,12 +29,14 @@ import { samePath } from "./paths";
 import { isRecord } from "./type-guards";
 import type { MessageOrigin } from "./message-origin";
 import { isClientMessageId, readQueueSnapshot } from "./client-message-ids";
-import { createNotificationDetector } from "./notification-events";
-import { publishNotification } from "./notification-hub";
+import { createNotificationDetector, DIALOG_UI_METHODS, isNotificationAnswerable } from "./notification-events";
+import { publishNotification, publishNotificationDismiss, publishNotificationForgotten } from "./notification-hub";
 import { eventWithToolResultImageUrls } from "./media-cache";
 import type {
   BashResultInfo,
+  ExtensionUiResponse,
   OmpModel,
+  RpcAskDialogQuestion,
   RpcAvailableSlashCommand,
   RpcSessionState,
   SessionStatsInfo,
@@ -149,6 +151,113 @@ export class WebRpcError extends Error {
     this.code = code;
     if (delivery) this.delivery = delivery;
   }
+}
+
+/** Shape check for an ask-dialog `answers` payload. */
+export function isAskAnswers(value: unknown): boolean {
+  return Array.isArray(value) && value.every((answer: unknown) =>
+    isRecord(answer)
+    && typeof answer.id === "string"
+    && Array.isArray(answer.selectedOptions)
+    && answer.selectedOptions.every((option: unknown) => typeof option === "string")
+    && (answer.customInput === undefined || typeof answer.customInput === "string"));
+}
+
+/**
+ * Convert a notification answer to the `ui_response` command the desktop
+ * dialog sends, checking it against the pending dialog's own arguments. A
+ * cancel carries no `value` (omp reads a missing value as cancelled).
+ */
+function uiResponseCommand(
+  pending: { type: string; [key: string]: unknown },
+  response: ExtensionUiResponse,
+): { type: "ui_response"; id: number | string; value?: unknown } {
+  const id = pending.id as number | string;
+  const method = typeof pending.method === "string" ? pending.method : "";
+  const args = Array.isArray(pending.args) ? pending.args : [];
+  if ("cancelled" in response) return { type: "ui_response", id };
+  if (method === "askDialog") {
+    if (!("answers" in response) || !isAskAnswers(response.answers)) {
+      throw new WebRpcError("Invalid ask dialog answers", "invalid_ask_answers");
+    }
+    const questions = Array.isArray(args[0]) ? args[0] as RpcAskDialogQuestion[] : [];
+    const problem = askAnswersProblem(response.answers, questions);
+    if (problem) throw new WebRpcError(`Invalid ask dialog answers: ${problem}`, "invalid_ask_answers");
+    return {
+      type: "ui_response",
+      id,
+      value: {
+        kind: "submit",
+        results: response.answers.map((answer, index) => {
+          const question = questions[index];
+          return {
+            id: answer.id,
+            question: question.question,
+            options: Array.isArray(question.options) ? question.options.map((option) => option.label) : [],
+            multi: question.multi === true,
+            selectedOptions: answer.selectedOptions,
+            ...(answer.customInput !== undefined ? { customInput: answer.customInput } : {}),
+          };
+        }),
+      },
+    };
+  }
+  if ("answers" in response) throw new WebRpcError("This dialog does not take answers", "invalid_ask_answers");
+  if (method === "confirm") {
+    if (!("confirmed" in response)) throw new WebRpcError("This dialog takes a confirmation", "invalid_dialog_answer");
+    return { type: "ui_response", id, value: response.confirmed };
+  }
+  if (method === "select") {
+    const items = Array.isArray(args[1]) ? args[1] : [];
+    const labels = items
+      .map((item) => (typeof item === "string" ? item : isRecord(item) && typeof item.label === "string" ? item.label : undefined))
+      .filter((label): label is string => label !== undefined);
+    if (!("value" in response) || !labels.includes(response.value)) {
+      throw new WebRpcError("The selected option is not offered by this dialog", "invalid_dialog_answer");
+    }
+    return { type: "ui_response", id, value: response.value };
+  }
+  if (!("value" in response)) throw new WebRpcError("This dialog takes a text answer", "invalid_dialog_answer");
+  return { type: "ui_response", id, value: response.value };
+}
+
+/**
+ * Why `answers` cannot answer `questions`, or null when they can. Mirrors omp's
+ * `parseAskDialogResponse` (rpc-mode.ts), which throws on any mismatch: one
+ * answer per question in request order, each naming its own question, only
+ * labels that question offers, no label twice, and a single-select question
+ * takes either one option or free text, never both. omp trims `customInput`, so
+ * blank free text counts as absent. Checking here keeps a rejected payload from
+ * consuming the pending dialog, which would leave the ask tool failed.
+ */
+export function askAnswersProblem(answers: unknown, questions: unknown): string | null {
+  if (!Array.isArray(questions)) return "the pending ask carries no questions";
+  if (!Array.isArray(answers)) return "answers must be an array";
+  if (answers.length !== questions.length) return `answers must carry ${questions.length} entries in question order`;
+  for (const [index, raw] of questions.entries()) {
+    const question = isRecord(raw) ? raw : {};
+    const id = typeof question.id === "string" ? question.id : "";
+    const answer = answers[index];
+    if (!isRecord(answer)) return `answer ${index} must be an object`;
+    if (answer.id !== id) return `answer ${index} must have id ${JSON.stringify(id)}`;
+    const options = Array.isArray(question.options) ? question.options : [];
+    const labels = options.flatMap((option) => (isRecord(option) && typeof option.label === "string" ? [option.label] : []));
+    const selected = answer.selectedOptions;
+    if (!Array.isArray(selected)) return `answer ${JSON.stringify(id)} must carry a selectedOptions array`;
+    const chosen: string[] = [];
+    for (const label of selected) {
+      if (typeof label !== "string" || !labels.includes(label)) return `answer ${JSON.stringify(id)} selected unknown option ${JSON.stringify(label)}`;
+      if (chosen.includes(label)) return `answer ${JSON.stringify(id)} selected ${JSON.stringify(label)} twice`;
+      chosen.push(label);
+    }
+    const custom = answer.customInput;
+    if (custom !== undefined && typeof custom !== "string") return `answer ${JSON.stringify(id)} customInput must be a string`;
+    const text = typeof custom === "string" ? custom.trim() : "";
+    if (question.multi !== true && (chosen.length > 1 || (chosen.length > 0 && text !== ""))) {
+      return `answer ${JSON.stringify(id)} is single-select but carries more than one answer`;
+    }
+  }
+  return null;
 }
 
 // Commands forwarded to omp verbatim (request shape already matches rpc-types).
@@ -425,6 +534,8 @@ export class AgentSessionWrapper {
   private listeners: EventListener[] = [];
   private pendingUiRequests = new Map<string, UnsequencedAgentEvent>();
   private uiExpiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Session id each `input` notification was published under, keyed by request id: omp can move the conversation to a new file before the dialog settles, and the retraction tag must still match. */
+  private inputNotificationSessions = new Map<string, string>();
   /** Dialogs omp-web itself raised (confirmFromServer): answered here, never forwarded to omp. */
   private serverUiRequests = new Map<string, (confirmed: boolean) => void>();
   private extensionStatuses = new Map<string, string>();
@@ -502,6 +613,15 @@ export class AgentSessionWrapper {
    *  concurrent callers can never both enter (the waiter/promptRunning
    *  bookkeeping alone is not an atomic gate). */
   private mcpListInFlight = false;
+  /** A /mcp command whose output wait timed out, but whose child may still
+   * deliver that command's output later. While set, command_output frames are
+   * swallowed instead of leaking into the chat stream, and a retry of the MCP
+   * command is refused (see runMcpCommand): the suppression belongs to the
+   * timed-out command, so a retry must not clear it and receive the earlier
+   * command's late output as its own. It clears when the orphaned output
+   * arrives (handleFrame) or at the next prompt boundary (emit), which in
+   * stream order follows any output the child still owes for that command. */
+  private mcpListOutputDiscarded = false;
   private _alive = true;
   /** Host tools the web UI registered via set_host_tools (agent-callable). */
   private hostToolNames: Set<string> = new Set();
@@ -805,7 +925,11 @@ export class AgentSessionWrapper {
         this.recoveringUpdates = false;
         for (const [id, event] of [...this.pendingUiRequests]) {
           if (this.serverUiRequests.has(id)) continue;
-          this.forgetPendingUiRequest(id);
+          // The frames that were lost may have answered a dialog, and the replay
+          // that follows may restore it: forget it now (its notification must not
+          // keep offering an answer this server no longer holds), but as a
+          // *forgotten* settlement, so the replayed request is published again.
+          this.settlePendingUiRequest(id, "forgotten");
           this.emit({ type: "ui_end", id: event.id });
         }
       }
@@ -1205,6 +1329,11 @@ export class AgentSessionWrapper {
     const notifications = this.detectNotification(frame, session);
     if (this.hostOwnedLifecycle && !isNotifier(this.host.id)) return;
     for (const notification of notifications) {
+      // Remember the id it is published under: a later move changes
+      // `_sessionId`, and the retraction must still name the same tag.
+      if (notification.type === "input" && notification.requestId) {
+        this.inputNotificationSessions.set(notification.requestId, notification.sessionId);
+      }
       publishNotification(this.movedFromIds.length ? { ...notification, aliases: this.movedFromIds } : notification);
     }
   }
@@ -1247,6 +1376,16 @@ export class AgentSessionWrapper {
           this.mcpListWaiter = null;
           waiter.resolve(event.text);
           notifyRunningChange();
+          return;
+        }
+        // The output of a timed-out /mcp command, arriving late. Swallow it
+        // (and consume the suppression: one command_output frame is the whole
+        // output, matching the waiter contract) instead of leaking a Settings
+        // command's output into the chat stream. A retry cannot be running
+        // while this flag is set, so this frame is the orphan's, not the
+        // retry's — a fresh runMcpCommand never clears the flag.
+        if (this.mcpListOutputDiscarded) {
+          this.mcpListOutputDiscarded = false;
           return;
         }
         // The output of a background `/rename` (see autoTitle) is not chat content.
@@ -1352,7 +1491,7 @@ export class AgentSessionWrapper {
         }
         break;
       case "ui_end":
-        this.forgetPendingUiRequest(String(event.id));
+        this.settlePendingUiRequest(String(event.id));
         break;
       case "ui":
         this.trackPresentation(event);
@@ -1475,9 +1614,10 @@ export class AgentSessionWrapper {
     notifyRunningChange({ refreshSessionList });
   }
 
-  /** Forget a pending dialog and its expiry timer. */
+  /** Forget a pending dialog, its expiry timer and the id its notification was published under. */
   private forgetPendingUiRequest(id: string): void {
     const wasAsk = isAskRequest(this.pendingUiRequests.get(id));
+    this.inputNotificationSessions.delete(id);
     // An answered or expired dialog no longer waits on the user: the sidebar follows.
     if (this.pendingUiRequests.delete(id)) notifyRunningChange();
     if (wasAsk && !this.isAwaitingAsk()) this.notifyAskClosed();
@@ -1488,20 +1628,74 @@ export class AgentSessionWrapper {
     }
   }
 
+  /**
+   * A pending dialog is settled (answered, cancelled, expired or its child is
+   * gone): forget it and retract the `input` notification it produced, so no
+   * other tab or device keeps offering an answer to a question that is gone.
+   *
+   * `forgotten` is the same for a dialog this server only *dropped*: a resync
+   * lost it, and the frames the host replays can restore the very same request
+   * id. The notification is retracted now (nothing on screen may keep offering
+   * an answer to a question this server no longer holds), but the retraction is
+   * temporary, so a replay of that request announces and pushes it again
+   * instead of being suppressed for the retraction TTL.
+   */
+  private settlePendingUiRequest(id: string, reason: "settled" | "forgotten" = "settled"): boolean {
+    if (!this.pendingUiRequests.has(id)) return false;
+    // Read before forgetting: the tag is the one the notification went out with.
+    const publishedSession = this.inputNotificationSessions.get(id);
+    this.forgetPendingUiRequest(id);
+    // One server publishes a notification and its retraction: a former
+    // notifier must not close what the elected one still owns.
+    if (publishedSession && (!this.hostOwnedLifecycle || isNotifier(this.host.id))) {
+      if (reason === "forgotten") publishNotificationForgotten(publishedSession, id);
+      else publishNotificationDismiss(publishedSession, id);
+    }
+    return true;
+  }
+
+  /**
+   * Answer a blocking dialog from a notification action. The answer is checked
+   * against the pending dialog first (a select takes one of its own options, a
+   * confirm takes a confirmation, an ask takes answers), then it goes through
+   * the same `ui_response` command the desktop dialog sends: that path resolves
+   * a server-owned confirm and applies the offline/restarting gate, so an
+   * answer is never reported when it could not be delivered.
+   */
+  async answerExtensionUiRequest(id: string, response: ExtensionUiResponse): Promise<"answered" | "alreadySettled"> {
+    const pending = this.pendingUiRequests.get(id);
+    if (!pending) return "alreadySettled";
+    const method = typeof pending.method === "string" ? pending.method : "";
+    // Some requests are stored as pending only so they are replayed; omp
+    // registers no resolver for them, so an "answer" would be dropped there
+    // while this server reported success and retracted the notification.
+    if (!DIALOG_UI_METHODS.has(method)) {
+      throw new WebRpcError("This request does not take an answer", "invalid_dialog_answer");
+    }
+    // Keep the route in step with what the notification promised: a dialog the
+    // push had to omit (over-long confirm message, ask question or title, an
+    // oversized payload) is not answerable through the notification route.
+    if (!isNotificationAnswerable(pending)) {
+      throw new WebRpcError("This dialog cannot be answered from a notification", "invalid_dialog_answer");
+    }
+    await this.send(uiResponseCommand(pending, response));
+    return "answered";
+  }
+
   private clearPendingUiRequests(): void {
-    const hadAsk = this.isAwaitingAsk();
     this.dropServerUiRequests();
     for (const timer of this.uiExpiryTimers.values()) clearTimeout(timer);
     this.uiExpiryTimers.clear();
-    this.pendingUiRequests.clear();
-    if (hadAsk) this.notifyAskClosed();
+    // The child is going away (restart, destroy, process exit): every dialog it
+    // waited on is settled, and its notification must not outlive it.
+    for (const id of [...this.pendingUiRequests.keys()]) this.settlePendingUiRequest(id);
   }
 
   /** Settle every server dialog as declined and close it in attached tabs. */
   private dropServerUiRequests(): void {
     for (const [id, resolve] of this.serverUiRequests) {
       this.serverUiRequests.delete(id);
-      this.forgetPendingUiRequest(id);
+      this.settlePendingUiRequest(id);
       this.emit({ type: "ui_end", id });
       resolve(false);
     }
@@ -1522,7 +1716,7 @@ export class AgentSessionWrapper {
     };
     const abort = () => {
       if (!this.serverUiRequests.delete(id)) return;
-      this.forgetPendingUiRequest(id);
+      this.settlePendingUiRequest(id);
       this.emit({ type: "ui_end", id });
       finish(false);
     };
@@ -1557,7 +1751,7 @@ export class AgentSessionWrapper {
     const timeout = isRecord(options) && typeof options.timeout === "number" ? options.timeout : undefined;
     if (timeout && timeout > 0) {
       event.expiresAt = Date.now() + timeout;
-      const timer = setTimeout(() => this.forgetPendingUiRequest(id), timeout);
+      const timer = setTimeout(() => this.settlePendingUiRequest(id), timeout);
       timer.unref?.();
       this.uiExpiryTimers.set(id, timer);
     }
@@ -1694,6 +1888,21 @@ export class AgentSessionWrapper {
   }
 
   private emit(nativeEvent: UnsequencedAgentEvent): void {
+    // A discarded /mcp list output is swallowed in handleFrame, but the flag
+    // itself also clears here, at the next prompt boundary: in stream order
+    // the child emits any output it still owes for the timed-out command
+    // before starting another prompt, so past this boundary the flag can only
+    // be stale — and leaving it set would swallow a later genuine
+    // command_output. This is what unblocks a retry when the orphan never
+    // arrives at all.
+    if (
+      nativeEvent.type === "agent_start" ||
+      nativeEvent.type === "agent_end" ||
+      nativeEvent.type === "prompt_result" ||
+      nativeEvent.type === "prompt_error"
+    ) {
+      this.mcpListOutputDiscarded = false;
+    }
     // Tool-result images go out (and into the replay snapshot) as media URLs:
     // big screenshots must never sit in the browser's chat state as base64.
     const event = eventWithToolResultImageUrls(nativeEvent);
@@ -1893,7 +2102,7 @@ export class AgentSessionWrapper {
     for (const [id, event] of this.pendingUiRequests) {
       const expiresAt = event.expiresAt as number | undefined;
       if (expiresAt !== undefined && expiresAt <= now) {
-        this.forgetPendingUiRequest(id);
+        this.settlePendingUiRequest(id);
         continue;
       }
       listener({ ...event, web: { streamId: this.streamId, sequence: ++this.streamSequence } });
@@ -2065,7 +2274,7 @@ export class AgentSessionWrapper {
     if (this.restarting) throw new WebRpcError(RESTARTING_MESSAGE, "session_restarting");
     if (!this.isAlive()) throw new Error("Session is no longer running");
     if (this.isRunning() || this.historyEditInFlight || this.pendingUiRequests.size > 0 || this.pendingHostTools.size > 0 || this.pendingHostUris.size > 0) throw new WebRpcError("Wait for the current operation to finish", "session_busy");
-    if (this.mcpListWaiter || this.mcpListInFlight) throw new WebRpcError("MCP list is already loading", "mcp_list_loading");
+    if (this.mcpListWaiter || this.mcpListInFlight || this.mcpListOutputDiscarded) throw new WebRpcError("MCP list is already loading", "mcp_list_loading");
 
     // Dedicated synchronous mutex: promptRunning alone is not atomic — two
     // concurrent callers could both pass the isRunning() check, and the second
@@ -2094,6 +2303,12 @@ export class AgentSessionWrapper {
     waiter.timer = setTimeout(() => {
         if (this.mcpListWaiter !== waiter) return;
         this.mcpListWaiter = null;
+        // The child may still deliver this command's output later; mark it
+        // orphaned so handleFrame swallows it instead of leaking it into the
+        // chat stream (or into a retry's waiter). A fresh runMcpCommand does
+        // NOT clear this flag — the retry stays blocked until the output
+        // drains or the next prompt boundary clears it.
+        this.mcpListOutputDiscarded = true;
         rejectOutput(new WebRpcError("Timed out while loading MCP servers", "mcp_list_timeout"));
       }, MCP_LIST_TIMEOUT_MS);
     // Don't pin the event loop if the caller never awaits (route aborted): the
@@ -2149,7 +2364,7 @@ export class AgentSessionWrapper {
       notifyRunningChange();
     }
   }
-  private buildWebState(state: RpcSessionState): WebSessionState {
+  private buildWebState(state: RpcSessionState, includeSystemPrompt = true): WebSessionState {
     const wasRunning = this.isRunning();
 
     // Reconcile process-side flags with authoritative child state.
@@ -2210,7 +2425,8 @@ export class AgentSessionWrapper {
       ...(state.supportsClientMessageIds === true ? { supportsClientMessageIds: true } : {}),
       tokensPerSecond: state.tokensPerSecond ?? null,
       contextUsage: state.contextUsage ?? null,
-      systemPrompt: state.systemPrompt?.join("\n\n") ?? "",
+      // `?systemPrompt=0` drops the ~13 KB prompt from the 15 s state poll.
+      ...(includeSystemPrompt ? { systemPrompt: state.systemPrompt?.join("\n\n") ?? "" } : {}),
       thinkingLevel: state.thinkingLevel ?? "off",
       // The child's per-family tier map is authoritative: it changes when the
       // model switches families (isFastModeEnabled is family-scoped) or when
@@ -2753,7 +2969,7 @@ export class AgentSessionWrapper {
       case "get_state": {
         try {
           const state = await this.proc.sendCommand<RpcSessionState>({ type: "get_state" }, GET_STATE_TIMEOUT_MS);
-          return this.buildWebState(state);
+          return this.buildWebState(state, command.systemPrompt !== false);
         } catch (error) {
           if (error instanceof RpcCommandTimeoutError) {
             // This is only an observer poll. A busy event loop or delayed RPC
@@ -2881,16 +3097,24 @@ export class AgentSessionWrapper {
         // The runner numbers its dialogs and ignores any other id; only ompweb's own confirms keep string ids.
         const runnerId = serverRequest ? undefined : /^\d+$/.test(key) ? Number(key) : NaN;
         if (runnerId !== undefined && !Number.isSafeInteger(runnerId)) throw new WebRpcError("Invalid dialog id", "invalid_ui_response");
-        const method = this.pendingUiRequests.get(key)?.method;
+        const pending = this.pendingUiRequests.get(key);
+        const method = pending?.method;
         // A malformed answer would drop the dialog from reconnect replay while omp rejects it.
         if (value !== undefined && (method === "askDialog" || method === "formDialog") && !isRecord(value)) {
           throw new WebRpcError("Invalid dialog answer", "invalid_ui_response");
         }
+        // omp's ask dialog parses the submitted results exactly: one answer per
+        // question, only offered labels, no duplicate on a single-select. Refuse
+        // a payload omp would reject before the dialog is consumed.
+        if (value !== undefined && method === "askDialog" && isRecord(value) && value.kind === "submit") {
+          const questions = pending && Array.isArray(pending.args) ? (pending.args as unknown[])[0] : undefined;
+          const problem = askAnswersProblem(value.results, questions);
+          if (problem) throw new WebRpcError(`Invalid ask dialog answers: ${problem}`, "invalid_ask_answers");
+        }
         if (value !== undefined && method === "formDialog" && isRecord(value) && !isRecord(value.data)) {
           throw new WebRpcError("Invalid form dialog answer", "invalid_ui_response");
         }
-        const wasPending = this.pendingUiRequests.has(key);
-        this.forgetPendingUiRequest(key);
+        const wasPending = this.settlePendingUiRequest(key);
         if (serverRequest) {
           this.serverUiRequests.delete(key);
           serverRequest(value === true);
@@ -3710,13 +3934,39 @@ export async function startRpcSession(
   // omp >= 18.5 lets only one process own a session file; a second `--resume`
   // child would fork into a new nested session on its first write. Reuse the
   // live wrapper that already reports this file (e.g. after it moved files).
-  if (sessionFile && !existing) {
+  // A dead keyed wrapper must not skip this scan: it owns nothing anymore,
+  // and a live wrapper under another key may already own this file.
+  if (sessionFile && (!existing || !existing.isAlive())) {
     for (const candidate of new Set(registry.values())) {
-      if (candidate.isAlive() && candidate.sessionFile && samePath(candidate.sessionFile, sessionFile)) {
-        registry.set(sessionId, candidate);
-        notifyRunningChange({ refreshSessionList: true });
-        return { session: candidate, realSessionId: candidate.sessionId };
+      if (!candidate.isAlive() || !candidate.sessionFile || !samePath(candidate.sessionFile, sessionFile)) continue;
+      // The scan must not silently reuse a live owner whose spawn-time
+      // --advisor flag the caller just toggled: apply the same gate as the
+      // keyed path above (unknown legacy flag, no opinion, busy child, or an
+      // unreplaceable host-owned child all reuse; an idle mismatch replaces).
+      const candidateEffectiveAdvisor = advisor === true || candidate.launchAdvisor === true;
+      const reuseCandidate = advisor === undefined
+        || (candidate.adopted && !candidate.hostOwnedLifecycle)
+        || candidate.advisorSpawned === candidateEffectiveAdvisor
+        || candidate.isRunning()
+        || candidate.isEditingHistory()
+        || (candidate.hostOwnedLifecycle && !candidate.canReplaceAdvisor());
+      if (!reuseCandidate) {
+        if (candidate.hostOwnedLifecycle) {
+          replacement = await candidate.replaceAdvisorIfIdle(launch, preparingCommand) ?? undefined;
+          if (replacement) break;
+          // The daemon could not replace it: keep the live owner, as the
+          // keyed path does when its replacement comes back null.
+        } else {
+          // Replace the mismatched owner instead of spawning beside it: a
+          // second --resume child would fork into a nested session.
+          await candidate.destroyAndWait("advisor", true);
+          if (candidate.destroyPromise) await untilHostDown(candidate.host, candidate.destroyPromise);
+          continue;
+        }
       }
+      registry.set(sessionId, candidate);
+      notifyRunningChange({ refreshSessionList: true });
+      return { session: candidate, realSessionId: candidate.sessionId };
     }
   }
 

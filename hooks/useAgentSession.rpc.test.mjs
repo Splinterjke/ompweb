@@ -1558,6 +1558,28 @@ test("a finished reply stays on screen until its saved copy replaces it", async 
   assert.equal(w.latest.streamState.streamingMessage, null, "the held reply gives way to its saved copy");
 });
 
+test("a thinking-only finished reply stays on screen until its saved copy replaces it", async () => {
+  resetWorld();
+  primeSession("s1", [userMsg("u0", "loaded question")]);
+  const { w, es } = await startRun("s1", "hello agent");
+  world.agents.set("s1", { running: true, state: { isStreaming: true } });
+  const reply = { ...assistantMsg("a1", ""), content: [{ type: "thinking", thinking: "Let me think through the options." }], timestamp: 43 };
+  await act(async () => { es.emit({ type: "agent_start" }); await Promise.resolve(); });
+  await act(async () => { es.emit({ type: "message_update", message: reply }); await Promise.resolve(); });
+  await settle(90);
+  // Hold the catch-up read the way the text-reply hold test does, so the
+  // saved copy cannot land before the hold itself is observed.
+  saveSession("s1", [userMsg("u0", "loaded question"), userMsg("u1", "hello agent")]);
+  const releaseSync = holdNextSync("s1", syncSnapshot("s1", liveSnapshot("s1", 99, null)));
+  await act(async () => { es.emit({ type: "message_end", message: reply }); await Promise.resolve(); });
+  // Like a text reply, a thinking row the user was watching must be held,
+  // not unmounted before the catch-up reload delivers the saved copy.
+  assert.equal(w.latest.streamState.streamingMessage?.content?.[0]?.thinking, "Let me think through the options.");
+  await act(async () => { releaseSync(); });
+  await settle();
+  assert.equal(w.latest.streamState.streamingMessage?.content?.[0]?.thinking, "Let me think through the options.", "a read without the saved reply keeps it on screen");
+});
+
 test("provider error on the assistant message is shown instead of ending silently", async () => {
   resetWorld();
   primeSession("s1", [userMsg("u0", "q")]);
@@ -4164,6 +4186,33 @@ test("forking carries the advisor choice to the child's next native command", as
   const { sendAgentCommand } = await import("@/lib/agent-client");
   await sendAgentCommand("advisor-child", { type: "get_state" });
   assert.ok(world.calls.some((call) => call.url === "/api/agent/advisor-child?advisor=1"));
+});
+
+test("a new chat starts with Advisor on when the global default enables it", async () => {
+  resetWorld();
+  world.holds.push({
+    match: (method, url) => method === "POST" && url === "/api/agent/new",
+    produce: async () => ({ value: { sessionId: "created" } }),
+  });
+  const w = await mountSession(null, undefined, { newSessionCwd: "/workspace", advisorDefault: true });
+  await act(async () => { assert.equal(w.latest.advisorEnabled, true); });
+  await act(async () => {
+    // The send itself waits on the live stream; only the ensure_session
+    // request matters here, so assert on it and leave like the abandoned
+    // new-chat tests do.
+    void w.latest.handleSend("hello");
+    await sleep(50);
+  });
+  const created = world.calls.find((call) => call.url === "/api/agent/new");
+  assert.equal(created?.body?.advisor, true, "the ensure_session request must carry the default");
+  w.unmount();
+});
+
+test("a new chat starts with Advisor off when the global default is absent", async () => {
+  resetWorld();
+  const w = await mountSession(null, undefined, { newSessionCwd: "/workspace" });
+  await act(async () => { assert.equal(w.latest.advisorEnabled, false); });
+  w.unmount();
 });
 
 test("an edit-and-resend fork puts the branched prompt into the child's composer", async () => {
@@ -6942,7 +6991,7 @@ test("equal-path file tabs retain their originating session when the selected ow
     await sleep(60);
   });
   await until(() => view.queryByText("FIRST OWNER CONTENT"), "the first owner file opens");
-  await act(async () => { fireEvent.click(view.getByText("Worker two conversation")); await sleep(60); });
+  await act(async () => { fireEvent.click(within(view.container.querySelector("#workspace-sidebar")).getByText("Worker two conversation")); await sleep(60); });
   await act(async () => {
     stream.emit({ type: "host_tool_call", id: "second-open", sessionId: "worker-two", hostId: "h2", cwd: "/shared", toolName: "open_file", arguments: { path: "/shared/report.txt" } });
     await sleep(60);
@@ -6973,7 +7022,7 @@ test("a retained foreign-source tab cannot mention its path into the selected wo
     await sleep(60);
   });
   await until(() => view.queryByText("FIRST OWNER CONTENT"), "the first owner's file opens");
-  await act(async () => { fireEvent.click(view.getByText("Worker two conversation")); await sleep(60); });
+  await act(async () => { fireEvent.click(within(view.container.querySelector("#workspace-sidebar")).getByText("Worker two conversation")); await sleep(60); });
   await act(async () => {
     fireEvent.change(view.getByRole("textbox"), { target: { value: "Worker two draft" } });
     stream.emit({ type: "host_tool_call", id: "mention-second-open", sessionId: "worker-two", hostId: "h2", cwd: "/shared", toolName: "open_file", arguments: { path: "/shared/report.txt" } });
@@ -6988,7 +7037,7 @@ test("a retained foreign-source tab cannot mention its path into the selected wo
   if (foreignMention) await act(async () => { fireEvent.click(foreignMention); });
   assert.equal(view.getByRole("textbox").value, "Worker two draft", "a source-relative path must not be inserted into another worker's composer");
   assert.equal(foreignMention === null || foreignMention.disabled, true, "the foreign-source action is unavailable");
-  await act(async () => { fireEvent.click(view.getByText("Worker one conversation")); await sleep(60); });
+  await act(async () => { fireEvent.click(within(view.container.querySelector("#workspace-sidebar")).getByText("Worker one conversation")); await sleep(60); });
   const sourceMention = view.getByRole("button", { name: translate("appShell.mentionFileInChat") });
   assert.equal(sourceMention.disabled, false, "returning to the source session restores the action");
   await act(async () => {

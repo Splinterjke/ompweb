@@ -95,6 +95,10 @@ const MAX_MARKDOWN_CHARS = 100_000;
 // Cap the user "sent" bubble's height so an abnormally long message does not
 // push the conversation off screen; overflow scrolls inside the bubble.
 const USER_BUBBLE_MAX_HEIGHT = 300;
+// A text-only user message collapses to a single-line preview by default (the
+// existing "Show full input" toggle expands it). Messages with images keep the
+// taller cap so their thumbnails stay visible while collapsed.
+const USER_BUBBLE_COLLAPSED_HEIGHT = "calc(var(--chat-user-font-size) * var(--chat-line-height) + 16px)";
 
 function formatMessageSize(chars: number): string {
   return chars >= 1_000_000 ? `${(chars / 1_000_000).toFixed(1)} MB` : `${Math.round(chars / 1_000)} KB`;
@@ -384,11 +388,17 @@ function UserMessageView({ message, cwd, onOpenFile, sessionId, entryId, onFork,
     typeof message.content === "string"
       ? []
       : message.content.filter((b): b is ImageContent => b.type === "image");
+  // Hoisted so bubble images can re-trigger it on load: image loading grows
+  // the bubble's scrollHeight without resizing the capped box, so the
+  // ResizeObserver below never fires for late-loading images.
+  const updateOverflow = useCallback(() => {
+    const element = bodyRef.current;
+    if (element) setHasOverflow(isMessageOverflowing(element));
+  }, []);
   useLayoutEffect(() => {
     const element = bodyRef.current;
     if (!element) return;
     const observedElement = element;
-    const updateOverflow = () => setHasOverflow(isMessageOverflowing(observedElement));
     updateOverflow();
     observedElement.addEventListener("scroll", updateOverflow, { passive: true });
     const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(updateOverflow) : null;
@@ -397,7 +407,7 @@ function UserMessageView({ message, cwd, onOpenFile, sessionId, entryId, onFork,
       observedElement.removeEventListener("scroll", updateOverflow);
       observer?.disconnect();
     };
-  }, [content, imageBlocks.length]);
+  }, [content, imageBlocks.length, updateOverflow]);
 
   const time = formatTime(message.timestamp, locale);
   const canFork = !!entryId && !!onFork;
@@ -430,7 +440,7 @@ function UserMessageView({ message, cwd, onOpenFile, sessionId, entryId, onFork,
             lineHeight: "var(--chat-line-height)",
             color: "var(--text)",
             wordBreak: "break-word",
-            maxHeight: expanded ? "none" : USER_BUBBLE_MAX_HEIGHT,
+            maxHeight: expanded ? "none" : imageBlocks.length > 0 ? USER_BUBBLE_MAX_HEIGHT : USER_BUBBLE_COLLAPSED_HEIGHT,
             overflowY: "auto",
           }}
         >
@@ -445,6 +455,7 @@ function UserMessageView({ message, cwd, onOpenFile, sessionId, entryId, onFork,
                     key={i}
                     src={src}
                     alt=""
+                    onLoad={updateOverflow}
                     style={{ maxWidth: 240, maxHeight: 240, borderRadius: 6, objectFit: "contain", display: "block", border: "1px solid color-mix(in srgb, var(--accent) 18%, transparent)" }}
                   />
                 );
