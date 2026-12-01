@@ -1782,6 +1782,40 @@ html[data-touch-targets="accessible"] :is(.image-lightbox-stepper button, .image
 }
 .session-item-metadata {
   width: auto;
+  min-width: 24px;
+  position: relative;
+}
+/* The row's pin toggle sits where the timestamp is and shows on hover or
+   keyboard focus, so pinning is one click (as in Codex). Touch rows have no
+   hover and keep Pin in the row menu. */
+.session-item-pin-button {
+  display: none;
+  position: absolute;
+  top: 50%;
+  right: 0;
+  width: 24px;
+  height: 24px;
+  transform: translateY(-50%);
+  color: var(--text-dim);
+}
+.session-item-pin-button[aria-pressed="true"] {
+  color: var(--accent);
+}
+.session-item-pin-button:hover {
+  color: var(--text);
+  background: var(--bg-selected) !important;
+}
+.session-item-pin-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .session-item-row:is(:hover, :focus-within) .session-item-pin-button {
+    display: flex;
+  }
+  .session-item-row:is(:hover, :focus-within) .session-item-time {
+    visibility: hidden;
+  }
 }
 .session-item-time {
   width: 42px;
