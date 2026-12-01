@@ -1,6 +1,7 @@
 import { createReadStream, promises as fs } from "fs";
 import { createInterface } from "readline";
 import { listAllSessions } from "./session-reader";
+import { getLeafEntryId } from "./omp/session-files";
 import {
   compileSearchQuery,
   CONTENT_WEIGHT,
@@ -26,6 +27,7 @@ const PARSE_CONCURRENCY = 4;
 interface SearchEntry {
   id: string;
   parentId: string | null;
+  activeLeafId?: string | null;
   type: string;
   texts?: string[];
   firstKeptEntryId?: string;
@@ -132,6 +134,26 @@ async function directString(source: string, objectStart: number, key: string): P
   }
 }
 
+async function directNullableString(source: string, objectStart: number, key: string): Promise<string | null | undefined> {
+  const start = await directValue(source, objectStart, key);
+  if (start < 0) return undefined;
+  if (source.startsWith("null", start)) {
+    const after = source[start + 4];
+    if (after === undefined || after === "," || after === "}" || after === " " || after === "\t" || after === "\r" || after === "\n") {
+      return null;
+    }
+    return undefined;
+  }
+  const end = await stringEnd(source, start);
+  if (end < 0) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(source.slice(start, end));
+    return typeof parsed === "string" ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Parse large excluded records structurally without decoding their payload. */
 async function parseSearchRecord(line: string, legacy: boolean): Promise<Record<string, unknown>> {
   if (line.length <= PROJECTED_LINE_MAX) return JSON.parse(line) as Record<string, unknown>;
@@ -153,7 +175,14 @@ async function parseSearchRecord(line: string, legacy: boolean): Promise<Record<
   if (!id || parentStart < 0 || (parentId === null && !line.startsWith("null", parentStart))) {
     return JSON.parse(line) as Record<string, unknown>;
   }
-  return { type, id, parentId, ...(role ? { message: { role } } : {}) };
+  const activeLeafId = await directNullableString(line, objectStart, "activeLeafId");
+  return {
+    type,
+    id,
+    parentId,
+    ...(activeLeafId !== undefined ? { activeLeafId } : {}),
+    ...(role ? { message: { role } } : {}),
+  };
 }
 
 function textBlocks(content: unknown): string[] {
@@ -171,7 +200,8 @@ function activeText(entries: SearchEntry[]): string {
   for (const entry of entries) byId.set(entry.id, entry);
   const path: SearchEntry[] = [];
   const seen = new Set<string>();
-  let current = entries.at(-1);
+  const leafId = getLeafEntryId(entries, byId);
+  let current = leafId ? byId.get(leafId) : undefined;
   while (current && !seen.has(current.id)) {
     seen.add(current.id);
     path.push(current);
@@ -223,9 +253,13 @@ async function extractTranscriptText(filePath: string): Promise<string> {
       if (legacy && record.type === "compaction" && typeof record.firstKeptEntryIndex === "number") {
         firstKeptEntryId = entries[record.firstKeptEntryIndex - 1]?.id;
       }
+      const activeLeafId = !legacy && (typeof record.activeLeafId === "string" || record.activeLeafId === null)
+        ? record.activeLeafId
+        : undefined;
       entries.push({
         id,
         parentId,
+        ...(activeLeafId !== undefined ? { activeLeafId } : {}),
         type: record.type,
         ...(role === "user" || role === "assistant" ? { texts: textBlocks(message?.content) } : {}),
         ...(firstKeptEntryId ? { firstKeptEntryId } : {}),

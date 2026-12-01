@@ -5,6 +5,7 @@ import { parseMessageOrigin, type MessageOrigin } from "./message-origin";
 import { isClientMessageId } from "./client-message-ids";
 import {
   containsBlobRef,
+  getLeafEntryId,
   invalidateAllSessionScanCaches,
   invalidateSessionFileListCache,
   invalidateSessionScanCache,
@@ -601,6 +602,9 @@ function historyEntryMetadata(entry: SessionEntry): SessionEntry {
   const compact: Record<string, unknown> = {
     type: entry.type, id: entry.id, parentId: entry.parentId, timestamp: entry.timestamp,
   };
+  if (typeof entry.activeLeafId === "string" || entry.activeLeafId === null) {
+    compact.activeLeafId = entry.activeLeafId;
+  }
   if (isClientMessageId(entry.clientMessageId)) compact.clientMessageId = entry.clientMessageId;
   if (entry.type === "message" && isRecord(entry.message)) {
     const message = entry.message;
@@ -665,7 +669,7 @@ function buildHistoryIndex(
       ...(entry.type === "message" && entry.message.role === "custom" ? { legacyCustom: true } : {}),
     };
   });
-  const tipId = loaded.entries.at(-1)?.id ?? null;
+  const tipId = getLeafEntryId(loaded.entries);
   // Detach metadata strings from the parser's JSON source: an ID represented
   // by a sliced V8 string must not pin a multi-megabyte message body.
   const serialized = JSON.stringify({
@@ -811,7 +815,8 @@ function parseTodoPhases(value: unknown): TodoPhase[] | null {
 export function getTodoPhasesFromEntries(entries: SessionEntry[], leafId?: string | null): TodoPhase[] {
   if (leafId === null || entries.length === 0) return [];
   const byId = new Map(entries.map((entry) => [entry.id, entry]));
-  let entry = leafId ? byId.get(leafId) : entries[entries.length - 1];
+  const resolvedLeafId = leafId ? leafId : getLeafEntryId(entries, byId);
+  let entry = resolvedLeafId ? byId.get(resolvedLeafId) : undefined;
   const path: SessionEntry[] = [];
   const seen = new Set<string>();
   while (entry && !seen.has(entry.id)) {
@@ -927,7 +932,8 @@ function selectSessionContext(
   const byId = new Map<string, SessionEntry>();
   for (const e of entries) byId.set(e.id, e);
   if (leafId === null) return empty;
-  const leaf = (leafId ? byId.get(leafId) : undefined) ?? entries.at(-1);
+  const resolvedLeafId = (leafId !== undefined && byId.has(leafId) ? leafId : undefined) ?? getLeafEntryId(entries, byId);
+  const leaf = resolvedLeafId ? byId.get(resolvedLeafId) : undefined;
   if (!leaf) return empty;
 
   // Walk leaf → root, stopping at the first corrupt parent cycle.

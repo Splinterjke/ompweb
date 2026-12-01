@@ -27,6 +27,8 @@ export interface SessionEntryBase {
   id: string;
   parentId: string | null;
   timestamp: string;
+  /** Active conversation leaf preserved by an out-of-band entry (omp). */
+  activeLeafId?: string | null;
   /** Client intent metadata stored on native message/custom-message entries, never sent to the model. */
   clientMessageId?: string;
 }
