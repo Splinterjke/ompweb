@@ -16,6 +16,7 @@ import { Tooltip, Collapsible, CollapsibleTrigger } from "./ui/primitives";
 import { ConfirmDialog } from "./ui/field";
 import { useCopyFeedback } from "@/hooks/useCopyFeedback";
 import { formatCompactNumber } from "@/lib/format";
+import { stripLineSuffix } from "@/lib/file-links";
 import { TaskResultPanel } from "./MessageView-task-panel";
 import { HubResultPanel } from "./MessageView-hub-panel";
 import { OriginMessageView } from "./OriginMessageView";
@@ -1244,10 +1245,18 @@ const ToolCallBlock = memo(function ToolCallBlock({
   // `history://`, `proc://`, `local://`, ... are resolved by omp, not files the viewer can open.
   const hasUrlScheme = rawFilePath !== null && /^[a-z][a-z0-9+.-]*:\/\//i.test(rawFilePath);
   const webUrl = hasUrlScheme && /^https?:\/\//i.test(rawFilePath) ? readTargetWebUrl(rawFilePath) : null;
-  // Strip only a trailing :<line> suffix. Splitting on the first ":" broke
-  // every Windows absolute path (C:\... -> "C") and POSIX filenames
-  // containing a colon; a drive-letter colon is never a line suffix.
-  const cleanFilePath = rawFilePath && !hasUrlScheme ? rawFilePath.replace(/:\d+$/, "") : null;
+  // Strip only a trailing :<line>, :<line>:<col> or :<start>-<end> suffix —
+  // and only for read rows. A read path can carry a line range
+  // (`file.rs:290-300`); a write/edit path is the literal file the tool
+  // wrote, so a colon filename such as `/tmp/report:2024-01` must reach
+  // onOpenFile unchanged. Splitting on the first ":" broke every Windows
+  // absolute path (C:\... -> "C") and POSIX filenames containing a colon; a
+  // drive-letter colon is never a line suffix. A range suffix used to reach
+  // this point verbatim and open a "Not found" file tab named
+  // `file.rs:290-300` (#584).
+  const cleanFilePath = rawFilePath && !hasUrlScheme
+    ? (semantic.action === "Read" ? stripLineSuffix(rawFilePath) : rawFilePath)
+    : null;
 
   return (
     <div className="activity-row" data-activity-operation="true">

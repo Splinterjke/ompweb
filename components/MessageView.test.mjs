@@ -444,7 +444,12 @@ test("tool-row file links keep Windows drive paths and colon filenames intact", 
     // Drive-letter colon is not a line suffix: splitting on ":" opened "C".
     ["C:\\Users\\me\\proj\\src\\file.ts", "C:\\Users\\me\\proj\\src\\file.ts"],
     ["C:/Users/me/proj/src/file.ts:42", "C:/Users/me/proj/src/file.ts"],
+    ["C:/Users/me/proj/src/file.ts:42-50", "C:/Users/me/proj/src/file.ts"],
     ["src/my:file.txt", "src/my:file.txt"],
+    // A :start-end range used to reach onOpenFile verbatim and open a
+    // "Not found" tab named `file.rs:290-300` (#584).
+    ["crates/audigma-configurator/tests/live.rs:290-300", "crates/audigma-configurator/tests/live.rs"],
+    ["src/foo.ts:10:5", "src/foo.ts"],
   ];
   for (const [path, expected] of cases) {
     const openedFiles = [];
@@ -458,6 +463,24 @@ test("tool-row file links keep Windows drive paths and colon filenames intact", 
     // File links render as a clickable span (role="button"), unlike web URLs.
     fireEvent.click(container.querySelector(".activity-file-link"));
     assert.deepEqual(openedFiles, [expected], path);
+    cleanup();
+  }
+});
+
+test("write and edit rows open the literal path without stripping a range suffix", () => {
+  // A write/edit path is the file the tool wrote, not a read selector: a
+  // colon filename such as `report:2024-01` must reach onOpenFile unchanged.
+  for (const toolName of ["write", "edit"]) {
+    const openedFiles = [];
+    const { container } = render(React.createElement(MessageView, {
+      onOpenFile(file) { openedFiles.push(file); },
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", toolCallId: "call-1", toolName, input: { path: "src/report:2024-01" } }],
+      },
+    }));
+    fireEvent.click(container.querySelector(".activity-file-link"));
+    assert.deepEqual(openedFiles, ["src/report:2024-01"], toolName);
     cleanup();
   }
 });
