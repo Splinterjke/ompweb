@@ -13,6 +13,7 @@ import { Alert } from "@/components/ui/field";
 import { ThemedSelect } from "@/components/ui/primitives";
 import { toast } from "@/components/ui/toast";
 import { useI18n } from "@/lib/i18n";
+import { isAgentToolChainDepth, MAX_AGENT_TOOL_CHAIN_DEPTH, MIN_AGENT_TOOL_CHAIN_DEPTH } from "@/lib/agent-tool-limits";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { SettingsTabs, type SettingsTab, SETTINGS_CATEGORIES, getNormalizedActive } from "./SettingsTabs";
 import { copyText } from "@/lib/clipboard";
@@ -207,6 +208,7 @@ const SETTING_INDEX: SettingIndexEntry[] = [
   // Windows Background Service & System Tray
   { id: "auto-resume-sessions", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.autoResumeSessions", descKey: "settingsConfig.autoResumeSessionsDesc", fallbackSection: "System", fallbackLabel: "Resume running sessions after a restart", fallbackDesc: "When omp-web restarts while agents are working, restart those sessions and tell each agent: \"Session interrupted and resumed. Continue as you would have done without the interruption.\" Work in progress at the moment of the restart, such as a running command, is lost." },
   { id: "agent-tools-cross-session", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.agentTools", descKey: "settingsConfig.agentToolsDesc", fallbackSection: "System", fallbackLabel: "Agent tools (cross-session)", fallbackDesc: "Allow cross-session tools and GitHub tools for watching and reading issues and pull requests, writing comments and threads, and managing Actions workflow runs. Requires the GitHub CLI (gh) installed and logged in on this server." },
+  { id: "agent-tool-chain-depth", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.agentToolChainDepth", descKey: "settingsConfig.agentToolChainDepthDesc", fallbackSection: "System", fallbackLabel: "Agent-to-agent chain limit", fallbackDesc: "How many times sessions may pass a message on to each other with new_session or send_to_session before the chain is stopped as a loop. A message you send to a session starts its count again. 0 turns the limit off; the rate limit of 20 calls a minute per session still applies." },
   { id: "github-writes-unasked", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.githubWritesUnasked", descKey: "settingsConfig.githubWritesUnaskedDesc", fallbackSection: "System", fallbackLabel: "Allow agent GitHub writes without asking", fallbackDesc: "Let agents post comments, reply in review threads and resolve threads through this server's gh login without a confirmation each time. Off: each of those comment and thread writes asks in the session first." },
   { id: "github-actions-dispatch", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.githubActionsDispatch", descKey: "settingsConfig.githubActionsDispatchDesc", fallbackSection: "System", fallbackLabel: "Dispatch workflows", fallbackDesc: "Choose whether agents may start GitHub Actions workflows." },
   { id: "github-actions-cancel", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.githubActionsCancel", descKey: "settingsConfig.githubActionsCancelDesc", fallbackSection: "System", fallbackLabel: "Cancel workflow runs", fallbackDesc: "Choose whether agents may cancel running GitHub Actions workflows." },
@@ -483,6 +485,88 @@ function GithubActionsPermissionsSetting() {
       />
     </NativeSetting>
   ));
+}
+
+/** Server-side omp-web setting (lib/web-settings.ts agentToolChainDepth): the cross-session loop cap (#591), 0 for none. */
+function AgentToolChainDepthSetting() {
+  const { t } = useI18n();
+  // The saved value; undefined until loaded.
+  const [saved, setSaved] = useState<number | undefined>(undefined);
+  // What the field shows while it is being edited; saved on blur or Enter.
+  const [draft, setDraft] = useState("");
+  // Blocks a second change until the save lands: two PUTs in flight could finish out of order.
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    fetch("/api/web-settings")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { agentToolChainDepth?: number } | null) => {
+        if (!alive || typeof data?.agentToolChainDepth !== "number") return;
+        setSaved(data.agentToolChainDepth);
+        setDraft(String(data.agentToolChainDepth));
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, []);
+  const commit = async () => {
+    if (saved === undefined || saving) return;
+    const next = draft.trim() === "" ? Number.NaN : Number(draft);
+    // An out-of-range or fractional entry goes back to the saved value rather than reaching the server.
+    if (!isAgentToolChainDepth(next)) {
+      setDraft(String(saved));
+      return;
+    }
+    if (next === saved) {
+      setDraft(String(saved));
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await fetch("/api/web-settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agentToolChainDepth: next }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setSaved(next);
+      setDraft(String(next));
+    } catch (error) {
+      setDraft(String(saved));
+      toast.error(t("settingsConfig.agentToolChainDepthSaveFailed"), error instanceof Error ? error.message : String(error));
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <NativeSetting searchId="agent-tool-chain-depth" label={t("settingsConfig.agentToolChainDepth")} description={t("settingsConfig.agentToolChainDepthDesc")}>
+      <input
+        type="number"
+        inputMode="numeric"
+        min={MIN_AGENT_TOOL_CHAIN_DEPTH}
+        max={MAX_AGENT_TOOL_CHAIN_DEPTH}
+        step={1}
+        aria-label={t("settingsConfig.agentToolChainDepth")}
+        value={draft}
+        disabled={saved === undefined || saving}
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={() => void commit()}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") event.currentTarget.blur();
+          if (event.key === "Escape" && saved !== undefined) setDraft(String(saved));
+        }}
+        style={{
+          width: 80,
+          height: "var(--control-height)",
+          padding: "0 10px",
+          border: "1px solid var(--border)",
+          borderRadius: "var(--radius-control)",
+          background: "var(--bg)",
+          color: "var(--text)",
+          fontSize: "var(--text-sm)",
+        }}
+      />
+    </NativeSetting>
+  );
 }
 
 const UPLOAD_RETENTION_CHOICES: readonly (number | null)[] = [null, 7, 30, 90];
@@ -1992,6 +2076,8 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                 <AutoResumeSessionsSetting />
 
                 <AgentToolsSetting />
+
+                <AgentToolChainDepthSetting />
 
                 <GithubWritesSetting />
 

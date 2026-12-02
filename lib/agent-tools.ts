@@ -3,6 +3,7 @@ import type { HostToolDefinition } from "./pi-types";
 import { formatSessionOriginHeader, type MessageOrigin, type SessionOriginRef } from "./message-origin";
 import type { AgentConfirmPayload } from "./types";
 import { isRecord } from "./type-guards";
+import { DEFAULT_AGENT_TOOL_CHAIN_DEPTH, UNLIMITED_AGENT_TOOL_CHAIN_DEPTH } from "./agent-tool-limits";
 import { startsUnasked, type AgentToolHost } from "./agent-tool-hosts";
 import { GITHUB_TOOL_DEFINITIONS, GITHUB_TOOL_NAMES, executeGithubTool, type GithubToolOps } from "./github/tools";
 
@@ -82,12 +83,8 @@ export const AGENT_TOOL_DEFINITIONS: HostToolDefinition[] = [
 export const MAX_AGENT_TOOL_MESSAGE_CHARS = 100_000;
 /** Per-source rate cap: a runaway agent cannot spam sessions faster than this. */
 export const MAX_AGENT_TOOL_CALLS_PER_MINUTE = 20;
-/**
- * Chain-depth cap: a delivery from session A to session B makes B's depth
- * A's depth + 1. A ping-pong (A→B→A→B…) therefore stops at the cap instead
- * of looping forever. A session never touched by an agent tool has depth 0.
- */
-export const MAX_AGENT_TOOL_CHAIN_DEPTH = 5;
+/** Chain-depth cap: see lib/agent-tool-limits.ts. */
+export { DEFAULT_AGENT_TOOL_CHAIN_DEPTH, MAX_AGENT_TOOL_CHAIN_DEPTH, MIN_AGENT_TOOL_CHAIN_DEPTH, UNLIMITED_AGENT_TOOL_CHAIN_DEPTH } from "./agent-tool-limits";
 export const DEFAULT_WAIT_TIMEOUT_MS = 120_000;
 export const MAX_WAIT_TIMEOUT_MS = 300_000;
 
@@ -170,6 +167,8 @@ export interface AgentToolContext {
   sourceHostLabel: string;
   /** The off-by-default Settings gate (lib/web-settings agentToolsEnabled). */
   enabled: boolean;
+  /** The chain-depth cap (lib/web-settings agentToolChainDepth); 0 is no cap, DEFAULT_AGENT_TOOL_CHAIN_DEPTH when absent. */
+  maxChainDepth?: number;
   guard: AgentToolGuard;
   /** Ask the calling session's user; resolves false when declined or the dialog is dropped. */
   confirm(title: string, payload?: AgentConfirmPayload): Promise<boolean>;
@@ -210,15 +209,16 @@ export class AgentToolGuard {
 
   /**
    * Depth a delivery from `source` to `target` would give `target`.
-   * Throws when that depth would exceed the cap. The depth is only
+   * Throws when that depth would exceed the cap (`limit` 0: no cap, the depth is still tracked). The depth is only
    * recorded (setDepth) after a successful delivery, so a rejected or
    * failed call never advances the chain.
    */
-  checkChainDepth(sourceSessionId: string): number {
+  checkChainDepth(sourceSessionId: string, limit = DEFAULT_AGENT_TOOL_CHAIN_DEPTH): number {
     const depth = this.depthFor(sourceSessionId) + 1;
-    if (depth > MAX_AGENT_TOOL_CHAIN_DEPTH) {
+    if (limit !== UNLIMITED_AGENT_TOOL_CHAIN_DEPTH && depth > limit) {
       throw new Error(
-        `Agent tool chain depth limit exceeded (${MAX_AGENT_TOOL_CHAIN_DEPTH}): sessions messaging each other in a loop are stopped here.`,
+        `Agent tool chain depth limit exceeded (${limit}): sessions messaging each other in a loop are stopped here. `
+          + "A message from the user to this session resets it; the limit is set in Settings → System.",
       );
     }
     return depth;
@@ -226,6 +226,11 @@ export class AgentToolGuard {
 
   setDepth(sessionId: string, depth: number): void {
     this.depthBySession.set(sessionId, depth);
+  }
+
+  /** A person wrote to the session: the agent-to-agent chain it was part of ends there. */
+  resetDepth(sessionId: string): void {
+    this.depthBySession.delete(sessionId);
   }
 
   reset(): void {
@@ -382,7 +387,7 @@ export async function executeAgentTool(
 
   if (toolName === "new_session") {
     ctx.guard.checkRate(ctx.sourceSessionId);
-    const depth = ctx.guard.checkChainDepth(ctx.sourceSessionId);
+    const depth = ctx.guard.checkChainDepth(ctx.sourceSessionId, ctx.maxChainDepth);
     if (record.shareWorkspace !== undefined && typeof record.shareWorkspace !== "boolean") {
       throw new Error('Agent tool argument "shareWorkspace" must be a boolean.');
     }
@@ -451,7 +456,7 @@ export async function executeAgentTool(
   checkMessageLength(message, "message");
   const delivery = parseDelivery(record);
   const { wait, waitTimeoutMs } = parseWait(record);
-  const depth = ctx.guard.checkChainDepth(ctx.sourceSessionId);
+  const depth = ctx.guard.checkChainDepth(ctx.sourceSessionId, ctx.maxChainDepth);
   const sessions = await ops.listSessions();
   const targetSession = sessions.find((session) => session.id === sessionId);
   const hosts = ops.listHosts();

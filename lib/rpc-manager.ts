@@ -2215,6 +2215,7 @@ export class AgentSessionWrapper {
         sourceHostId: this.host.id,
         sourceHostLabel: this.host.label,
         enabled: loadWebServerSettings().agentToolsEnabled,
+        maxChainDepth: loadWebServerSettings().agentToolChainDepth,
         guard: getAgentToolGuard(),
         confirm: (title, payload) => this.confirmFromServer(title, payload, cancel.signal),
         signal: cancel.signal,
@@ -3645,6 +3646,15 @@ declare global {
 function getAgentToolGuard(): AgentToolGuard {
   if (!globalThis.__ompAgentToolGuard) globalThis.__ompAgentToolGuard = new AgentToolGuard();
   return globalThis.__ompAgentToolGuard;
+}
+
+/** A person's message reached the session (#591): every id it answers to starts a new agent-tool chain. */
+export function resetAgentToolChainDepth(...sessionIds: string[]): void {
+  const guard = getAgentToolGuard();
+  for (const sessionId of sessionIds) {
+    if (!sessionId) continue;
+    for (const key of getRpcSessionKeys(sessionId)) guard.resetDepth(key);
+  }
 }
 
 /** omp's command for each agent-tool delivery; the `Record` makes a new delivery fail to compile until it is mapped. */
