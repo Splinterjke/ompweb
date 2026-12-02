@@ -1,13 +1,14 @@
 import { apiErrorResponse, hostOfflineResponse, opErrorResponse, resolveSessionHostOr404 } from "@/lib/api-utils";
 import { HostOpError } from "@/lib/hosts/link-protocol";
-import { invalidateHostSessionList } from "@/lib/hosts/session-index";
+import { invalidateHostSessionList, listSessionsAllHosts } from "@/lib/hosts/session-index";
 import type { SessionReadValue } from "@/lib/hosts/session-ops";
 import { invalidateSessionCaches } from "@/lib/session-reader";
 import { parseJsonWithinLimit, RequestBodyTooLargeError } from "@/lib/bounded-form-data";
-import { clearExitedRpcSession, getLiveRpcSessionIds, getRpcSession, WebRpcError } from "@/lib/rpc-manager";
+import { clearExitedRpcSession, getLiveRpcSessionIds, getRpcSession, getRunningRpcSessions, WebRpcError } from "@/lib/rpc-manager";
 import { forgetSessionReplacementMappings } from "@/lib/message-outbox";
 import { removeSessionWatches } from "@/lib/github/watch-store";
 import { RpcCommandError, RpcCommandTimeoutError } from "@/lib/omp/rpc-process";
+import { forgetSessionPins, placeSessionPin, SessionPinLimitError, setSessionPinned } from "@/lib/session-pin-registry";
 
 /** Session-level failures a client retries instead of treating the request as
  *  applied: omp is busy, restarting or was reset, and the session keeps going.
@@ -52,6 +53,9 @@ function sessionsErrorResponse(error: unknown): Response {
   // wrapper whose link dropped answers 503 `{hostOffline: true}` plus its
   // `delivery` ("refused": nothing left this server).
   if (error instanceof HostOpError || (error instanceof WebRpcError && error.code === "host_offline")) return apiErrorResponse(error);
+  if (error instanceof SessionPinLimitError) {
+    return Response.json({ error: error.message, code: error.code }, { status: 409 });
+  }
   console.error("[api/sessions]", error);
   return Response.json({ error: "Session request failed", code: "session_request_failed" }, { status: 500 });
 }
@@ -148,16 +152,44 @@ export async function GET(
   }
 }
 
-// PATCH /api/sessions/[id]  body: { name: string }
+// PATCH /api/sessions/[id]  body: { name?: string, pinned?: boolean, pinBefore?: string | null } (name or pinned)
+// pinBefore (with pinned: true only) places the pin just before that pinned
+// session, or last when null, moving it if it is already pinned.
 export async function PATCH(
   req: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
   try {
-    const { name } = await parseJsonWithinLimit<{ name?: string }>(req, 64 * 1024);
-    if (typeof name !== "string" || !name.trim()) {
-      return Response.json({ error: "name is required", code: "session_name_required" }, { status: 400 });
+    const body = await parseJsonWithinLimit<{ name?: unknown; pinned?: unknown; pinBefore?: unknown }>(req, 64 * 1024);
+    const pinned = body.pinned;
+    if (pinned !== undefined && typeof pinned !== "boolean") {
+      return Response.json({ error: "pinned must be a boolean", code: "invalid_session_pinned" }, { status: 400 });
+    }
+    const rawPinBefore = body.pinBefore;
+    const pinBefore = rawPinBefore === null || typeof rawPinBefore === "string" ? rawPinBefore : undefined;
+    if (rawPinBefore !== undefined && (pinned !== true || pinBefore === undefined || pinBefore === "" || (pinBefore?.length ?? 0) > 256)) {
+      return Response.json({ error: "pinBefore must be a session id or null, sent with pinned: true", code: "invalid_session_pin_before" }, { status: 400 });
+    }
+    // name is optional only in a pin-only request.
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (body.name !== undefined || pinned === undefined) {
+      if (!name) return Response.json({ error: "name is required", code: "session_name_required" }, { status: 400 });
+    }
+    if (pinned !== undefined) {
+      // Unpinning always succeeds so a stale pin can be cleared; pinning needs
+      // a session that exists (on any host, or live before its first flush).
+      if (pinned) {
+        const resolved = await resolveSessionHostOr404(id);
+        if ("response" in resolved) return resolved.response;
+        const existing = new Set([id, ...(await listSessionsAllHosts()).map((s) => s.id), ...getRunningRpcSessions().map((s) => s.id)]);
+        const exists = (pin: string) => existing.has(pin);
+        if (pinBefore === undefined) setSessionPinned(id, true, exists);
+        else placeSessionPin(id, pinBefore, exists);
+      } else {
+        setSessionPinned(id, false);
+      }
+      if (!name) return Response.json({ ok: true, pinned });
     }
     // A running omp process owns its session file; route the rename through it
     // so the in-memory title cannot clobber ours on the next flush. This runs
@@ -167,7 +199,7 @@ export async function PATCH(
     const rpc = getRpcSession(id);
     if (rpc?.isAlive?.() && typeof rpc.send === "function") {
       try {
-        await rpc.send({ type: "set_session_name", name: name.trim() });
+        await rpc.send({ type: "set_session_name", name });
         renamed = true;
       } catch (error) {
         // The file fallback is only for "nothing was applied": omp answered
@@ -194,7 +226,7 @@ export async function PATCH(
       if (getRpcSession(id)?.isEditingHistory()) {
         throw new WebRpcError("Wait for the history edit to finish", "session_busy");
       }
-      const result = await resolved.host.sessionOps.renameSessionFile(id, name.trim());
+      const result = await resolved.host.sessionOps.renameSessionFile(id, name);
       if (!result.ok) return opErrorResponse(result);
       invalidateHostSessionList(resolved.host.id);
       return Response.json({ ok: true });
@@ -240,6 +272,7 @@ export async function DELETE(
       // The delete succeeded; a watch left behind ends at the outbox's 404 for this session.
       console.warn(`[omp-web] GitHub watches of ${id} were not removed: ${error instanceof Error ? error.message : String(error)}`);
     }
+    forgetSessionPins([id]);
     return Response.json({ ok: true, ...result.value });
   } catch (error) {
     return sessionsErrorResponse(error);
