@@ -1,7 +1,7 @@
 import { execFile } from "child_process";
 import { promisify } from "util";
 import type { Dirent } from "fs";
-import { readdir } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import path from "path";
 import { buildEntriesFromFiles, filterFileEntries, type FileIndexEntry } from "./file-fuzzy";
 import { createGitEnvironment } from "./project-command-env";
@@ -24,6 +24,8 @@ interface FileListing {
   files: string[];
   /** True when even the hard cap was exceeded */
   hardTruncated: boolean;
+  /** True when the listing came from `git ls-files` (and so honours .gitignore) */
+  fromGit: boolean;
 }
 
 interface CacheEntry {
@@ -86,9 +88,9 @@ async function listWithGit(cwd: string): Promise<FileListing | null> {
     const missing = new Set((deleted.status === "fulfilled" ? deleted.value.stdout : "").split("\0").filter(Boolean));
     const all = listed.value.stdout.split("\0").filter((file) => file && !missing.has(file));
     if (all.length > GIT_HARD_CAP) {
-      return { files: all.slice(0, GIT_HARD_CAP), hardTruncated: true };
+      return { files: all.slice(0, GIT_HARD_CAP), hardTruncated: true, fromGit: true };
     }
-    return { files: all, hardTruncated: false };
+    return { files: all, hardTruncated: false, fromGit: true };
   } catch {
     // Not a git repo (or git unavailable) — caller falls back to readdir walk.
     return null;
@@ -123,13 +125,60 @@ async function listWithWalk(cwd: string): Promise<FileListing> {
         }
       } else if (d.isFile()) {
         if (files.length >= WALK_HARD_CAP) {
-          return { files, hardTruncated: true };
+          return { files, hardTruncated: true, fromGit: false };
         }
         files.push(childRel);
       }
     }
   }
-  return { files, hardTruncated };
+  return { files, hardTruncated, fromGit: false };
+}
+
+/**
+ * The directory part of an explicit `@`-query prefix (`scratchpad/D` →
+ * `scratchpad`), or null when the query has no directory prefix. The prefix
+ * must be a plain relative path: no absolute path, no `..` escape, no
+ * pathspec magic (`:(...)`).
+ */
+function explicitPrefixDir(query: string): string | null {
+  const slash = query.lastIndexOf("/");
+  if (slash <= 0) return null;
+  const dir = query.slice(0, slash);
+  if (
+    dir.startsWith("/") || dir.startsWith("~") || dir.startsWith(":")
+    || dir.split("/").some((part) => part === ".." || part === "")
+    || dir.includes("\0")
+  ) return null;
+  return dir;
+}
+
+/**
+ * Files under an explicitly typed directory prefix that the git listing
+ * hides because they are gitignored (#583): the OMP CLI relaxes `.gitignore`
+ * filtering once an explicit existing path prefix into an ignored directory
+ * is typed, and the @ menu should match. Tracked files under the prefix are
+ * already in the main listing; this returns the ignored ones (plus tracked
+ * ones again, which the caller dedups). Null when the listing is not from
+ * git (the readdir walk never applies .gitignore), when the prefix is not an
+ * existing directory under `cwd`, or when git fails.
+ */
+async function listIgnoredUnderPrefix(cwd: string, prefixDir: string): Promise<string[] | null> {
+  try {
+    const info = await stat(path.join(cwd, ...prefixDir.split("/")));
+    if (!info.isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  try {
+    const { stdout } = await execFileAsync(
+      "git",
+      ["-C", cwd, "ls-files", "--cached", "--others", "--ignored", "--exclude-standard", "-z", "--", prefixDir],
+      { timeout: 10_000, maxBuffer: 64 * 1024 * 1024, env: createGitEnvironment({ LC_ALL: "C" }) },
+    );
+    return stdout.split("\0").filter(Boolean);
+  } catch {
+    return null;
+  }
 }
 
 export async function indexWorkspaceFiles(cwd: string, query: string, limit: number, kind: "all" | "file", forceRefresh: boolean): Promise<WorkspaceIndex> {
@@ -156,24 +205,40 @@ export async function indexWorkspaceFiles(cwd: string, query: string, limit: num
 
     if (query) {
       cached.entries ??= buildEntriesFromFiles(cached.listing.files);
+      // An explicitly typed directory prefix relaxes .gitignore filtering
+      // under that prefix (#583, CLI parity): the merged entries are built
+      // per call, never written back into the cache, so general searches
+      // keep hiding ignored files.
+      let entries = cached.entries;
+      const prefixDir = cached.listing.fromGit ? explicitPrefixDir(query) : null;
+      if (prefixDir) {
+        const ignored = await listIgnoredUnderPrefix(cwd, prefixDir);
+        if (ignored && ignored.length > 0) {
+          const seen = new Set(entries.map((entry) => entry.path));
+          const extra = buildEntriesFromFiles(ignored).filter((entry) => !seen.has(entry.path));
+          if (extra.length > 0) entries = [...entries, ...extra];
+        }
+      }
       // Directories score a ranking bonus, so a caller that only renders files
       // must drop them before the limit is applied: "api" in this repo matches
       // 67 directories, which would otherwise consume half the budget and
       // silently push matching files out of the response.
       if (kind === "file") {
-        cached.fileEntries ??= cached.entries.filter((entry) => !entry.isDir);
+        const fileEntries = entries === cached.entries
+          ? (cached.fileEntries ??= cached.entries.filter((entry) => !entry.isDir))
+          : entries.filter((entry) => !entry.isDir);
         // Ask for one past the limit: the extra row never ships, it only tells
         // the panel that the list it shows is incomplete. A listing that hit the
         // hard cap is incomplete the same way, and is worth reporting even
         // though fewer than `limit` rows matched what survived.
-        const ranked = filterFileEntries(cached.fileEntries, query, limit + 1);
+        const ranked = filterFileEntries(fileEntries, query, limit + 1);
         const truncated = ranked.length > limit || cached.listing.hardTruncated;
         return {
           matches: truncated ? ranked.slice(0, limit) : ranked,
           truncated,
         };
       }
-      return { matches: filterFileEntries(cached.entries, query, limit) };
+      return { matches: filterFileEntries(entries, query, limit) };
     }
 
     const { files, hardTruncated } = cached.listing;
