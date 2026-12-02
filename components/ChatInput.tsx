@@ -1579,10 +1579,13 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
 
   // When the client index is truncated (repo larger than the index cap),
   // local filtering cannot see deep files, so queries are also ranked
-  // server-side against the full listing. Local matches render immediately
-  // and are replaced when the (debounced) server result for the current
-  // query arrives; stale responses are ignored via the query/cwd tag.
-  const needsServerSearch = Boolean(atQueryText && fileIndex?.truncated && fileIndex.workspaceKey === fileIndexOwner);
+  // server-side against the full listing. A query with a directory prefix
+  // goes to the server too: the server relaxes .gitignore filtering under
+  // an explicitly typed prefix (#583), which the local listing cannot see.
+  // Local matches render immediately and are replaced when the (debounced)
+  // server result for the current query arrives; stale responses are
+  // ignored via the query/cwd tag.
+  const needsServerSearch = Boolean(atQueryText && fileIndex?.workspaceKey === fileIndexOwner && (fileIndex?.truncated || atQueryText.includes("/")));
   useEffect(() => {
     if (!needsServerSearch || !cwd || !atQueryText) return;
     const workspaceKey = fileIndexOwner;

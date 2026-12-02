@@ -30,6 +30,26 @@ test("file suggestions change hosts even when cwd and typed query stay the same"
   assert.ok(!view.container.textContent.includes("alpha.txt"));
 });
 
+test("a directory prefix asks the server, which can surface gitignored files (#583)", async () => {
+  window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  globalThis.fetch = async (request) => {
+    const url = new URL(String(request), "http://localhost");
+    if (url.pathname === "/api/file-index") {
+      // The plain listing hides gitignored files; the prefixed search surfaces them.
+      if (url.searchParams.get("q") === "scratchpad/D") {
+        return Response.json({ matches: [{ path: "scratchpad/Draft.md", isDir: false }] });
+      }
+      return Response.json({ files: ["keep.ts"], truncated: false });
+    }
+    return Response.json({ jobs: [] });
+  };
+  const props = { draftKey: "prefix-file-suggestions", cwd: "/same", uploadHostId: "host-a", isStreaming: false, onSend: async () => ({ status: "accepted" }), onAbort() {} };
+  const view = render(React.createElement(ChatInput, props));
+  const input = view.container.querySelector("textarea");
+  await userEvent.setup({ document }).type(input, "@scratchpad/D");
+  await waitFor(() => assert.ok(view.container.textContent.includes("scratchpad/Draft.md")));
+});
+
 test("file suggestions retain session authority and reset across same-host sessions", async () => {
   window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
   globalThis.fetch = async (request) => {
