@@ -3,7 +3,7 @@ import type { HostToolDefinition } from "./pi-types";
 import { formatSessionOriginHeader, type MessageOrigin, type SessionOriginRef } from "./message-origin";
 import type { AgentConfirmPayload } from "./types";
 import { isRecord } from "./type-guards";
-import { DEFAULT_AGENT_TOOL_CHAIN_DEPTH, UNLIMITED_AGENT_TOOL_CHAIN_DEPTH } from "./agent-tool-limits";
+import { DEFAULT_AGENT_TOOL_CHAIN_DEPTH, MAX_AGENT_TOOL_CHAIN_DEPTH, UNLIMITED_AGENT_TOOL_CHAIN_DEPTH } from "./agent-tool-limits";
 import { startsUnasked, type AgentToolHost } from "./agent-tool-hosts";
 import { GITHUB_TOOL_DEFINITIONS, GITHUB_TOOL_NAMES, executeGithubTool, type GithubToolOps } from "./github/tools";
 
@@ -176,6 +176,14 @@ export interface AgentToolContext {
   signal?: AbortSignal;
 }
 
+interface ChainState {
+  depth: number;
+  /** Sessions the chain passed through, newest last, each with its epoch when the hop was made. */
+  hops: ReadonlyArray<{ sessionId: string; epoch: number }>;
+}
+
+const EMPTY_CHAIN: ChainState = { depth: 0, hops: [] };
+
 /**
  * Loop + spam guard. Two independent mechanisms, because neither alone
  * stops every loop: the rate cap stops a fast ping-pong, and the chain
@@ -183,7 +191,10 @@ export interface AgentToolContext {
  */
 export class AgentToolGuard {
   private callsBySource = new Map<string, number[]>();
-  private depthBySession = new Map<string, number>();
+  /** Each session's current chain: its depth and the sessions it came through, newest last. */
+  private chains = new Map<string, ChainState>();
+  /** Bumped by every message from a person (resetDepth); a hop recorded under an older epoch is stale. */
+  private epochs = new Map<string, number>();
   private readonly now: () => number;
 
   constructor(now: () => number = Date.now) {
@@ -203,14 +214,32 @@ export class AgentToolGuard {
     this.callsBySource.set(sourceSessionId, recent);
   }
 
+  /**
+   * Hops of the chain that reached `sessionId`, counted since the last time a
+   * person wrote to any session on it (#591). A hop through a session whose
+   * epoch moved on since (resetDepth) is stale: the chain restarts after it.
+   */
+  private current(sessionId: string): ChainState {
+    const state = this.chains.get(sessionId);
+    if (!state) return EMPTY_CHAIN;
+    for (let i = state.hops.length - 1; i >= 0; i--) {
+      const hop = state.hops[i]!;
+      if ((this.epochs.get(hop.sessionId) ?? 0) !== hop.epoch) {
+        const hops = state.hops.slice(i + 1);
+        return { depth: hops.length, hops };
+      }
+    }
+    return state;
+  }
+
   depthFor(sessionId: string): number {
-    return this.depthBySession.get(sessionId) ?? 0;
+    return this.current(sessionId).depth;
   }
 
   /**
-   * Depth a delivery from `source` to `target` would give `target`.
+   * Depth a delivery from `source` would give its target.
    * Throws when that depth would exceed the cap (`limit` 0: no cap, the depth is still tracked). The depth is only
-   * recorded (setDepth) after a successful delivery, so a rejected or
+   * recorded (recordDelivery) after a successful delivery, so a rejected or
    * failed call never advances the chain.
    */
   checkChainDepth(sourceSessionId: string, limit = DEFAULT_AGENT_TOOL_CHAIN_DEPTH): number {
@@ -218,24 +247,41 @@ export class AgentToolGuard {
     if (limit !== UNLIMITED_AGENT_TOOL_CHAIN_DEPTH && depth > limit) {
       throw new Error(
         `Agent tool chain depth limit exceeded (${limit}): sessions messaging each other in a loop are stopped here. `
-          + "A message from the user to this session resets it; the limit is set in Settings → System.",
+          + "A message from the user to any session in the chain resets it; the limit is set in Settings → System.",
       );
     }
     return depth;
   }
 
-  setDepth(sessionId: string, depth: number): void {
-    this.depthBySession.set(sessionId, depth);
+  /** `source` delivered to `target`: the target continues the source's chain one hop further. Returns the target's depth. */
+  recordDelivery(sourceSessionId: string, targetSessionId: string): number {
+    const from = this.current(sourceSessionId);
+    const hop = { sessionId: sourceSessionId, epoch: this.epochs.get(sourceSessionId) ?? 0 };
+    // Only the newest hops can still be found stale; beyond the largest cap the exact path no longer matters.
+    const hops = [...from.hops, hop].slice(-MAX_AGENT_TOOL_CHAIN_DEPTH);
+    const depth = from.depth + 1;
+    this.chains.set(targetSessionId, { depth, hops });
+    return depth;
   }
 
-  /** A person wrote to the session: the agent-to-agent chain it was part of ends there. */
+  /** Seeds a depth with no recorded path (tests). */
+  setDepth(sessionId: string, depth: number): void {
+    this.chains.set(sessionId, { depth, hops: [] });
+  }
+
+  /**
+   * A person wrote to the session: the agent-to-agent chain ends there, for
+   * the session itself and for every session whose chain passed through it.
+   */
   resetDepth(sessionId: string): void {
-    this.depthBySession.delete(sessionId);
+    this.chains.delete(sessionId);
+    this.epochs.set(sessionId, (this.epochs.get(sessionId) ?? 0) + 1);
   }
 
   reset(): void {
     this.callsBySource.clear();
-    this.depthBySession.clear();
+    this.chains.clear();
+    this.epochs.clear();
   }
 }
 
@@ -387,7 +433,7 @@ export async function executeAgentTool(
 
   if (toolName === "new_session") {
     ctx.guard.checkRate(ctx.sourceSessionId);
-    const depth = ctx.guard.checkChainDepth(ctx.sourceSessionId, ctx.maxChainDepth);
+    ctx.guard.checkChainDepth(ctx.sourceSessionId, ctx.maxChainDepth);
     if (record.shareWorkspace !== undefined && typeof record.shareWorkspace !== "boolean") {
       throw new Error('Agent tool argument "shareWorkspace" must be a boolean.');
     }
@@ -442,7 +488,7 @@ export async function executeAgentTool(
         hostId: target.id, hostLabel: target.label, cwd,
       };
     }
-    ctx.guard.setDepth(created.sessionId, depth);
+    ctx.guard.recordDelivery(ctx.sourceSessionId, created.sessionId);
     return created;
   }
 
@@ -456,7 +502,7 @@ export async function executeAgentTool(
   checkMessageLength(message, "message");
   const delivery = parseDelivery(record);
   const { wait, waitTimeoutMs } = parseWait(record);
-  const depth = ctx.guard.checkChainDepth(ctx.sourceSessionId, ctx.maxChainDepth);
+  ctx.guard.checkChainDepth(ctx.sourceSessionId, ctx.maxChainDepth);
   const sessions = await ops.listSessions();
   const targetSession = sessions.find((session) => session.id === sessionId);
   const hosts = ops.listHosts();
@@ -502,6 +548,6 @@ export async function executeAgentTool(
     wait,
     waitTimeoutMs,
   });
-  ctx.guard.setDepth(sessionId, depth);
+  ctx.guard.recordDelivery(ctx.sourceSessionId, sessionId);
   return { ...result, targetSessionName: targetSession?.name ?? null, targetSession: targetRef };
 }
