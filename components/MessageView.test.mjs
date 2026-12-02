@@ -467,6 +467,24 @@ test("tool-row file links keep Windows drive paths and colon filenames intact", 
   }
 });
 
+test("write and edit rows open the literal path without stripping a range suffix", () => {
+  // A write/edit path is the file the tool wrote, not a read selector: a
+  // colon filename such as `report:2024-01` must reach onOpenFile unchanged.
+  for (const toolName of ["write", "edit"]) {
+    const openedFiles = [];
+    const { container } = render(React.createElement(MessageView, {
+      onOpenFile(file) { openedFiles.push(file); },
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", toolCallId: "call-1", toolName, input: { path: "src/report:2024-01" } }],
+      },
+    }));
+    fireEvent.click(container.querySelector(".activity-file-link"));
+    assert.deepEqual(openedFiles, ["src/report:2024-01"], toolName);
+    cleanup();
+  }
+});
+
 test("read paths with a web URL open the fetched page in a new tab without toggling the row", () => {
   const opened = [];
   const originalOpen = window.open;
