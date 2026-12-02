@@ -6,6 +6,7 @@
 import { cpSync, existsSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
+import { resolveBunLicense } from "./bun-license";
 import { pinnedRunner } from "./fetch-runner";
 import { bundledPackageDirs, writeLicenses } from "./licenses";
 import packageJson from "../package.json";
@@ -26,11 +27,22 @@ if (!existsSync(clientPackagesFile)) {
   console.error("No build/client-packages.json: run `npm run build` first.");
   process.exit(1);
 }
-const bunLicense = path.join(import.meta.dir, `bun-LICENSE-${Bun.version}.md`);
-if (!existsSync(bunLicense)) {
-  console.error(`No scripts/bun-LICENSE-${Bun.version}.md: save https://github.com/oven-sh/bun/blob/bun-v${Bun.version}/LICENSE.md there.`);
+// The vendored licence of the embedded Bun runtime. An exact file for this
+// Bun wins; otherwise the newest vendored one is used with a warning naming
+// both versions, so a newer patch release still builds (#582: the old check
+// failed before compilation started on Bun 1.4.5, whose licence is
+// byte-identical to the vendored 1.4.4 one). Bun exposes no licence text at
+// runtime, so the build cannot verify the fallback's bytes — a packager
+// should check them against the upstream file.
+const license = resolveBunLicense(import.meta.dir, Bun.version);
+if (!license) {
+  console.error(`No scripts/bun-LICENSE-*.md: save https://github.com/oven-sh/bun/blob/bun-v${Bun.version}/LICENSE.md as scripts/bun-LICENSE-${Bun.version}.md.`);
   process.exit(1);
 }
+if (!license.exact) {
+  console.warn(`No scripts/bun-LICENSE-${Bun.version}.md: using bun-LICENSE-${license.version}.md (Bun ${license.version}); verify it matches https://github.com/oven-sh/bun/blob/bun-v${Bun.version}/LICENSE.md.`);
+}
+const bunLicense = license.file;
 
 const result = await Bun.build({
   entrypoints: [path.join(root, "server", "binary.ts")],
