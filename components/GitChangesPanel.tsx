@@ -29,15 +29,17 @@ const GIT_POLL_INTERVAL_MS = 5000;
 interface Props {
   cwd: string;
   active?: boolean;
+  sourceSessionId?: string | null;
   hostId: string;
   refreshKey?: number;
-  onOpenFile: (filePath: string, fileName: string) => void;
+  onOpenFile: (filePath: string, fileName: string, sourceSessionId?: string | null) => void;
   onAtMention?: (relativePath: string, isDir: boolean) => void;
   onRefreshDone?: () => void;
 }
 
-async function fetchStatus(cwd: string, hostId: string): Promise<GitStatusResponse> {
+async function fetchStatus(cwd: string, hostId: string, sourceSessionId?: string | null): Promise<GitStatusResponse> {
   const params = new URLSearchParams({ cwd, hostId });
+  if (sourceSessionId) params.set("sessionId", sourceSessionId);
   const res = await fetch(`/api/git/status?${params.toString()}`);
   if (!res.ok) {
     const body = await res.json().catch(() => ({})) as { error?: string; code?: string };
@@ -46,8 +48,9 @@ async function fetchStatus(cwd: string, hostId: string): Promise<GitStatusRespon
   return res.json() as Promise<GitStatusResponse>;
 }
 
-async function fetchPatch(cwd: string, filePath: string, hostId: string): Promise<GitFileDiffResponse> {
+async function fetchPatch(cwd: string, filePath: string, hostId: string, sourceSessionId?: string | null): Promise<GitFileDiffResponse> {
   const params = new URLSearchParams({ cwd, path: filePath, hostId, contents: "1" });
+  if (sourceSessionId) params.set("sessionId", sourceSessionId);
   const res = await fetch(`/api/git/diff?${params.toString()}`);
   if (!res.ok) {
     const body = await res.json().catch(() => ({})) as { error?: string; code?: string };
@@ -56,7 +59,7 @@ async function fetchPatch(cwd: string, filePath: string, hostId: string): Promis
   return res.json() as Promise<GitFileDiffResponse>;
 }
 
-export function GitChangesPanel({ cwd, hostId, active = true, refreshKey, onOpenFile, onAtMention, onRefreshDone }: Props) {
+export function GitChangesPanel({ cwd, hostId, sourceSessionId, active = true, refreshKey, onOpenFile, onAtMention, onRefreshDone }: Props) {
   const { t, tn } = useI18n();
   const [files, setFiles] = useState<GitStatusResponse["files"]>([]);
   const [isRepo, setIsRepo] = useState(false);
@@ -104,7 +107,7 @@ export function GitChangesPanel({ cwd, hostId, active = true, refreshKey, onOpen
         setLoading(true);
         setError(null);
       }
-      fetchStatus(cwd, hostId)
+      fetchStatus(cwd, hostId, sourceSessionId)
         .then((status) => {
           if (cancelled) return;
           const nextFiles = status.isGitRepository ? status.files : [];
@@ -159,7 +162,7 @@ export function GitChangesPanel({ cwd, hostId, active = true, refreshKey, onOpen
       window.clearInterval(interval);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [cwd, hostId, refreshToken, active]);
+  }, [cwd, hostId, sourceSessionId, refreshToken, active]);
 
   useEffect(() => {
     if (!selectedPath) {
@@ -172,7 +175,7 @@ export function GitChangesPanel({ cwd, hostId, active = true, refreshKey, onOpen
     const requestId = ++patchRequestRef.current;
     setPatchLoading(true);
     setPatchError(null);
-    fetchPatch(cwd, selectedPath, hostId)
+    fetchPatch(cwd, selectedPath, hostId, sourceSessionId)
       .then((diff) => {
         if (requestId !== patchRequestRef.current) return;
         setPatchSupported(diff.supported);
@@ -193,7 +196,7 @@ export function GitChangesPanel({ cwd, hostId, active = true, refreshKey, onOpen
         if (requestId === patchRequestRef.current) setPatchLoading(false);
       });
     return () => { patchRequestRef.current = requestId + 1; };
-  }, [cwd, hostId, selectedPath, refreshToken, statusVersion]);
+  }, [cwd, hostId, sourceSessionId, selectedPath, refreshToken, statusVersion]);
 
   const [primaryFiles, attributeFiles] = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -225,11 +228,11 @@ export function GitChangesPanel({ cwd, hostId, active = true, refreshKey, onOpen
         aria-selected={isSelected}
         aria-label={`${name} (${t(GIT_STATUS_LABEL_KEYS[file.status])}${reasonLabel ? `, ${reasonLabel}` : ""})`}
         onClick={() => setSelectedPath(file.filePath)}
-        onDoubleClick={() => onOpenFile(file.filePath, getFileName(file.filePath))}
+        onDoubleClick={() => onOpenFile(file.filePath, getFileName(file.filePath), sourceSessionId)}
         onKeyDown={(e) => {
           if (e.key === "Enter") {
             e.preventDefault();
-            onOpenFile(file.filePath, getFileName(file.filePath));
+            onOpenFile(file.filePath, getFileName(file.filePath), sourceSessionId);
           } else if (e.key === " ") {
             e.preventDefault();
             setSelectedPath(file.filePath);
@@ -318,7 +321,7 @@ export function GitChangesPanel({ cwd, hostId, active = true, refreshKey, onOpen
             type="button"
             onClick={(e) => {
               e.stopPropagation();
-              onOpenFile(file.filePath, getFileName(file.filePath));
+              onOpenFile(file.filePath, getFileName(file.filePath), sourceSessionId);
             }}
             aria-label={t("gitChanges.openFile")}
             style={{

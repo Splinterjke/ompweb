@@ -73,6 +73,7 @@ const eslintConfig = [
   {
     ignores: [
       "dist/**",
+      "build/**",
       "release/**",
       "dist-desktop/**",
       "**/standalone/**",
@@ -108,6 +109,8 @@ const eslintConfig = [
       "ompweb-client-boundary/no-direct-client-api": "error",
     },
   },
+  // The runner drops fields from omp's wire objects by destructuring them out of a rest spread.
+  { files: ["runner/**/*.ts"], rules: { "@typescript-eslint/no-unused-vars": ["error", { ignoreRestSiblings: true }] } },
 ];
 
 export default eslintConfig;

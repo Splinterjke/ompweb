@@ -35,6 +35,9 @@ export function collectErrorCodes() {
   for (const file of listRouteFiles(routeDir)) {
     const src = readFileSync(file, "utf8");
     for (const match of src.matchAll(/code:\s*"([a-z_0-9]+)"/g)) codes.add(match[1]);
+    // A route that throws `ProjectPathError` answers with `code: error.code`, so
+    // its constructor's first argument reaches the wire exactly like a literal.
+    for (const match of src.matchAll(/new\s+ProjectPathError\(\s*"([a-z_0-9]+)"/g)) codes.add(match[1]);
   }
   return [...codes].sort();
 }

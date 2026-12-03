@@ -1,9 +1,14 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
+import { DatabaseSync } from "node:sqlite";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { resolve } from "path";
 import { getAgentDir } from "./omp/paths";
 import { BROWSER_TRANSPORTS, type BrowserTransport, type BrowserTransportState } from "./event-stream-protocol";
 import { DEFAULT_UPLOAD_RETENTION_DAYS, isUploadRetentionDays } from "./upload-limits";
 import { isRecord } from "./type-guards";
+
+export type GithubActionsOperation = "dispatch" | "cancel" | "rerun";
+export type GithubActionsPermission = "deny" | "ask" | "allow";
+export type GithubActionsPermissions = Record<GithubActionsOperation, GithubActionsPermission>;
 
 /** omp-web's own server-side settings (omp's config.yml stays omp's). */
 export interface WebServerSettings {
@@ -18,6 +23,10 @@ export interface WebServerSettings {
    * or SSE reconnect).
    */
   agentToolsEnabled: boolean;
+  /** The GitHub agent tools may post and resolve threads as the server's `gh` account without asking the user each time. */
+  githubWritesUnasked: boolean;
+  /** Per-operation approval policy for GitHub Actions mutations. */
+  githubActionsPermissions: GithubActionsPermissions;
   /**
    * Generate a session title automatically when a session's FIRST run
    * completes (omp's own generator, tried in role order tiny → commit →
@@ -44,6 +53,8 @@ const DEFAULTS: WebServerSettings = {
   autoResumeSessions: true,
   agentToolsEnabled: false,
   autoGenerateSessionTitles: false,
+  githubWritesUnasked: false,
+  githubActionsPermissions: { dispatch: "ask", cancel: "ask", rerun: "ask" },
   agentEnv: {},
   browserTransport: "ws",
   uploadRetentionDays: DEFAULT_UPLOAD_RETENTION_DAYS,
@@ -64,8 +75,68 @@ function readAgentEnvRecord(value: unknown): Record<string, string> {
   return Object.fromEntries(entries);
 }
 
+function readGithubActionsPermissions(value: unknown): GithubActionsPermissions {
+  if (value === undefined) return { ...DEFAULTS.githubActionsPermissions };
+  if (!isRecord(value)) return { dispatch: "deny", cancel: "deny", rerun: "deny" };
+  const operations: GithubActionsOperation[] = ["dispatch", "cancel", "rerun"];
+  if (Object.keys(value).some((operation) => !operations.includes(operation as GithubActionsOperation))) {
+    return { dispatch: "deny", cancel: "deny", rerun: "deny" };
+  }
+  const invalid = operations.some((operation) => {
+    const permission = value[operation];
+    return permission !== undefined && permission !== "deny" && permission !== "ask" && permission !== "allow";
+  });
+  if (invalid) return { dispatch: "deny", cancel: "deny", rerun: "deny" };
+  return {
+    dispatch: (value.dispatch as GithubActionsPermission | undefined) ?? "ask",
+    cancel: (value.cancel as GithubActionsPermission | undefined) ?? "ask",
+    rerun: (value.rerun as GithubActionsPermission | undefined) ?? "ask",
+  };
+}
+
 function settingsPath(): string {
   return resolve(getAgentDir(), "omp-web-settings.json");
+}
+
+function settingsLockPath(): string {
+  return resolve(getAgentDir(), "omp-web-settings.lock.sqlite");
+}
+
+function normalizeSettings(raw: Record<string, unknown>): WebServerSettings {
+  return {
+    autoResumeSessions: raw.autoResumeSessions === true,
+    agentToolsEnabled: raw.agentToolsEnabled === true,
+    autoGenerateSessionTitles: raw.autoGenerateSessionTitles === true,
+    githubWritesUnasked: raw.githubWritesUnasked === true,
+    githubActionsPermissions: readGithubActionsPermissions(raw.githubActionsPermissions),
+    agentEnv: readAgentEnvRecord(raw.agentEnv),
+    browserTransport: BROWSER_TRANSPORTS.find((transport) => transport === raw.browserTransport) ?? "ws",
+    uploadRetentionDays: isUploadRetentionDays(raw.uploadRetentionDays) ? raw.uploadRetentionDays : DEFAULT_UPLOAD_RETENTION_DAYS,
+  };
+}
+
+function parseSettingsRecord(text: string): Record<string, unknown> {
+  const raw: unknown = JSON.parse(text);
+  if (!isRecord(raw)) throw new Error("The settings file must contain a JSON object.");
+  return raw;
+}
+
+function freshSettingsRecord(): Record<string, unknown> | null {
+  try {
+    return parseSettingsRecord(readFileSync(settingsPath(), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+/** Permission reconciliation must use current disk state rather than another process's cached value. */
+export function readWebServerSettingsFromDisk(): WebServerSettings {
+  try {
+    return normalizeSettings(parseSettingsRecord(readFileSync(settingsPath(), "utf8")));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return DEFAULTS;
+    throw error;
+  }
 }
 
 declare global {
@@ -79,19 +150,7 @@ export function loadWebServerSettings(): WebServerSettings {
   if (cached?.path === path) return cached.settings;
   let settings = DEFAULTS;
   try {
-    if (existsSync(path)) {
-      const raw: unknown = JSON.parse(readFileSync(path, "utf8"));
-      if (isRecord(raw)) {
-        settings = {
-          autoResumeSessions: raw.autoResumeSessions === true,
-          agentToolsEnabled: raw.agentToolsEnabled === true,
-          autoGenerateSessionTitles: raw.autoGenerateSessionTitles === true,
-          agentEnv: readAgentEnvRecord(raw.agentEnv),
-          browserTransport: BROWSER_TRANSPORTS.find((transport) => transport === raw.browserTransport) ?? "ws",
-          uploadRetentionDays: isUploadRetentionDays(raw.uploadRetentionDays) ? raw.uploadRetentionDays : DEFAULT_UPLOAD_RETENTION_DAYS,
-        };
-      }
-    }
+    if (existsSync(path)) settings = normalizeSettings(parseSettingsRecord(readFileSync(path, "utf8")));
   } catch {
     // Unreadable settings fall back to the defaults.
   }
@@ -99,22 +158,60 @@ export function loadWebServerSettings(): WebServerSettings {
   return settings;
 }
 
-/** Atomic write (temp file + rename), like the project registry. */
-export function saveWebServerSettings(patch: Partial<WebServerSettings>): WebServerSettings {
+/** Fresh permission gates for shared-agent-dir decisions; neither reader touches the process cache. */
+export function readAgentToolsEnabledFromDisk(): boolean {
+  return freshSettingsRecord()?.agentToolsEnabled === true;
+}
+
+export function readGithubWritesUnaskedFromDisk(): boolean {
+  return freshSettingsRecord()?.githubWritesUnasked === true;
+}
+
+export function readGithubActionsPermissionFromDisk(operation: GithubActionsOperation): GithubActionsPermission {
+  try {
+    return readGithubActionsPermissions(parseSettingsRecord(readFileSync(settingsPath(), "utf8")).githubActionsPermissions)[operation];
+  } catch {
+    return "deny";
+  }
+}
+
+type WebServerSettingsPatch = Omit<Partial<WebServerSettings>, "githubActionsPermissions"> & {
+  githubActionsPermissions?: Partial<GithubActionsPermissions>;
+};
+/** Atomic write (temp file + rename), like the project registry. Private to its user: it holds agentEnv. */
+export function saveWebServerSettings(patch: WebServerSettingsPatch): WebServerSettings {
   const path = settingsPath();
-  const settings = { ...loadWebServerSettings(), ...patch };
   mkdirSync(resolve(path, ".."), { recursive: true });
+  const lockPath = settingsLockPath();
+  closeSync(openSync(lockPath, "a", 0o600));
+  chmodSync(lockPath, 0o600);
+  const lock = new DatabaseSync(lockPath);
   const temp = `${path}.tmp-${process.pid}-${Date.now()}`;
   try {
-    writeFileSync(temp, `${JSON.stringify(settings, null, 2)}\n`, "utf8");
+    lock.exec("PRAGMA busy_timeout = 5000");
+    lock.exec("BEGIN IMMEDIATE");
+    const current = readWebServerSettingsFromDisk();
+    const settings = {
+      ...current,
+      ...patch,
+      githubActionsPermissions: patch.githubActionsPermissions
+        ? { ...current.githubActionsPermissions, ...patch.githubActionsPermissions }
+        : current.githubActionsPermissions,
+    };
+    writeFileSync(temp, `${JSON.stringify(settings, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
     renameSync(temp, path);
+    globalThis.__ompWebSettingsCache = { path, settings };
+    lock.exec("COMMIT");
+    return settings;
+  } catch (error) {
+    if (lock.isTransaction) lock.exec("ROLLBACK");
+    throw error;
   } finally {
     try {
       if (existsSync(temp)) rmSync(temp);
     } catch {
       // ignore cleanup failures
     }
+    lock.close();
   }
-  globalThis.__ompWebSettingsCache = { path, settings };
-  return settings;
 }

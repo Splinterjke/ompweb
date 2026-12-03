@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, statSync } from "fs";
 import { join, normalize as normalizePath } from "path";
 import { getAgentDir } from "./omp/paths";
+import { parseMessageOrigin, type MessageOrigin } from "./message-origin";
 import { isClientMessageId } from "./client-message-ids";
 import {
   invalidateSessionFileListCache,
@@ -55,6 +56,10 @@ async function loadAllSessions(): Promise<SessionInfo[]> {
   for (const s of ompSessions) {
     pathToId.set(sessionPathKey(s.path), s.id);
     knownIds.add(s.id);
+    // The id→path cache serves every reader (spawn --resume, resolveSessionPath,
+    // export, archive), which must find ANY session file that exists — including
+    // the metadata-only ones the visibility filter below hides from the list.
+    cacheSessionPath(s.id, s.path);
   }
 
   // Resolve each unique cwd to its project root (main repo shared by all
@@ -80,7 +85,6 @@ async function loadAllSessions(): Promise<SessionInfo[]> {
     // they cannot appear as a misleading `(no messages)` row.
     .filter(isUserVisibleSession)
     .map((s) => {
-    cacheSessionPath(s.id, s.path);
     const project = s.cwd ? projectByCwd.get(s.cwd) : undefined;
     return {
       path: s.path,
@@ -511,9 +515,30 @@ export function buildSessionContext(
   let compaction: CompactionEntry | null = null;
   const persistedClientMessageIds = new Set<string>();
   const resolvedClientMessageIds = new Set<string>();
+  // The journal names its message by id, so only entries on the active path count: an abandoned branch's are never visited.
+  const journaled = new Map<string, { clientMessageId: string; origin?: MessageOrigin }>();
   for (const entry of path) {
-    if ((entry.type === "message" || entry.type === "custom_message") && isClientMessageId(entry.clientMessageId)) {
-      persistedClientMessageIds.add(entry.clientMessageId);
+    if (entry.type === "custom" && entry.customType === "client-message-entry" && isRecord(entry.data)
+      && isClientMessageId(entry.data.clientMessageId) && typeof entry.data.entryId === "string") {
+      const origin = parseMessageOrigin(entry.data.origin);
+      journaled.set(entry.data.entryId, {
+        clientMessageId: entry.data.clientMessageId,
+        ...(origin ? { origin } : {}),
+      });
+    }
+  }
+  const entryClientIds = new Map<string, { clientMessageId: string; origin?: MessageOrigin }>();
+  for (const entry of path) {
+    if (entry.type === "message" || entry.type === "custom_message") {
+      const journal = journaled.get(entry.id);
+      const clientMessageId = isClientMessageId(entry.clientMessageId) ? entry.clientMessageId : journal?.clientMessageId;
+      if (clientMessageId) {
+        entryClientIds.set(entry.id, {
+          clientMessageId,
+          ...(journal?.origin ? { origin: journal.origin } : {}),
+        });
+        persistedClientMessageIds.add(clientMessageId);
+      }
     } else if (entry.type === "custom" && entry.customType === "client-message-resolution"
       && isRecord(entry.data) && Array.isArray(entry.data.clientMessageIds)) {
       for (const id of entry.data.clientMessageIds) if (isClientMessageId(id)) resolvedClientMessageIds.add(id);
@@ -542,9 +567,13 @@ export function buildSessionContext(
   const messages: AgentMessage[] = [];
   const entryIds: string[] = [];
   const appendEntry = (entry: SessionEntry) => {
+    const correlation = entryClientIds.get(entry.id);
     const message = entry.type === "compaction"
       ? compactionUiMessage(entry, entry.id === compaction?.id)
-      : entryToUiMessage(entry, options);
+      : entryToUiMessage(
+        correlation ? { ...entry, clientMessageId: correlation.clientMessageId } as SessionEntry : entry,
+        correlation?.origin ? { ...options, origin: correlation.origin } : options,
+      );
     if (message) {
       messages.push(message);
       entryIds.push(entry.id);
@@ -788,7 +817,7 @@ function compactionUiMessage(entry: CompactionEntry, active: boolean): CustomMes
 // Returns null for entries that do not map to chat history (metadata, non-message types).
 export function entryToUiMessage(
   entry: SessionEntry,
-  options: { deferThinking?: boolean; deferToolResultImages?: boolean },
+  options: { deferThinking?: boolean; deferToolResultImages?: boolean; origin?: MessageOrigin },
 ): AgentMessage | null {
   switch (entry.type) {
     case "message": {
@@ -796,7 +825,9 @@ export function entryToUiMessage(
       // object is missing; skip them like any other unmappable entry instead
       // of crashing every reader of the file.
       if (!isRecord(entry.message)) return null;
-      const raw = isClientMessageId(entry.clientMessageId) ? { ...entry.message, clientMessageId: entry.clientMessageId } : entry.message;
+      const nativeMessage = { ...entry.message };
+      delete (nativeMessage as Record<string, unknown>).origin;
+      const raw = isClientMessageId(entry.clientMessageId) ? { ...nativeMessage, clientMessageId: entry.clientMessageId } : nativeMessage;
       // omp-only roles are folded into displayable custom messages so the
       // existing role-keyed UI renders them without new components.
       if (raw.role === "developer") {
@@ -844,14 +875,15 @@ export function entryToUiMessage(
         ? toolResultImagesAsUrls(normalizeToolCalls(raw))
         : normalizeToolCalls(raw);
       const message = stripToolResultDetails(normalized);
-      if (!options.deferThinking || message.role !== "assistant") return message;
+      const displayMessage = options.origin && message.role === "user" ? { ...message, origin: options.origin } : message;
+      if (!options.deferThinking || displayMessage.role !== "assistant") return displayMessage;
       // Guard like the loader does for bad lines: normalizeToolCalls passes
       // non-array content through unchanged, so a string-content assistant
       // entry must not 500 the whole context route.
-      if (!Array.isArray(message.content)) return message;
+      if (!Array.isArray(displayMessage.content)) return displayMessage;
       return {
-        ...message,
-        content: message.content.map((block) => {
+        ...displayMessage,
+        content: displayMessage.content.map((block) => {
           if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim() !== "") {
             const { thinking, ...rest } = block;
             return { ...rest, deferred: true };

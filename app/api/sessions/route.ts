@@ -1,6 +1,6 @@
 import { createHash } from "crypto";
 import { listSessionsAllHosts } from "@/lib/hosts/session-index";
-import { getRunningRpcSessionIds, getRunningRpcSessionMeta } from "@/lib/rpc-manager";
+import { getRunningRpcSessions, getRunningRpcSessionMeta } from "@/lib/rpc-manager";
 import { getAutomationSessions } from "@/lib/scheduler-store";
 
 // The session list mixes on-disk sessions with the live runningSessionIds set,
@@ -15,6 +15,8 @@ const SESSION_LIST_HEADERS = {
 
 export async function GET(req: Request) {
   try {
+    const filterId = new URL(req.url).searchParams.get("id");
+
     // Every host's sessions (this machine first, each tagged with its hostId);
     // the automation annotation is main's own scheduler metadata.
     const sessions = await listSessionsAllHosts();
@@ -22,14 +24,28 @@ export async function GET(req: Request) {
     const annotated = automation && Object.keys(automation).length > 0
       ? sessions.map((s) => (automation[s.id] ? { ...s, automation: automation[s.id] } : s))
       : sessions;
-    const runningSessionIds = getRunningRpcSessionIds();
-    const body = { sessions: annotated, runningSessionIds, runningSessionMeta: getRunningRpcSessionMeta() };
+    const runningSessions = getRunningRpcSessions();
+    const runningSessionIds = runningSessions.map((s) => s.id);
+
+    if (filterId) {
+      const matched = annotated.filter((s) => s.id === filterId);
+      const body = { sessions: matched, runningSessionIds, runningSessions, runningSessionMeta: getRunningRpcSessionMeta() };
+      const bodyJson = JSON.stringify(body);
+      return new Response(bodyJson, {
+        headers: { "Content-Type": "application/json", ...SESSION_LIST_HEADERS },
+      });
+    }
+
+    const body = { sessions: annotated, runningSessionIds, runningSessions, runningSessionMeta: getRunningRpcSessionMeta() };
     const bodyJson = JSON.stringify(body);
     const etag = `"${createHash("sha1").update(bodyJson).digest("hex").slice(0, 16)}"`;
+
     if (req.headers.get("if-none-match") === etag) {
       return new Response(null, { status: 304, headers: { ETag: etag, ...SESSION_LIST_HEADERS } });
     }
-    return new Response(bodyJson, { headers: { ETag: etag, "Content-Type": "application/json", ...SESSION_LIST_HEADERS } });
+    return new Response(bodyJson, {
+      headers: { ETag: etag, "Content-Type": "application/json", ...SESSION_LIST_HEADERS },
+    });
   } catch (error) {
     const code = typeof (error as { code?: unknown } | null)?.code === "string"
       ? (error as { code: string }).code

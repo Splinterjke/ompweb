@@ -53,7 +53,6 @@ const { MessageView } = await import("@/components/MessageView");
 const { ChatWindow } = await import("@/components/ChatWindow");
 const { translate } = await import("@/lib/i18n");
 const { AgentSessionWrapper } = await import("@/lib/rpc-manager");
-const { SESSION_EDIT_COMMAND, SESSION_EDIT_RESPONSE_PREFIX } = await import("@/lib/omp/session-edit-extension.mjs");
 
 // The remote-host blocks below assert on toasts. Upstream spies through bun's
 // `mock.module`, which this harness has no equivalent of, so the real `toast`
@@ -178,6 +177,34 @@ class FakeSharedWorker {
             this.port.onmessage?.({ data: { outboxDropped: message.n, ...(error ? { error } : {}) } });
           };
           if (world.outboxDrop) world.outboxDrop(commit);
+        } else if (message.op === "outbox_reconcile") {
+          world.outboxReconciles.push({ sessionId: message.sessionId, confirmedIds: message.confirmedIds });
+          const commit = (error) => {
+            if (!error) {
+              const entries = world.outbox;
+              const confirmed = new Set(message.confirmedIds);
+              const removed = new Set();
+              const sameIntent = (a, b) => a.sessionId === b.sessionId && a.mode === b.mode && a.message === b.message
+                && JSON.stringify(a.images ?? []) === JSON.stringify(b.images ?? [])
+                && JSON.stringify(a.uploads ?? []) === JSON.stringify(b.uploads ?? []);
+              for (const entry of entries) {
+                if (entry.sessionId !== message.sessionId || !confirmed.has(entry.id)) continue;
+                removed.add(entry.id);
+                if (!entry.replaces) continue;
+                const root = entries.find((candidate) => candidate.id === entry.replaces && candidate.sessionId === message.sessionId);
+                if (!root || root.state !== "failed" || !sameIntent(root, entry)) continue;
+                removed.add(root.id);
+                for (const sibling of entries) {
+                  if (sibling.sessionId === message.sessionId && sibling.state === "failed" && sameIntent(sibling, entry)
+                    && (sibling.id === root.id || sibling.replaces === root.id)) removed.add(sibling.id);
+                }
+              }
+              world.outbox = entries.filter((entry) => !removed.has(entry.id));
+              this.port.onmessage?.({ data: { outbox: world.outbox.map((entry) => ({ ...entry, state: entry.state ?? "sending" })) } });
+            }
+            this.port.onmessage?.({ data: { outboxReconciled: message.n, ...(error ? { error } : {}) } });
+          };
+          if (world.outboxReconcile) world.outboxReconcile(message, commit);
           else commit();
         } else if (message.op === "metric") {
           // Sampled telemetry: acknowledged silently, like the worker does.
@@ -207,7 +234,7 @@ function safeParse(text) {
 }
 
 function jsonResponse(status, value) {
-  return { ok: status >= 200 && status < 300, status, json: async () => value };
+  return { ok: status >= 200 && status < 300, status, headers: new Headers(), json: async () => value };
 }
 
 // Backend snapshot the router serves. Tests mutate these between phases.
@@ -226,6 +253,7 @@ const world = {
   btwHistory: new Map(), // sid -> BtwRecord[] served by get_btw_history
   // #403 outbox: the worker's IndexedDB ledger, the dispatcher's gates and
   // the last add (shape {op, n, entry}) the fake worker saw.
+  respond: null, // Optional test-owned HTTP boundary; the real components still consume its DTOs.
   clientMessageStatuses: new Map(), // sid -> explicit native selective-read result, never reconstructed from submitted text
   outbox: [],
   outboxHold: false,
@@ -243,6 +271,8 @@ const world = {
    * entries (`serverOutboxFor(sid)`, else this raw list). */
   hostOffline: false,
   serverOutboxFor: null,
+  outboxReconcile: null, // a test may hold the worker's durable reconcile acknowledgement
+  outboxReconciles: [],
 };
 
 /** The web server's dispatcher (lib/message-outbox.ts), as the harness sees
@@ -302,6 +332,8 @@ async function fetchStub(url, init = {}) {
       return jsonResponse(status, value);
     }
   }
+  const response = world.respond?.(method, u, body, init);
+  if (response) return await response;
 
   let m;
   if ((m = u.match(/\/api\/sessions\/([^/?#]+)\/state/))) {
@@ -411,9 +443,11 @@ const overrides = [
   [globalThis, "SharedWorker", { value: FakeSharedWorker }],
   [globalThis, "fetch", { value: fetchStub }],
   [globalThis, "ResizeObserver", { value: class { observe() {} unobserve() {} disconnect() {} } }],
+  [globalThis, "CSS", { value: globalThis.CSS ?? { escape: (value) => value } }], // Existing TabBar test shim; fixture IDs contain no CSS escapes.
   [window.HTMLElement.prototype, "scrollIntoView", { value() {} }],
   [document, "hidden", { get: () => visibilityState === "hidden" }],
   [document, "visibilityState", { get: () => visibilityState }],
+  [document, "fonts", { value: new window.EventTarget() }],
   [window, "matchMedia", {
     value: (media) => Object.assign(new window.EventTarget(), { matches: false, media }),
   }],
@@ -485,7 +519,7 @@ function sessionInfo(sid) {
   };
 }
 
-async function mountSession(sid, onAgentEnd, options = {}, strictMode = false, onCommit) {
+async function mountSession(sid, onAgentEnd, options = {}, strictMode = false) {
   const session = sid === null ? null : sessionInfo(sid);
   const { result, unmount } = renderHook(() => useAgentSession({
     session, newSessionCwd: null, ...(onAgentEnd ? { onAgentEnd } : {}), ...options,
@@ -522,6 +556,7 @@ function resetWorld() {
   world.btwHistory.clear();
   world.clientMessageStatuses.clear();
   world.abortRestoreQueue = null;
+  world.respond = null;
   world.outbox.length = 0;
   world.outboxHold = false;
   world.outboxCommit = null;
@@ -532,8 +567,12 @@ function resetWorld() {
   world.hostOffline = false;
   world.serverOutboxFor = null;
   world.outboxInflight = null;
+  world.outboxReconcile = null;
+  world.outboxReconciles.length = 0;
+  workerPort?.onmessage?.({ data: { outbox: [] } });
   sessionStorage.clear();
 }
+
 
 function primeSession(sid, messages) {
   world.sessions.set(sid, {
@@ -2172,32 +2211,30 @@ async function attachEditableWrapper(t, native, { holdHistory = false } = {}) {
   const listeners = new Set();
   const historyFrames = [];
   const identityChanges = [];
-  let protocolNegotiated = false;
+  let sawReady = false;
   const emitNative = (frame) => { for (const listener of [...listeners]) listener(frame); };
   const wrapper = new AgentSessionWrapper({
     isAlive: true,
-    async waitReady() { return { type: "ready", protocolVersion: 2 }; },
-    async negotiateProtocol() { protocolNegotiated = true; },
+    async waitReady() { sawReady = true; return { type: "ready", protocolVersion: 2 }; },
     onFrame(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     async sendCommand(command) {
-      assert.equal(protocolNegotiated, true, "commands must wait for readiness and protocol negotiation");
+      assert.equal(sawReady, true, "commands must wait for readiness");
       if (command.type === "get_state") return {
         sessionId: native.sessionId, sessionFile: native.filePath,
         isStreaming: world.agents.get(native.sessionId)?.state?.isStreaming ?? false,
         isCompacting: false, isSettled: true, hasPendingAsyncWork: false, queuedMessageCount: 0,
       };
-      if (command.type === "get_available_commands") return { commands: [{ name: SESSION_EDIT_COMMAND, source: "extension" }] };
-      if (command.type === "prompt" && command.message.startsWith(`/${SESSION_EDIT_COMMAND} `)) {
-        const request = JSON.parse(command.message.slice(SESSION_EDIT_COMMAND.length + 2));
-        const response = await native.command({ type: "edit_message", entryId: request.entryId });
+      if (command.type === "edit_message") {
+        // The native runner command answers itself; a failed edit rejects.
+        const response = await native.command({ type: "edit_message", entryId: command.entryId });
         const value = await response.json();
-        if (native.editOutcome === "persistence-error") {
-          emitNative({ type: "notice", source: "session-persistence", level: "error", message: value.error });
+        if (!response.ok) {
+          if (native.editOutcome === "persistence-error") {
+            emitNative({ type: "notice", source: "session-persistence", level: "error", message: value.error });
+          }
+          throw new Error(value.error ?? "Native history navigation failed");
         }
-        emitNative({ type: "extension_ui_request", method: "notify", message: SESSION_EDIT_RESPONSE_PREFIX + JSON.stringify({
-          requestId: request.requestId, ...(response.ok ? value.data : { error: value.error }),
-        }) });
-        return { agentInvoked: false };
+        return value.data;
       }
       if (command.type === "prompt") { await native.command(command); return { agentInvoked: true }; }
       return {};

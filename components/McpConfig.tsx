@@ -68,7 +68,9 @@ function serverSummary(config: Record<string, unknown>): { type: string; target:
   };
 }
 
-export function McpConfig({ cwd, sessionId }: { cwd: string | null; sessionId?: string | null }) {
+/** `liveOnly`: the session runs on another cluster member. Its live status is read from its running process (never one
+ * started here); servers are changed in the master's configuration, so the switches stay off (spec K7). */
+export function McpConfig({ cwd, sessionId, liveOnly = false }: { cwd: string | null; sessionId?: string | null; liveOnly?: boolean }) {
   const { t } = useI18n();
   const [workspaces, setWorkspaces] = useState<McpWorkspace[]>([]);
   const [activeCwd, setActiveCwd] = useState<string | null>(cwd);
@@ -137,7 +139,21 @@ export function McpConfig({ cwd, sessionId }: { cwd: string | null; sessionId?: 
     try {
       const params = new URLSearchParams();
       if (activeCwd) params.set("cwd", activeCwd);
-      if (sessionId) params.set("sessionId", sessionId);
+      if (sessionId) {
+        params.set("sessionId", sessionId);
+        if (liveOnly) {
+          params.set("attach", "1");
+        } else {
+          // Fresh-spawn opinion for the MCP route (same localStorage key the
+          // chat-switch effect reads): without it a spawn here plants a
+          // non-advisor child that a concurrent prompt then reuses.
+          try {
+            if (localStorage.getItem(`omp-advisor-enabled:${sessionId}`) === "true") params.set("advisor", "1");
+          } catch {
+            // Private mode: omit the opinion, spawn defaults apply.
+          }
+        }
+      }
 
       const read = async (includeLive: boolean) => {
         const requestParams = new URLSearchParams(params);
@@ -199,7 +215,7 @@ export function McpConfig({ cwd, sessionId }: { cwd: string | null; sessionId?: 
     } finally {
       if (generation === loadGeneration.current) setLoading(false);
     }
-  }, [activeCwd, sessionId, t]);
+  }, [activeCwd, sessionId, liveOnly, t]);
 
   const invalidateLoad = useCallback(() => { loadGeneration.current++; }, []);
 
@@ -209,7 +225,7 @@ export function McpConfig({ cwd, sessionId }: { cwd: string | null; sessionId?: 
   }, [load, invalidateLoad]);
 
   const change = async (action: "enable" | "disable" | "reload", name?: string) => {
-    if (!sessionId || changing) return;
+    if (!sessionId || liveOnly || changing) return;
     setChanging(name ?? "reload");
     setMessage(null);
     try {
@@ -1007,7 +1023,7 @@ export function McpConfig({ cwd, sessionId }: { cwd: string | null; sessionId?: 
             <button
               type="button"
               onClick={() => void change("reload")}
-              disabled={!sessionId || loading || !!changing || saving}
+              disabled={!sessionId || liveOnly || loading || !!changing || saving}
               className="ui-focus-ring"
               style={{
                 display: "inline-flex",
@@ -1020,7 +1036,7 @@ export function McpConfig({ cwd, sessionId }: { cwd: string | null; sessionId?: 
                 background: "var(--bg)",
                 color: "var(--text-muted)",
                 fontSize: "calc(11px * var(--ui-font-scale-sm, 1))",
-                cursor: !sessionId || loading || !!changing || saving ? "not-allowed" : "pointer",
+                cursor: !sessionId || liveOnly || loading || !!changing || saving ? "not-allowed" : "pointer",
               }}
             >
               {changing === "reload" ? <LoaderCircle size={13} style={{ animation: "spin 1s linear infinite" }} aria-hidden="true" /> : <RotateCw size={13} aria-hidden="true" />}
@@ -1055,7 +1071,7 @@ export function McpConfig({ cwd, sessionId }: { cwd: string | null; sessionId?: 
 
         <div style={{ padding: 12, display: "flex", flexDirection: "column", gap: 8 }}>
           <div style={{ color: "var(--text-dim)", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))" }}>
-            {t(sessionId ? "mcpConfig.applyHint" : "mcpConfig.selectSessionHint")}
+            {t(liveOnly ? "mcpConfig.clusterLiveHint" : sessionId ? "mcpConfig.applyHint" : "mcpConfig.selectSessionHint")}
           </div>
           <div style={{ display: "flex", alignItems: "flex-start", gap: 6, color: "var(--text-dim)", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))" }}>
             <Info size={14} style={{ flexShrink: 0, marginTop: 1 }} aria-hidden="true" />
@@ -1149,7 +1165,7 @@ export function McpConfig({ cwd, sessionId }: { cwd: string | null; sessionId?: 
                                 {changing === server.name && <LoaderCircle size={12} style={{ animation: "spin 1s linear infinite" }} aria-hidden="true" />}
                                 <ToggleSwitch
                                   checked={server.status !== "disabled"}
-                                  disabled={!sessionId || loading || !!changing || saving}
+                                  disabled={!sessionId || liveOnly || loading || !!changing || saving}
                                   aria-label={t("mcpConfig.serverToggle", { name: server.name })}
                                   onChange={(enabled) => void change(enabled ? "enable" : "disable", server.name)}
                                 />
@@ -1161,7 +1177,7 @@ export function McpConfig({ cwd, sessionId }: { cwd: string | null; sessionId?: 
                             )}
                           </div>
                           <span style={{ marginLeft: 14, fontSize: "calc(10px * var(--ui-font-scale-sm, 1))", color: "var(--text-dim)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {changing === server.name ? t("mcpConfig.applying") : t(`mcpConfig.${statusKey}`)}{server.type ? ` [${server.type}]` : ""}
+                            {changing === server.name ? t("mcpConfig.applying") : t(`mcpConfig.${statusKey}`)}{server.type ? <span style={{ marginLeft: 4 }}>[{server.type}]</span> : null}
                           </span>
                         </div>
                       );

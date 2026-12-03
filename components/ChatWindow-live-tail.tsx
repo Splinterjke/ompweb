@@ -13,7 +13,7 @@ export interface ChatLiveTailProps {
   /** Render the streaming bubble only while the run actually streams. */
   isStreaming: boolean;
   /** Live token rate for the streaming bubble (omp's measured speed). */
-  tokensPerSecond?: number | null;
+  liveTokensPerSecond?: number | null;
   /** Running tools no message renders yet, shown as status rows while tool calls are collapsed. */
   pendingToolHeaders: { id: string; name: string }[];
   /** The transient phase line, shown standalone when no hub bar hosts it. */
@@ -41,17 +41,20 @@ export interface ChatLiveTailProps {
 /** The running turn's live end after the committed transcript: streaming reply,
  *  pending tool rows, the standalone live-status line, `!command` output. */
 export function ChatLiveTail({
-  streamingMessage, isStreaming, tokensPerSecond, pendingToolHeaders, liveStatusText, statusHostExists, bashRunning,
+  streamingMessage, isStreaming, liveTokensPerSecond, pendingToolHeaders, liveStatusText, statusHostExists, bashRunning,
   deferredBash, pendingBash, toolResults, modelNames, cwd, onOpenFile, sessionId,
   toolCallsDefaultCollapsed, toolInputExpanded, thinkingDisplayMode, thinkingAutoFollow, timeFormat,
 }: ChatLiveTailProps) {
   const { t } = useI18n();
   return (
     <>
-      {isStreaming && streamingMessage && (
+      {/* Also while held: a finished reply stays rendered (as finished) until its
+          saved row replaces it — the parent may keep `streamingMessage` after the
+          run settles; `isStreaming` only marks the live state. */}
+      {streamingMessage && (
         <MessageView
           message={streamingMessage as AgentMessage}
-          isStreaming
+          isStreaming={isStreaming}
           modelNames={modelNames}
           cwd={cwd}
           onOpenFile={onOpenFile}
@@ -61,7 +64,7 @@ export function ChatLiveTail({
           thinkingDisplayMode={thinkingDisplayMode}
           thinkingAutoFollow={thinkingAutoFollow}
           timeFormat={timeFormat}
-          liveTokensPerSecond={tokensPerSecond}
+          liveTokensPerSecond={liveTokensPerSecond}
         />
       )}
 

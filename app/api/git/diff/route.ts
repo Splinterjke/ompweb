@@ -1,3 +1,5 @@
+import { apiErrorResponse, opErrorResponse, resolveWorkspaceHost } from "@/lib/api-utils";
+import { LOCAL_HOST_ID } from "@/lib/hosts/registry";
 import { getAllowedFileRoots, isExistingFilePathAllowed, isFilePathAllowed, isPathWithinRootsAllowingMissing, isWindowsAbsolutePath } from "@/lib/file-access";
 import { getGitFileDiff } from "@/lib/git-changes";
 import { getCommitFileDiff, getGitRefDiff } from "@/lib/git-log";
@@ -18,6 +20,17 @@ import { isNonRepositoryError } from "@/lib/git-nonrepo";
 export async function GET(request: Request) {
   try {
     const { searchParams } = new URL(request.url);
+    const hostIdParam = searchParams.get("hostId");
+    const sessionIdParam = searchParams.get("sessionId");
+    // Host-routed diff: a session-bound request or one naming a non-local host
+    // resolves the owning host and runs the diff there (workspace ops with the
+    // session owner). Local or host-less requests keep the local git modes below.
+    if (sessionIdParam || (hostIdParam && hostIdParam !== LOCAL_HOST_ID)) {
+      const resolved = await resolveWorkspaceHost(hostIdParam ?? undefined, sessionIdParam);
+      if ("response" in resolved) return resolved.response;
+      const result = await resolved.host.workspaceOps.gitDiff(resolved.cwd ?? searchParams.get("cwd")?.trim() ?? "", searchParams.get("path")?.trim() ?? "", resolved.owner);
+      return result.ok ? Response.json(result.value) : opErrorResponse(result);
+    }
     const cwd = searchParams.get("cwd")?.trim() ?? "";
     const commitHash = searchParams.get("hash")?.trim() ?? "";
     const filePath = searchParams.get("path")?.trim() ?? "";
@@ -88,6 +101,6 @@ export async function GET(request: Request) {
     return Response.json(await getGitFileDiff(cwd, filePath, wantContents));
 
   } catch (error) {
-    return Response.json({ error: error instanceof Error ? error.message : String(error) }, { status: 500 });
+    return apiErrorResponse(error);
   }
 }

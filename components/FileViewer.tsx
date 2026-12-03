@@ -30,7 +30,7 @@ import { translate, useI18n } from "@/lib/i18n";
 import { resolveLocalFileHref } from "@/lib/file-links";
 import { normalizeDisplayMath, useMarkdownPlugins } from "@/lib/markdown";
 import { markdownCodeRenderer } from "./MarkdownCode";
-import { Tooltip } from "./ui/primitives";
+import { ThemedSelect, Tooltip } from "./ui/primitives";
 import type { GitFileDiffResponse } from "@/lib/git-types";
 import { parseFrontmatter } from "@/lib/frontmatter";
 import { FrontmatterCard } from "./FrontmatterCard";
@@ -861,6 +861,7 @@ function TextFileViewer({ filePath, hostId, cwd, sourceSessionId, onOpenFile, on
 
     try {
       const params = new URLSearchParams({ cwd, path: targetPath, contents: "1", hostId });
+      if (sourceSessionId) params.set("sessionId", sourceSessionId);
       const response = await fetch(`/api/git/diff?${params.toString()}`);
       const next = await response.json() as GitFileDiffResponse & { error?: string };
       if (requestId !== gitDiffRequestRef.current) return;
@@ -868,7 +869,7 @@ function TextFileViewer({ filePath, hostId, cwd, sourceSessionId, onOpenFile, on
     } catch {
       if (requestId === gitDiffRequestRef.current) setGitDiff(null);
     }
-  }, [cwd, hostId]);
+  }, [cwd, hostId, sourceSessionId]);
 
   // Reset per file, not per activation: switching tabs back keeps the user's pick.
   useEffect(() => {
@@ -1128,16 +1129,17 @@ function TextFileViewer({ filePath, hostId, cwd, sourceSessionId, onOpenFile, on
             {displayMode === "source" && (
               <>
                 <Tooltip content={t("fileViewer.highlightLanguage")}>
-                  <select
+                  <ThemedSelect
                     value={languageOverride ?? ""}
-                    onChange={(event) => setLanguageOverride(event.target.value || null)}
+                    onChange={(nextValue) => setLanguageOverride(nextValue || null)}
                     aria-label={t("fileViewer.highlightLanguage")}
                     className="file-viewer-language-select"
-                  >
-                    <option value="">{t("fileViewer.languageAuto", { language: data.language })}</option>
-                    <option value="plaintext">{t("fileViewer.plainText")}</option>
-                    {HIGHLIGHT_LANGUAGES.map((language) => <option key={language} value={language}>{language}</option>)}
-                  </select>
+                    options={[
+                      { value: "", label: t("fileViewer.languageAuto", { language: data.language }) },
+                      { value: "plaintext", label: t("fileViewer.plainText") },
+                      ...HIGHLIGHT_LANGUAGES.map((language) => ({ value: language, label: language })),
+                    ]}
+                  />
                 </Tooltip>
                 <Tooltip content={t("fileViewer.mentionSelectedLines")}>
                   <button

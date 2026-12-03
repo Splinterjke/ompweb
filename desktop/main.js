@@ -1133,7 +1133,6 @@ ipcMain.on("window-control", (event, action) => {
 let autoUpdater = null;
 if (app.isPackaged) {
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { autoUpdater: updater } = require("electron-updater");
     autoUpdater = updater;
     autoUpdater.autoDownload = false; // user confirms before downloading

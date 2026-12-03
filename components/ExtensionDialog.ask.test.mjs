@@ -24,11 +24,23 @@ const extras = {
   recommended: 2,
 };
 
+/** omp's ExtensionAskDialogResultItem for `question`. */
+function result(question, selectedOptions, customInput) {
+  return {
+    id: question.id,
+    question: question.question,
+    options: question.options.map((option) => option.label),
+    multi: question.multi ?? false,
+    selectedOptions,
+    ...(customInput === undefined ? {} : { customInput }),
+  };
+}
+
 function renderAsk(questions) {
   const responses = [];
   render(React.createElement(ExtensionDialog, {
-    request: { type: "extension_ui_request", id: "ask-1", method: "ask", questions },
-    onRespond: (_request, response) => responses.push(response),
+    request: { type: "ui_request", id: 1, method: "askDialog", args: [questions] },
+    onRespond: (_request, value) => responses.push(value),
     attached: true,
   }));
   return responses;
@@ -76,10 +88,11 @@ test("submit sends answers in question order: single choice, multi choices in op
   fireEvent.click(screen.getByRole("radio", { name: "S" }));
   fireEvent.click(screen.getByRole("button", { name: "Submit" }));
   assert.deepEqual(responses, [{
-    answers: [
-      { id: "color", selectedOptions: ["Green"] },
-      { id: "extras", selectedOptions: ["Cheese", "Egg"], customInput: "pickles" },
-      { id: "size", selectedOptions: ["S"] },
+    kind: "submit",
+    results: [
+      { id: "color", question: "Pick a color", options: ["Red", "Green", "Blue"], multi: false, selectedOptions: ["Green"] },
+      { id: "extras", question: "Extras?", options: ["Cheese", "Ham", "Egg"], multi: true, selectedOptions: ["Cheese", "Egg"], customInput: "pickles" },
+      { id: "size", question: "Pick a size", options: ["S", "M"], multi: false, selectedOptions: ["S"] },
     ],
   }]);
 });
@@ -92,23 +105,50 @@ test("single-select Other replaces the radio choice and keeps its text; a radio 
   assert.equal(screen.getByRole("radio", { name: /Green/ }).checked, false);
   assert.equal(otherRadio.checked, true, "typing chooses Other");
   fireEvent.click(screen.getByRole("button", { name: "Submit" }));
-  assert.deepEqual(responses.pop(), { answers: [{ id: "color", selectedOptions: [], customInput: "Teal" }] });
+  assert.deepEqual(responses.pop(), { kind: "submit", results: [result(color, [], "Teal")] });
 
   fireEvent.click(screen.getByRole("radio", { name: "Red" }));
   assert.equal(other.value, " Teal ", "the text stays in its row");
   assert.equal(otherRadio.checked, false, "choosing a radio unchooses Other");
   fireEvent.click(screen.getByRole("button", { name: "Submit" }));
-  assert.deepEqual(responses.pop(), { answers: [{ id: "color", selectedOptions: ["Red"] }] });
+  assert.deepEqual(responses.pop(), { kind: "submit", results: [result(color, ["Red"])] }, "an unchosen Other is not sent");
 
   // Going back into the kept text means answering with it again.
   fireEvent.click(screen.getByRole("radio", { name: /Other/ }));
   assert.equal(otherRadio.checked, true);
   fireEvent.click(screen.getByRole("button", { name: "Submit" }));
-  assert.deepEqual(responses.pop(), { answers: [{ id: "color", selectedOptions: [], customInput: "Teal" }] });
+  assert.deepEqual(responses.pop(), { kind: "submit", results: [result(color, [], "Teal")] });
 });
 
-test("Cancel answers cancelled", async () => {
+test("a chosen but blank Other blocks single-select Submit, and clearing the text unchooses it", () => {
+  renderAsk([size]);
+  const otherRadio = screen.getByRole("radio", { name: /Other/ });
+  const field = screen.getByRole("group", { name: /Pick a size/ }).querySelector("textarea");
+  fireEvent.click(otherRadio);
+  assert.equal(screen.getByRole("button", { name: "Submit" }).disabled, true, "Other without text is not an answer");
+  fireEvent.change(field, { target: { value: "XL" } });
+  assert.equal(screen.getByRole("button", { name: "Submit" }).disabled, false);
+  fireEvent.change(field, { target: { value: "" } });
+  assert.equal(otherRadio.checked, false, "clearing the text unchooses Other");
+});
+
+test("multi-select Other is a checkbox alongside the options, and unchecking keeps its text", () => {
+  const responses = renderAsk([extras]);
+  const other = screen.getByRole("checkbox", { name: /Other/ });
+  const field = screen.getByRole("group", { name: /Extras\?/ }).querySelector("textarea");
+  fireEvent.click(screen.getByRole("checkbox", { name: /Cheese/ }));
+  fireEvent.change(field, { target: { value: "Pickles" } });
+  assert.equal(screen.getByRole("checkbox", { name: /Cheese/ }).checked, true, "multi keeps its choices");
+  // Typing chose Other; unticking it keeps the text but stops counting it.
+  fireEvent.click(other);
+  assert.equal(other.checked, false);
+  assert.equal(field.value, "Pickles");
+  fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+  assert.deepEqual(responses.pop(), { kind: "submit", results: [result(extras, ["Cheese"])] });
+});
+
+test("Cancel answers with no value", () => {
   const responses = renderAsk([color]);
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-  assert.deepEqual(responses, [{ cancelled: true }]);
+  assert.deepEqual(responses, [undefined]);
 });

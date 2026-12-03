@@ -8,13 +8,16 @@ import type {
   CustomMessage,
   ExitedRpcSession,
   ExtensionStatusItem,
-  ExtensionUiRequest,
   ExtensionWidgetItem,
   OutboxEntry,
   OutboxMode,
   SessionInfo,
   SessionTreeNode,
   ToolResultMessage,
+  UiCustomFrame,
+  UiDialogRequest,
+  UiDialogValue,
+  UiPresentationFrame,
 } from "@/lib/types";
 import { normalizeToolCalls } from "@/lib/normalize";
 import type { ThinkingModelMeta } from "@/lib/thinking-levels";
@@ -26,7 +29,6 @@ import { readQueueSnapshot } from "@/lib/client-message-ids";
 import type { HostStatus } from "@/lib/hosts/host";
 import type { WorkspaceFileSource } from "@/lib/workspace-types";
 import { newChatDraftKey, remoteHostId } from "@/lib/project-ordering";
-import { parseSkillDiagnosticsSnapshot, type SkillDiagnosticsSnapshot } from "@/lib/skill-diagnostics";
 import { clearDraft, getDraft, mergeRecoveredText, recoverDraft, setDraft, toDraftImages, type ChatDraft, type ChatDraftImage } from "@/lib/draft-store";
 import { createHttpSseClient, type OmpwebClient, type EventSubscription } from "@/lib/client";
 import { formatExitedSessionNotice, translate } from "@/lib/i18n";
@@ -43,8 +45,10 @@ import { getPreferredToolPreset, setPreferredToolPreset } from "@/lib/tool-prese
 import { expandWebSlashCommand } from "@/lib/web-slash-commands";
 import { validateOutgoingPrompt } from "@/lib/image-attachments";
 import { createActiveGoal, parseActiveGoal, type ActiveGoal, type ActivePlan } from "@/lib/web-mode-state";
-import type { HostToolDefinition, HostUriSchemeDefinition, QueuedMessages, RpcAskDialogAnswer, RpcAvailableSlashCommand, SessionStatsInfo, SlowModeScope, TodoPhase, UsageLimitState } from "@/lib/pi-types";
+import type { HostToolDefinition, HostUriSchemeDefinition, QueuedMessages, RpcAvailableSlashCommand, SessionStatsInfo, SlowModeScope, TodoPhase, UsageLimitState } from "@/lib/pi-types";
 import { isRecord } from "@/lib/type-guards";
+import { reconcileOutbox } from "@/lib/event-stream";
+import { parseSkillDiagnosticsSnapshot, type SkillDiagnosticsSnapshot } from "@/lib/skill-diagnostics";
 
 // Stable across renders and HMR: the default transport for every hook instance.
 const defaultHttpClient: OmpwebClient = createHttpSseClient();
@@ -303,11 +307,9 @@ function toThinkingModelMeta(model: { provider?: string; id?: string; name?: str
   return { provider: model.provider, modelId: model.id, name: model.name, reasoning: model.reasoning, thinking: model.thinking };
 }
 
-type ExtensionUiDialogRequest = Extract<ExtensionUiRequest, { method: "select" | "confirm" | "input" | "editor" | "ask" }>;
-type ExtensionUiCustomRequest = Extract<ExtensionUiRequest, { method: "custom" }>;
-// omp's rpc-ui frames add open_url (OAuth) and cancel on top of lib/types' union.
+// omp's rpc-ui frames add open_url (OAuth) and cancel on top of lib/types' dialog union.
 type IncomingExtensionUiRequest =
-  | ExtensionUiRequest
+  | UiDialogRequest
   | { type: "extension_ui_request"; id: string; method: "open_url"; url: string; launchUrl?: string; instructions?: string }
   | { type: "extension_ui_request"; id: string; method: "cancel"; targetId: string };
 export type NoticeType = "info" | "success" | "warning" | "error";
@@ -366,6 +368,12 @@ export interface UseAgentSessionOptions {
   newSessionCwd: string | null;
   /** Host a fresh chat is created on; a started session carries its own `hostId`. This machine when absent. */
   newSessionHostId?: string;
+  newSessionCreationId?: string;
+  newSessionPoolId?: string;
+  newSessionProjectId?: string;
+  /** Frozen ensure_session configuration retained by the existing navigation view. */
+  newSessionInitialization?: string;
+  onNewSessionInitialization?: (body: string) => void;
   advisorEnabled?: boolean;
   onAgentEnd?: () => void;
   onSessionCreated?: (session: SessionInfo) => void;
@@ -399,10 +407,10 @@ const AGENT_STATE_RECONCILE_MS = 15_000;
 // Stop waits at most this long to take queued messages back before aborting.
 const WITHDRAW_BEFORE_ABORT_MS = 1_500;
 const BASH_STATE_RECONCILE_MS = 1_000;
-// A cold `omp --mode rpc-ui` spawn (extension + skill + LSP discovery) can take
+// A cold ompweb-omp start (extension + skill + LSP discovery) can take
 // far longer than a few seconds, and the SSE route may only answer once the
 // child is ready. Give up only after the child would have timed out anyway
-// (rpc-process waitReady is 120s server-side) rather than dropping the prompt.
+// (rpc-process waitReady, server-side) rather than dropping the prompt.
 const EVENT_STREAM_CONNECT_TIMEOUT_MS = 60_000;
 // Tell the user something is happening if the stream is still connecting.
 const EVENT_STREAM_SLOW_CONNECT_MS = 4_000;
@@ -783,10 +791,14 @@ function unrecordedHeldBash<T extends { command: string; after: number }>(messag
     return !run;
   });
 }
+function reconcileConfirmedLocalOutbox(sessionId: string, localEntries: LocalOutboxEntry[], confirmedIds: ReadonlySet<string>): Promise<void> {
+  const ids = localEntries.filter((entry) => entry.sessionId === sessionId && entry.replaces !== undefined && confirmedIds.has(entry.id)).map((entry) => entry.id);
+  return ids.length ? reconcileOutbox(sessionId, ids) : Promise.resolve();
+}
 
 export function useAgentSession(opts: UseAgentSessionOptions) {
   const {
-    session, newSessionCwd, newSessionHostId, onAgentEnd, onSessionCreated, onSessionForked, onSessionMoved,
+    session, newSessionCwd, newSessionHostId, newSessionCreationId, newSessionPoolId, newSessionProjectId, newSessionInitialization, onNewSessionInitialization, onAgentEnd, onSessionCreated, onSessionForked, onSessionMoved,
     modelsRefreshKey, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange,
     onOpenFile, onOpenUrl,
   } = opts;
@@ -794,7 +806,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // interface; HttpSseAdapter is the default so behavior is unchanged.
   const client = useMemo(() => opts.client ?? defaultHttpClient, [opts.client]);
   const reducedMotion = usePrefersReducedMotion();
-  const isNew = session === null && newSessionCwd !== null;
+  const pooled = Boolean(newSessionPoolId && newSessionProjectId && newSessionCreationId);
+  const isNew = session === null && (newSessionCwd !== null || Boolean(newSessionCreationId || newSessionPoolId || newSessionProjectId));
 
   const [data, setData] = useState<SessionData | null>(null);
   const [loading, setLoading] = useState(!isNew);
@@ -899,7 +912,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   retryInfoRef.current = retryInfo;
   const [contextUsage, setContextUsage] = useState<{ percent: number | null; contextWindow: number; tokens: number | null } | null>(null);
   const [systemPrompt, setSystemPrompt] = useState<string | null>(null);
-  const [skillDiagnostics, setSkillDiagnostics] = useState<SkillDiagnosticsSnapshot | null>(null);
   const [forkingEntryId, setForkingEntryId] = useState<string | null>(null);
   const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
   const [currentModelOverride, setCurrentModelOverride] = useState<{ provider: string; modelId: string } | null>(null);
@@ -956,14 +968,26 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const knownSlashCommandNamesRef = useRef<string[]>([]);
   const warnedSlashCommandsRef = useRef(new Set<string>());
   const [noticeState, dispatchNotice] = useReducer(noticeReducer, { visible: [], pending: [] });
+  const addNotice = useCallback((notice: { id?: string; message: string; type?: NoticeType }) => {
+    const message = notice.message.trim();
+    if (!message) return;
+    dispatchNotice({
+      type: "add",
+      notice: {
+        id: notice.id ?? createNoticeId(),
+        message,
+        type: notice.type ?? "info",
+      },
+    });
+  }, []);
   const [sessionStatsOverride, setSessionStatsOverride] = useState<SessionStatsInfo | null>(null);
-  const [extensionDialog, setExtensionDialog] = useState<ExtensionUiDialogRequest | null>(null);
+  const [extensionDialog, setExtensionDialog] = useState<UiDialogRequest | null>(null);
   const extensionDialogClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const locallyAnsweredDialogRef = useRef<string | null>(null);
+  const locallyAnsweredDialogRef = useRef<UiDialogRequest["id"] | null>(null);
   useEffect(() => () => {
     if (extensionDialogClearTimerRef.current) clearTimeout(extensionDialogClearTimerRef.current);
   }, []);
-  const [extensionCustomUi, setExtensionCustomUi] = useState<ExtensionUiCustomRequest | null>(null);
+  const [extensionCustomUi, setExtensionCustomUi] = useState<UiCustomFrame | null>(null);
   const [extensionStatuses, setExtensionStatuses] = useState<ExtensionStatusItem[]>([]);
   const [extensionWidgets, setExtensionWidgets] = useState<ExtensionWidgetItem[]>([]);
   const [queuedMessages, setQueuedMessages] = useState<QueuedMessages>(EMPTY_QUEUE);
@@ -1010,6 +1034,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // snapshot has covered yet. Existing-session sends hold here as dimmed
   // bubbles until omp's own frames show the message committed.
   const [localOutbox, setLocalOutbox] = useState<LocalOutboxEntry[]>([]);
+  const localOutboxRef = useRef(localOutbox);
   const [storedOutbox, setStoredOutbox] = useState<OutboxEntry[]>([]);
   const [serverOutbox, setServerOutbox] = useState<ServerOutbox>(EMPTY_SERVER_OUTBOX);
   const serverOutboxRef = useRef<ServerOutbox>(EMPTY_SERVER_OUTBOX);
@@ -1021,6 +1046,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // Keyed on the viewed session: a switch must not bleed held bubbles over.
     [session?.id, localOutbox, storedOutbox, serverOutbox],
   );
+  const [skillDiagnostics, setSkillDiagnostics] = useState<SkillDiagnosticsSnapshot | null>(null);
   // Orders get_state responses, the setter reply, and SSE updates so a response
   // started before a newer frame cannot overwrite it.
   const skillDiagnosticsSeqRef = useRef(0);
@@ -1073,7 +1099,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // wait. The owner that replaces/unmounts the subscription settles it.
   const cancelPendingConnectRef = useRef<(() => void) | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reportedCreationErrorsRef = useRef(new WeakSet<Error>());
   const sessionIdRef = useRef<string | null>(session?.id ?? null);
+  const creationBodyRef = useRef<{ json: string; advisor: boolean } | null>(null);
+  const createdOwnerRef = useRef<{ cwd: string; hostId?: string } | null>(null);
   const btw = useBtw(sessionIdRef);
   const { applyEvent: applyBtwFrame, refreshHistory: refreshBtwHistory, reconcile: reconcileBtw, openHistory: openBtwHistory, ask: sendBtw } = btw;
   // A btw ask can wait seconds on spawn + SSE attach: a second Enter must not send it twice.
@@ -1931,20 +1960,22 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const promoteNewSession = useCallback((messageCount = 0, firstMessage?: string) => {
     firstMessage ??= translate("agentSession.noMessages");
     const sid = sessionIdRef.current;
-    if (!isNew || !newSessionCwd || !sid || newSessionPromotedRef.current) return;
+    if (!isNew || !sid || newSessionPromotedRef.current) return;
+    if (pooled && (!createdOwnerRef.current?.hostId || !createdOwnerRef.current.cwd)) return;
     newSessionPromotedRef.current = true;
     onSessionCreated?.({
       id: sid,
       path: "",
-      cwd: newSessionCwd,
+      cwd: createdOwnerRef.current?.cwd ?? newSessionCwd ?? "",
       name: undefined,
       created: new Date().toISOString(),
       modified: new Date().toISOString(),
       messageCount,
       firstMessage,
-      ...(newSessionHostId ? { hostId: newSessionHostId } : {}),
+      ...(createdOwnerRef.current?.hostId ? { hostId: createdOwnerRef.current.hostId } : newSessionHostId ? { hostId: newSessionHostId } : {}),
+      ...(pooled ? { poolId: newSessionPoolId, projectId: newSessionProjectId, projectKey: `pool:${newSessionPoolId}:${newSessionProjectId}` } : {}),
     });
-  }, [isNew, newSessionCwd, newSessionHostId, onSessionCreated]);
+  }, [isNew, newSessionCwd, newSessionHostId, newSessionPoolId, newSessionProjectId, pooled, onSessionCreated]);
 
   // Assigned after connectEvents is defined. A runtime created for an empty
   // chat emits its startup frames before any stream exists, so it must be
@@ -1953,29 +1984,41 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const ensureNewSession = useCallback(async () => {
     if (sessionIdRef.current) return sessionIdRef.current;
-    if (!isNew || !newSessionCwd) return sessionIdRef.current;
+    if (!isNew) return sessionIdRef.current;
+    if ((newSessionCreationId || newSessionPoolId || newSessionProjectId) && !pooled) throw new Error(translate("agentSession.invalidPoolTarget"));
     if (ensuringNewSessionRef.current) return ensuringNewSessionRef.current;
 
     const promise = (async () => {
       const selectedModel = newSessionModel ?? newSessionDefaultModel;
       if (selectedModel) setPendingModel(selectedModel);
       const toolNames = getToolNamesForPreset(toolPreset);
+      const request = {
+        ...(pooled
+          ? { creationId: newSessionCreationId, poolId: newSessionPoolId, projectId: newSessionProjectId }
+          : { cwd: newSessionCwd, ...(newSessionHostId ? { hostId: newSessionHostId } : {}) }),
+        type: "ensure_session",
+        toolNames,
+        ...(selectedModel ? { provider: selectedModel.provider, modelId: selectedModel.modelId } : {}),
+        ...(thinkingLevel !== "auto" ? { thinkingLevel } : {}),
+        ...(advisorEnabled ? { advisor: true } : {}),
+      };
+      // A journal ID describes one immutable initialization, even after a lost answer.
+      if (pooled && creationBodyRef.current === null) {
+        const initialization: unknown = newSessionInitialization ? JSON.parse(newSessionInitialization) : request;
+        if (!isRecord(initialization) || initialization.type !== "ensure_session" || initialization.creationId !== newSessionCreationId || initialization.poolId !== newSessionPoolId || initialization.projectId !== newSessionProjectId || "cwd" in initialization || "hostId" in initialization || "message" in initialization) {
+          throw new Error(translate("agentSession.invalidPoolTarget"));
+        }
+        creationBodyRef.current = { json: newSessionInitialization ?? JSON.stringify(request), advisor: initialization.advisor === true };
+        onNewSessionInitialization?.(creationBodyRef.current.json);
+      }
       const res = await fetch("/api/agent/new", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          cwd: newSessionCwd,
-          ...(newSessionHostId ? { hostId: newSessionHostId } : {}),
-          type: "ensure_session",
-          toolNames,
-          ...(selectedModel ? { provider: selectedModel.provider, modelId: selectedModel.modelId } : {}),
-          ...(thinkingLevel !== "auto" ? { thinkingLevel } : {}),
-          ...(advisorEnabled ? { advisor: true } : {}),
-        }),
+        body: pooled ? creationBodyRef.current!.json : JSON.stringify(request),
       });
-      const body = await res.json().catch(() => ({})) as { sessionId?: unknown; error?: string; code?: string; hostOffline?: boolean; delivery?: string };
-      const offline = res.status === 503 && body.hostOffline === true;
-      if (!res.ok && !offline) throw new Error(body.error || body.code ? formatApiError(body) : `HTTP ${res.status}`);
+      const body = await res.json().catch(() => ({})) as { sessionId?: unknown; hostId?: string; cwd?: string; error?: string; code?: string; hostOffline?: boolean; delivery?: string };
+      const offline = res.status === 503 && (body.hostOffline === true || typeof body.sessionId === "string");
+      if (!res.ok && !offline) throw new Error(formatApiError({ ...body, error: body.error ?? `HTTP ${res.status}` }));
       // A host that dropped after the spawn keeps the session (503 with its id):
       // adopt it, so a retry sends there instead of starting a second session.
       const realId = typeof body.sessionId === "string" && body.sessionId ? body.sessionId : null;
@@ -1984,9 +2027,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         return null;
       }
       sessionIdRef.current = realId;
+      createdOwnerRef.current = { cwd: body.cwd ?? (pooled ? "" : newSessionCwd ?? ""), hostId: body.hostId ?? (pooled ? undefined : newSessionHostId) };
+      if (pooled && (!createdOwnerRef.current.hostId || !createdOwnerRef.current.cwd)) throw new Error(translate("agentSession.uploadOwnerUnavailable"));
       // The toggle handler could not persist while the chat had no id; carry
       // the pre-prompt choice over so it survives a reload after this point.
-      if (advisorEnabled) {
+      if (pooled ? creationBodyRef.current!.advisor : advisorEnabled) {
         setSessionAdvisorSpawn(realId, true);
         try {
           localStorage.setItem(`omp-advisor-enabled:${realId}`, "true");
@@ -1999,9 +2044,19 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (hookAliveRef.current && !btwAskPendingRef.current) {
         observeCreatedSessionRef.current?.(realId);
       }
-      if (offline) throw new HostOfflineError(formatApiError(body), body.delivery === "unknown");
+      if (offline) {
+        if (hookAliveRef.current && !pooled) promoteNewSession();
+        if (pooled && body.delivery === "unknown" && body.hostOffline !== true) throw new Error(formatApiError(body));
+        throw new HostOfflineError(formatApiError(body), body.delivery === "unknown");
+      }
       return realId;
-    })();
+    })().catch((error: unknown) => {
+      if (!pooled) throw error;
+      const failure = error instanceof Error ? error : new Error(String(error));
+      reportedCreationErrorsRef.current.add(failure);
+      if (hookAliveRef.current) addNotice({ type: "error", message: failure.message });
+      throw failure;
+    });
 
     ensuringNewSessionRef.current = promise;
     try {
@@ -2009,7 +2064,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     } finally {
       ensuringNewSessionRef.current = null;
     }
-  }, [advisorEnabled, isNew, newSessionCwd, newSessionHostId, newSessionModel, newSessionDefaultModel, toolPreset, thinkingLevel]);
+  }, [advisorEnabled, isNew, pooled, newSessionCwd, newSessionHostId, newSessionCreationId, newSessionPoolId, newSessionProjectId, newSessionInitialization, onNewSessionInitialization, newSessionModel, newSessionDefaultModel, toolPreset, thinkingLevel, promoteNewSession, addNotice]);
+
+  const resolveUploadHost = useCallback(async () => {
+    const sid = sessionIdRef.current ?? await ensureNewSession();
+    if (!sid) throw new Error(translate("agentSession.uploadOwnerUnavailable"));
+    const hostId = createdOwnerRef.current?.hostId ?? session?.hostId;
+    if (pooled && !hostId) throw new Error(translate("agentSession.uploadOwnerUnavailable"));
+    return hostId ?? "local";
+  }, [ensureNewSession, pooled, session?.hostId]);
 
   // The system panel may initialize a dormant session, but must not create a
   // prompt or model run just to inspect the resolved system prompt.
@@ -2300,6 +2363,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       serverOutboxRef.current = applyOutboxSnapshot(serverOutboxRef.current, entries, settledIds, nativeSettledIds);
       setServerOutbox(serverOutboxRef.current);
     }
+    void reconcileConfirmedLocalOutbox(sid, localOutbox, serverOutboxRef.current.seen)
+      .catch((error) => console.warn(`[omp-web] browser outbox reconciliation failed: ${error instanceof Error ? error.message : String(error)}`));
     // Held messages open the session channel even without a wrapper: follow
     // their delivery instead of showing a bubble that never resolves.
     if (entries.length > 0 && !eventSourceRef.current) void connectEvents(sid);
@@ -2311,12 +2376,19 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // or settles it).
   useEffect(() => subscribeOutbox((event) => {
     if ("entries" in event) {
+      // Read by a Retry before React renders: a copy waiting in IndexedDB must block another at once.
+      localOutboxRef.current = event.entries;
       setLocalOutbox(event.entries);
       serverOutboxRef.current = rememberLocalOutbox(serverOutboxRef.current, event.entries, sessionIdRef.current);
       setServerOutbox(serverOutboxRef.current);
+      const sid = sessionIdRef.current;
+      if (sid) void reconcileConfirmedLocalOutbox(sid, event.entries, serverOutboxRef.current.seen)
+        .catch((error) => console.warn(`[omp-web] browser outbox reconciliation failed: ${error instanceof Error ? error.message : String(error)}`));
       return;
     }
     const { stored } = event;
+    // Server confirmation or a locally proven browser-only root retires the original before outbox_update arrives.
+    if (stored.replaces) markOutboxRepresented([stored.replaces]);
     const sid = sessionIdRef.current;
     if (stored.sessionId !== sid) return;
     serverOutboxRef.current = rememberOutboxEntries(serverOutboxRef.current, [stored]);
@@ -2328,43 +2400,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
     // The server holds it now, so the channel opens even without a wrapper.
     if (hookAliveRef.current && sid && !eventSourceRef.current) void connectEvents(sid);
-  }), [connectEvents]);
-
-  const respondToExtensionUi = useCallback(async (
-    request: ExtensionUiDialogRequest,
-    response: { value: string } | { confirmed: boolean } | { cancelled: true } | { answers: RpcAskDialogAnswer[] },
-  ) => {
-    const sid = sessionIdRef.current;
-    if (!sid) {
-      setExtensionDialog((current) => current?.id === request.id ? null : current);
-      return;
-    }
-    // Claim the dialog before awaiting: another tab answering broadcasts a
-    // synchronized "cancel" for the same request id, which must not tear down
-    // THIS tab's hand-off window. Cleared when the hand-off timer fires, or
-    // when a genuinely new request arrives.
-    locallyAnsweredDialogRef.current = request.id;
-    try {
-      await sendAgentCommand(sid, {
-        type: "extension_ui_response",
-        id: request.id,
-        ...response,
-      });
-    } catch (e) {
-      console.error("Failed to send extension UI response:", e);
-      toast.error(translate("agentSession.sendFailed", { detail: e instanceof Error ? e.message : String(e) }));
-    } finally {
-      // OMP commonly emits the next Ask select immediately after this response.
-      // Keep the current panel mounted for a short hand-off window so the composer
-      // never flashes empty between sequential questions.
-      if (extensionDialogClearTimerRef.current) clearTimeout(extensionDialogClearTimerRef.current);
-      extensionDialogClearTimerRef.current = setTimeout(() => {
-        setExtensionDialog((current) => current?.id === request.id ? null : current);
-        if (locallyAnsweredDialogRef.current === request.id) locallyAnsweredDialogRef.current = null;
-        extensionDialogClearTimerRef.current = null;
-      }, 250);
-    }
-  }, []);
+  }), [connectEvents, markOutboxRepresented]);
 
   // ---------------------------------------------------------------------
   // Host-tool bridge: omp-web registers tools the AGENT can call. The server
@@ -2471,7 +2507,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         openFile: onOpenFile ? (path, name, owner) => {
           if (!hookAliveRef.current) throw new Error("File not opened: the requesting chat is no longer active");
           onOpenFile(path, name, {
-            sessionId: owner ?? sid, hostId: session?.hostId ?? newSessionHostId ?? "local", cwd: session?.cwd ?? newSessionCwd,
+            sessionId: owner ?? sid, hostId: createdOwnerRef.current?.hostId ?? session?.hostId ?? newSessionHostId ?? "local", cwd: createdOwnerRef.current?.cwd ?? session?.cwd ?? newSessionCwd,
           });
         } : undefined,
       }, sid, controller.signal);
@@ -2526,12 +2562,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     await respondHostUri(sid, id, { isError: true, error: `Unknown pi-web resource: ${resource}` });
   }, [respondHostUri]);
 
-  const sendExtensionCustomInput = useCallback(async (request: ExtensionUiCustomRequest, data: string) => {
+  const sendExtensionCustomInput = useCallback(async (request: UiCustomFrame, data: string) => {
     const sid = sessionIdRef.current;
     if (!sid) return;
     try {
       await sendAgentCommand(sid, {
-        type: "extension_ui_input",
+        type: "ui_input",
         id: request.id,
         data,
       });
@@ -2541,18 +2577,42 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, []);
 
-  const addNotice = useCallback((notice: { id?: string; message: string; type?: NoticeType }) => {
-    const message = notice.message.trim();
-    if (!message) return;
-    dispatchNotice({
-      type: "add",
-      notice: {
-        id: notice.id ?? createNoticeId(),
-        message,
-        type: notice.type ?? "info",
-      },
-    });
-  }, []);
+
+  const respondToExtensionUi = useCallback(async (
+    request: UiDialogRequest,
+    value: UiDialogValue | undefined,
+  ): Promise<boolean> => {
+    const sid = sessionIdRef.current;
+    if (!sid) {
+      setExtensionDialog((current) => current?.id === request.id ? null : current);
+      return true;
+    }
+    // Claim the dialog before awaiting: another tab answering broadcasts a
+    // synchronized "cancel" for the same request id, which must not tear down
+    // THIS tab's hand-off window. Cleared when the hand-off timer fires, or
+    // when a genuinely new request arrives.
+    locallyAnsweredDialogRef.current = request.id;
+    try {
+      await sendAgentCommand(sid, { type: "ui_response", id: request.id, value });
+      if (!hookAliveRef.current || sessionIdRef.current !== sid) return true;
+      // Keep the answered panel mounted briefly while the next question arrives.
+      clearTimeout(extensionDialogClearTimerRef.current ?? undefined);
+      extensionDialogClearTimerRef.current = setTimeout(() => {
+        setExtensionDialog((current) => current?.id === request.id ? null : current);
+        if (locallyAnsweredDialogRef.current === request.id) locallyAnsweredDialogRef.current = null;
+        extensionDialogClearTimerRef.current = null;
+      }, 250);
+      return true;
+    } catch (e) {
+      console.error("Failed to send extension UI response:", e);
+      if (hookAliveRef.current && sessionIdRef.current === sid) {
+        addNotice({ type: "error", message: e instanceof Error ? e.message : String(e) });
+      }
+      // Let the panel take another answer: omp never got this one.
+      if (locallyAnsweredDialogRef.current === request.id) locallyAnsweredDialogRef.current = null;
+      return false;
+    }
+  }, [addNotice]);
 
   /** Holds a message in the outbox (docs/specs/2026-11-04-message-outbox-design.md):
    * true once this browser has durably stored it, after which omp-web delivers it
@@ -2561,9 +2621,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     sid: string,
     mode: OutboxMode,
     message: string,
-    images?: AttachedImage[],
+    images?: readonly { data: string; mimeType: string }[],
     uploads?: string[],
     uploadProofs?: Record<string, string>,
+    replaces?: string,
   ): Promise<boolean> => {
     try {
       await addToOutbox({
@@ -2576,6 +2637,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         ...(images?.length ? { images: images.map(({ data, mimeType }) => ({ type: "image" as const, data, mimeType })) } : {}),
         ...(uploads?.length ? { uploads } : {}),
         ...(uploadProofs ? { uploadProofs } : {}),
+        ...(replaces ? { replaces } : {}),
         createdAt: Date.now(),
       });
     } catch (e) {
@@ -2653,25 +2715,77 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     return () => window.removeEventListener("omp-rpc-restarted", onRestarted);
   }, [addNotice, ensureEventsConnected, loadSession]);
 
+  const openExtensionDialog = useCallback((request: UiDialogRequest) => {
+    if (extensionDialogClearTimerRef.current) {
+      clearTimeout(extensionDialogClearTimerRef.current);
+      extensionDialogClearTimerRef.current = null;
+    }
+    locallyAnsweredDialogRef.current = null;
+    setExtensionDialog(request);
+  }, []);
 
+  const endExtensionDialog = useCallback((id: UiDialogRequest["id"]) => {
+    // Another tab's answer or omp's own close; this tab's answer keeps its hand-off window.
+    if (id !== locallyAnsweredDialogRef.current) {
+      setExtensionDialog((current) => current?.id === id ? null : current);
+    }
+  }, []);
+
+  const handleExtensionUiFrame = useCallback((frame: UiPresentationFrame) => {
+    switch (frame.method) {
+      case "notify":
+        addNotice({ message: frame.message, type: frame.notifyType ?? "info" });
+        break;
+      case "setStatus":
+        setExtensionStatuses((prev) => {
+          const rest = prev.filter((item) => item.key !== frame.statusKey);
+          return frame.statusText ? [...rest, { key: frame.statusKey, text: frame.statusText }] : rest;
+        });
+        break;
+      case "setWidget":
+        setExtensionWidgets((prev) => {
+          const rest = prev.filter((item) => item.key !== frame.widgetKey);
+          return frame.widgetLines
+            ? [...rest, {
+                key: frame.widgetKey,
+                lines: frame.widgetLines,
+                placement: frame.widgetPlacement ?? "aboveEditor",
+              }]
+            : rest;
+        });
+        break;
+      case "setTitle":
+        if (frame.title) document.title = frame.title;
+        break;
+      case "set_editor_text":
+        opts.chatInputRef?.current?.insertText(frame.text);
+        break;
+      case "custom":
+        setExtensionCustomUi((current) => {
+          if (frame.closed) return current?.id === frame.id ? null : current;
+          return frame;
+        });
+        break;
+    }
+  }, [addNotice, opts.chatInputRef]);
+
+  // Legacy omp builds emit one `extension_ui_request` frame per presentation call and
+  // the fork's OAuth `open_url` / cross-tab `cancel` additions on top; route every
+  // shape onto the frame/dialog handlers the new `ui` / `ui_request` / `ui_end`
+  // protocol uses, so both wire generations drive the same views.
   const handleExtensionUiRequest = useCallback((request: IncomingExtensionUiRequest) => {
     switch (request.method) {
       case "select":
       case "confirm":
       case "input":
       case "editor":
-      case "ask":
-        if (extensionDialogClearTimerRef.current) {
-          clearTimeout(extensionDialogClearTimerRef.current);
-          extensionDialogClearTimerRef.current = null;
-        }
-        locallyAnsweredDialogRef.current = null;
-        setExtensionDialog(request);
+      case "askDialog":
+      case "formDialog":
+      case "approve":
+        openExtensionDialog(request as UiDialogRequest);
         break;
       case "cancel":
-        if (request.targetId !== locallyAnsweredDialogRef.current) {
-          setExtensionDialog((current) => current?.id === request.targetId ? null : current);
-        }
+        endExtensionDialog(request.targetId);
         break;
       case "open_url": {
         // OAuth and similar flows: try to open a tab (often blocked outside a
@@ -2695,46 +2809,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         });
         break;
       }
-      case "notify": {
-        addNotice({
-          id: request.id,
-          message: request.message,
-          type: request.notifyType ?? "info",
-        });
-        break;
-      }
-      case "setStatus":
-        setExtensionStatuses((prev) => {
-          const rest = prev.filter((item) => item.key !== request.statusKey);
-          return request.statusText ? [...rest, { key: request.statusKey, text: request.statusText }] : rest;
-        });
-        break;
-      case "setWidget":
-        setExtensionWidgets((prev) => {
-          const rest = prev.filter((item) => item.key !== request.widgetKey);
-          return request.widgetLines
-            ? [...rest, {
-                key: request.widgetKey,
-                lines: request.widgetLines,
-                placement: request.widgetPlacement ?? "aboveEditor",
-              }]
-            : rest;
-        });
-        break;
-      case "setTitle":
-        if (request.title) document.title = request.title;
-        break;
-      case "set_editor_text":
-        opts.chatInputRef?.current?.insertText(request.text);
-        break;
-      case "custom":
-        setExtensionCustomUi((current) => {
-          if (request.closed) return current?.id === request.id ? null : current;
-          return request as ExtensionUiCustomRequest;
-        });
+      default:
+        handleExtensionUiFrame(request as unknown as UiPresentationFrame);
         break;
     }
-  }, [addNotice, opts.chatInputRef]);
+  }, [addNotice, openExtensionDialog, endExtensionDialog, handleExtensionUiFrame]);
 
   const finishPromptWithoutStream = useCallback(async (sid: string | null = sessionIdRef.current, runId?: number, reloadSession = true) => {
     // Bail out before loadSession too: a stale finish for a previous run
@@ -3134,6 +3213,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         );
         serverOutboxRef.current = next;
         setServerOutbox(next);
+        const sid = sessionIdRef.current;
+        if (sid) void reconcileConfirmedLocalOutbox(sid, localOutboxRef.current, serverOutboxRef.current.seen)
+          .catch((error) => console.warn(`[omp-web] browser outbox reconciliation failed: ${error instanceof Error ? error.message : String(error)}`));
         setStoredOutbox((current) => {
           const kept = current.filter((entry) => !next.seen.has(entry.id));
           return kept.length === current.length ? current : kept;
@@ -3688,11 +3770,22 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         }
         break;
       }
+      // Legacy single-frame wire (older omp builds): one extension_ui_request
+      // per presentation call, routed onto the frame/dialog handlers below.
       case "extension_ui_request":
         handleExtensionUiRequest(event as unknown as IncomingExtensionUiRequest);
         break;
+      case "ui_request":
+        openExtensionDialog(event as unknown as UiDialogRequest);
+        break;
+      case "ui_end":
+        if (typeof event.id === "number" || typeof event.id === "string") endExtensionDialog(event.id);
+        break;
+      case "ui":
+        handleExtensionUiFrame(event as unknown as UiPresentationFrame);
+        break;
     }
-  }, [addNotice, applyGoal, applySkillDiagnosticsSnapshot, beginAuthoritativeModelSync, clearLiveToolResults, connectEvents, finishPromptWithoutStream, handleExtensionUiRequest, handleHostToolCall, handleHostUriRequest, loadSession, reloadActiveSessionHistory, mergeSubagents, onAgentEnd, reconcileAgentState, refreshGoal, refreshLiveModelState, resetSubagentActivityState, applyAuthoritativeModel, setLiveToolResult, setCompacting, updateQueuedMessages, applyQueueStateSnapshot]);
+  }, [addNotice, applyGoal, applySkillDiagnosticsSnapshot, beginAuthoritativeModelSync, clearLiveToolResults, connectEvents, endExtensionDialog, finishPromptWithoutStream, handleExtensionUiFrame, handleExtensionUiRequest, handleHostToolCall, handleHostUriRequest, loadSession, reloadActiveSessionHistory, mergeSubagents, onAgentEnd, openExtensionDialog, reconcileAgentState, refreshGoal, refreshLiveModelState, resetSubagentActivityState, applyAuthoritativeModel, setLiveToolResult, setCompacting, updateQueuedMessages, applyQueueStateSnapshot]);
   handleAgentEventRef.current = handleAgentEvent;
 
 
@@ -3803,11 +3896,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       addNotice({ type: "info", message: translate("agentSession.queuedWhileShellRunning") });
     };
     setModelRestoreFailure(null);
-    let recoveryKey = sessionIdRef.current ?? (newSessionCwd ? newChatDraftKey(newSessionCwd, newSessionHostId) : undefined);
+    let recoveryKey = sessionIdRef.current ?? (pooled ? `new:pool:${newSessionPoolId}:${newSessionProjectId}` : newSessionCwd ? newChatDraftKey(newSessionCwd, newSessionHostId) : undefined);
     // Set just before the prompt goes out: a lost reply from any earlier command (get_state, set_model) ran no prompt.
     let promptIssued = false;
     try {
-      if (isNew && newSessionCwd) {
+      if (isNew) {
         const selectedModel = newSessionModel;
         const existingSid = sessionIdRef.current ?? await ensuringNewSessionRef.current;
         const sid = existingSid ?? await ensureNewSession();
@@ -3880,13 +3973,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       console.error("Failed to send message:", e);
       const errorCode = (e as Error & { code?: string })?.code;
       if (errorCode === "session_model_unavailable") {
-        // Recoverable through an explicit rebind: the dialog offers a
-        // replacement model (or an explicit "try anyway"). The prompt goes
-        // back to the composer — a transcript is never silently re-sent to
-        // a model that did not write it.
-        const data = (e as Error & { data?: { model?: unknown } }).data;
-        setModelRestoreFailure({ model: typeof data?.model === "string" ? data.model : null });
-        optimisticUserMessageKeyRef.current = null;
+        const failedModel = typeof (e as { failedModel?: unknown }).failedModel === "string"
+          ? (e as { failedModel: string }).failedModel : null;
+        setModelRestoreFailure(failedModel ? { model: failedModel } : { model: null });
+        // The prompt was refused before the run; settle the UI like a stopped send.
         agentRunningRef.current = false;
         setAgentRunning(false);
         setTurnStarting(false);
@@ -3931,9 +4021,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // A send whose connection stopped (the host's link or this browser's
       // session socket) is toasted, not written into the chat: the failure
       // says nothing about the model, and the composer still holds the text
-      // unless the send may have left before the connection stopped.
-      const mayHaveRun = toastStoppedSend(e, promptIssued);
-      if (mayHaveRun === null) {
+      // unless the send may have left before the connection stopped. A pooled
+      // creation failure was already noticed by ensureNewSession — one toast,
+      // not two.
+      const alreadyReported = e instanceof Error && reportedCreationErrorsRef.current.has(e);
+      const mayHaveRun = alreadyReported ? false : toastStoppedSend(e, promptIssued);
+      if (!alreadyReported && mayHaveRun === null) {
         // Keep the prompt and add an assistant error row, matching ompcli.
         // Removing the optimistic user bubble made failed turns look as if the
         // app had silently ignored them and left no retry context.
@@ -3958,13 +4051,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setTurnStarting(false);
       setAgentPhase(null);
       dispatch({ type: "end" });
-      return mayHaveRun ? { status: "accepted" } : { status: "rejected", recoveryKey };
+      return mayHaveRun ? { status: "accepted" } : { status: "rejected", recoveryKey: sessionIdRef.current ?? recoveryKey };
     } finally {
       // From here on the server knows about the run (or the send failed and
       // the catch settled the UI); reconcile may treat idle as authoritative.
       promptDispatchPendingRef.current = false;
     }
-  }, [isNew, newSessionCwd, newSessionHostId, newSessionModel, session, ensureNewSession, ensureEventsConnected, promoteNewSession, onSessionCreated, waitForPromptSettlement, addNotice, holdMessage, modelRestoreFailure, refreshSubagentRoster, registerHostTools, registerHostUriSchemes, clearLiveToolResults]);
+  }, [isNew, pooled, newSessionPoolId, newSessionProjectId, newSessionCwd, newSessionHostId, newSessionModel, session, ensureNewSession, ensureEventsConnected, promoteNewSession, onSessionCreated, waitForPromptSettlement, addNotice, holdMessage, modelRestoreFailure, refreshSubagentRoster, registerHostTools, registerHostUriSchemes, clearLiveToolResults]);
 
   /** Abort the running agent and send the message as a fresh prompt
    * (abort_and_prompt). Only valid mid-run; the old turn's agent_end is
@@ -4070,8 +4163,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     } catch (e) {
       console.error("Failed to execute shell command:", e);
       // A stopped connection may have delivered the command: it toasts and the composer does not offer it again.
-      const mayHaveRun = toastStoppedSend(e);
-      if (mayHaveRun === null) addNotice({ type: "error", message: e instanceof Error ? e.message : String(e) });
+      const alreadyReported = e instanceof Error && reportedCreationErrorsRef.current.has(e);
+      const mayHaveRun = alreadyReported ? false : toastStoppedSend(e);
+      if (!alreadyReported && mayHaveRun === null) addNotice({ type: "error", message: e instanceof Error ? e.message : String(e) });
       if (!mayHaveRun) opts.chatInputRef?.current?.insertIfEmpty(inputText);
     } finally {
       bashRunningRef.current = false;
@@ -4740,7 +4834,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (accepted && ownerCurrent) promoteNewSession();
       return ownerCurrent;
     } catch (error) {
-      toastBtwError(error);
+      if (!(error instanceof Error && reportedCreationErrorsRef.current.has(error))) toastBtwError(error);
       return false;
     } finally {
       btwAskPendingRef.current = false;
@@ -4890,6 +4984,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         }
       }
     } catch (e) {
+      if (e instanceof Error && reportedCreationErrorsRef.current.has(e)) return { handled: true, error: e.message };
       return complete({ handled: true, error: e instanceof Error ? e.message : String(e) });
     } finally {
       if (ownsCompaction) {
@@ -4936,7 +5031,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const heldMessagesRef = useRef(heldMessages);
   heldMessagesRef.current = heldMessages;
-  const localOutboxRef = useRef(localOutbox);
   localOutboxRef.current = localOutbox;
   const heldDeletionsRef = useRef(new Set<string>());
   /** Delete of a held bubble: one this browser still holds leaves IndexedDB; the server's only until dispatched (omp
@@ -4964,6 +5058,40 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       heldDeletionsRef.current.delete(id);
     }
   }, [addNotice, markOutboxRepresented]);
+
+  const heldRetriesRef = useRef(new Set<string>());
+  /** Retry keeps the failed bubble's exact mode and payload, and records its lineage in IndexedDB. The server
+   * atomically retires a known root; for a browser-only root, acceptance retires only same-session exact-intent
+   * local lineage. A refused copy leaves the root intact, and the IDB transaction makes concurrent retries reuse one copy. */
+  const retryHeldMessage = useCallback(async (id: string) => {
+    const sid = sessionIdRef.current;
+    const held = heldMessagesRef.current.find((entry) => entry.id === id);
+    if (!sid || !held || held.state !== "failed" || editInFlightRef.current || heldRetriesRef.current.has(id) || heldDeletionsRef.current.has(id)) return;
+    if (serverOutboxRef.current.represented.has(id)) return;
+    if (localOutboxRef.current.some((entry) => entry.replaces === id && entry.state === "sending")) return;
+    heldRetriesRef.current.add(id);
+    try {
+      const serverIds = serverOutboxRef.current.seen;
+      const confirmedIds = new Set(localOutboxRef.current
+        .filter((entry) => entry.sessionId === sid && entry.replaces !== undefined && serverIds.has(entry.id))
+        .map((entry) => entry.id));
+      if (serverIds.has(id)) confirmedIds.add(id);
+      if (confirmedIds.size > 0) await reconcileOutbox(sid, [...confirmedIds]);
+
+      if (!hookAliveRef.current || sessionIdRef.current !== sid || editInFlightRef.current || serverOutboxRef.current.represented.has(id)) return;
+      const current = heldMessagesRef.current.find((entry) => entry.id === id);
+      if (!current || current.state !== "failed") return;
+      if (held.local && !localOutboxRef.current.some((entry) => entry.id === id)) return;
+      if (localOutboxRef.current.some((entry) => entry.replaces === id && entry.state === "sending")) return;
+      await holdMessage(sid, current.mode, current.message, current.images, current.uploads, current.uploadProofs, id);
+    } catch (error) {
+      if (hookAliveRef.current && sessionIdRef.current === sid) {
+        addNotice({ type: "error", message: error instanceof Error ? error.message : String(error) });
+      }
+    } finally {
+      heldRetriesRef.current.delete(id);
+    }
+  }, [addNotice, holdMessage]);
 
   const handleAbortCompaction = useCallback(async () => {
     const sid = sessionIdRef.current;
@@ -5521,7 +5649,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     retryInfo, contextUsage, systemPrompt, skillDiagnostics, forkingEntryId, editingEntryId, modelSwitching, modelRestoreFailure,
     isCompacting, compactError, compactResult, tokensPerSecond, currentModel, displayModel, isAutoModelSelection: !displayModel, sessionStats, agentPhase,
     slashCommands, slashCommandsLoading, queuedMessages, hostStatus,
-    heldMessages, deleteHeldMessage,
+    heldMessages, deleteHeldMessage, retryHeldMessage,
     notices: noticeState.visible, extensionDialog, extensionCustomUi, extensionStatuses, extensionWidgets, respondToExtensionUi, sendExtensionCustomInput,
     advisorActive: advisorActiveAt > 0, advisorEnabled, handleAdvisorChange,
     subagents, subagentEvents, subagentTranscriptVersions, activeSubagentCount, currentTodoPhase, todoPhases,
@@ -5539,6 +5667,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     handleBuiltinSlashCommand, togglePreCompactionHistory,
     handleToolPresetChange, handleThinkingLevelChange, loadSlashCommands, setActiveLeafId, setData, setMessages,
     dispatch, setAgentRunning, setForkingEntryId,
+    resolveUploadHost,
     btw, askBtw,
     scrollToBottom,
     bashRunning, pendingBash, deferredBash,

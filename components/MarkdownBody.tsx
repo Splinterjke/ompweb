@@ -21,6 +21,7 @@ export interface MarkdownBodyProps {
   className?: string;
   isStreaming?: boolean;
   cwd?: string;
+  sourceSessionId?: string | null;
   onOpenFile?: (filePath: string) => void;
   /** Replace images with their alt text (print/export renderers). */
   suppressImages?: boolean;
@@ -37,7 +38,7 @@ export interface MarkdownBodyRendering {
 }
 
 /** Builds omp-web's markdown rendering setup (links, images, tables, code) so any renderer can reuse it. */
-export function useMarkdownBodyRendering({ children, isStreaming, cwd, onOpenFile, suppressImages = false, autoCharts = false }: Omit<MarkdownBodyProps, "className">): MarkdownBodyRendering {
+export function useMarkdownBodyRendering({ children, isStreaming, cwd, sourceSessionId, onOpenFile, suppressImages = false, autoCharts = false }: Omit<MarkdownBodyProps, "className">): MarkdownBodyRendering {
   // Skip normalizeDisplayMath while streaming: it scans the entire document
   // on every token batch but math content almost never arrives mid-stream.
   // The normalization runs once on the final committed message instead.
@@ -72,7 +73,7 @@ export function useMarkdownBodyRendering({ children, isStreaming, cwd, onOpenFil
       // decodes them back before resolving.
       const filePath = typeof src === "string" ? resolveLocalFileHref(src, cwd) : null;
       const imageSrc = filePath
-        ? getFileApiUrl(filePath, "read", fileSource?.hostId ?? "local", fileSource?.sessionId)
+        ? getFileApiUrl(filePath, "read", fileSource?.hostId ?? (sourceSessionId ? undefined : "local"), sourceSessionId ?? fileSource?.sessionId)
         : src;
       // Dynamic local paths are served directly by the file API.
       return <ClickableImage src={imageSrc} alt={alt ?? ""} loading="lazy" {...imgProps} />;
@@ -186,7 +187,7 @@ export function useMarkdownBodyRendering({ children, isStreaming, cwd, onOpenFil
       );
     },
     };
-  }, [isStreaming, cwd, onOpenFile, suppressImages, openAgentLink, autoCharts, fileSource]);
+  }, [isStreaming, cwd, sourceSessionId, onOpenFile, suppressImages, openAgentLink, autoCharts, fileSource]);
 
   return { markdown: normalizedMarkdown, remarkPlugins, rehypePlugins, components, urlTransform };
 }

@@ -6,7 +6,7 @@ import { promisify } from "util";
 import { normalizeForComparison, samePath, toNativePath } from "./paths";
 import { loadProjectRegistry } from "./project-registry";
 import { readNativeSettings } from "./omp/settings-config";
-import { createChildProcessEnvironment } from "./project-command-env";
+import { createGitEnvironment } from "./project-command-env";
 
 const execFileAsync = promisify(execFile);
 
@@ -76,7 +76,7 @@ async function git(cwd: string, args: string[]): Promise<string> {
     maxBuffer: 1024 * 1024,
     // Pin the message locale so error-text matching (e.g. the dirty-worktree
     // detection in the DELETE route) works regardless of system language.
-    env: createChildProcessEnvironment({ LC_ALL: "C" }),
+    env: createGitEnvironment({ LC_ALL: "C" }),
   });
   return stdout.trim();
 }

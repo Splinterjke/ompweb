@@ -16,6 +16,7 @@ import { Tooltip, TooltipProvider } from "./ui/primitives";
 import { ToastProvider } from "./ui/toast";
 import { toast } from "./ui/toast";
 import { notificationHistory, useUnreadNotificationCount } from "@/lib/notification-history";
+import { ThemedSelect } from "./ui/primitives";
 import { ChatWindow } from "./ChatWindow";
 import { useConnectionDiagnosticsEnabled } from "@/lib/connection-diagnostics-prefs";
 import { ConnectionDiagnosticsPanel } from "./ConnectionDiagnostics";
@@ -49,16 +50,15 @@ import { TitleCardBadge } from "./TitleCardBadge";
 import { normalizeLocalPath } from "@/lib/file-links";
 import type { WorkspaceFileSource } from "@/lib/workspace-types";
 import { buildAtMentionText, buildFileAtMentionsText, buildFileLineMentionText } from "@/lib/file-fuzzy";
-import { getInitialNavigation } from "@/lib/initial-navigation";
+import { findSessionTarget, getInitialNavigation, sameSessionTarget, sessionNavigationUrl } from "@/lib/initial-navigation";
 import { comparableProjectPath } from "@/lib/comparable-path";
 import { showBrowserNotification } from "@/lib/browser-notifications";
-import { hostProjectKey, LOCAL_HOST_ID, remoteHostId } from "@/lib/project-ordering";
-import { isLinkUp } from "@/lib/hosts/host";
+import { foldedHostProjectKey, hostProjectKey, LOCAL_HOST_ID, remoteHostId, projectIdentity, projectTargetId } from "@/lib/project-ordering";
+import { isClusterTarget } from "@/lib/hosts/cluster";
 import { useHostRows } from "@/hooks/useHostRows";
 import { LocalDaemonBanner } from "./LocalDaemonBanner";
-import { hostName, hostStatusText } from "./host-status";
+import { hostName } from "./host-status";
 import { useNotifications } from "@/hooks/useNotifications";
-
 import type { CrossSessionHostToolCall, ManagedProject, SessionInfo, SessionTreeNode } from "@/lib/types";
 import type { ChatInputHandle } from "./ChatInput";
 import type { SessionStatsInfo } from "@/lib/pi-types";
@@ -66,6 +66,7 @@ import type { SubagentInfo } from "@/hooks/useAgentSession";
 import { runHostTool } from "@/hooks/useAgentSession";
 import { sendAgentCommand } from "@/lib/agent-client";
 import { openEventStream } from "@/lib/event-stream";
+import { randomUUID } from "@/lib/random-uuid";
 import type { SettingsTab } from "./SettingsTabs";
 import { SETTINGS_CATEGORIES, getNormalizedActive } from "./SettingsTabs";
 import { SettingsConfig } from "./SettingsConfig";
@@ -73,7 +74,6 @@ import { SettingsConfig } from "./SettingsConfig";
 import { ArchiveBrowser } from "./ArchiveBrowser";
 import { GitGraphModal } from "./GitGraphModal";
 import { UpdateNoticeDialog } from "./UpdateNoticeDialog";
-import { WorkspaceSelector } from "./WorkspaceSelector";
 import { UsageDashboardModal } from "./usage/UsageDashboardModal";
 import { getSeenStartedAt, isUpdateNoticeEnabled, markSeenStartedAt } from "@/lib/update-notice";
 import { publishSessionsChanged } from "@/lib/session-change-bus";
@@ -132,6 +132,12 @@ const RIGHT_PANEL_MAX_WIDTH = 880;
 const RIGHT_PANEL_VIEWPORT_RESERVE = 220;
 const RIGHT_PANEL_DEFAULT_WIDTH = 480;
 const SIDEBAR_DEFAULT_WIDTH = 260;
+/** Final folder name of a project path, portable across / and \ separators. */
+function projectLabel(projectPath: string): string {
+  const trimmed = projectPath.replace(/[\\/]+$/, "");
+  const index = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  return index >= 0 ? trimmed.slice(index + 1) : trimmed;
+}
 function clampSidebarWidth(width: number): number {
   return Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, Math.round(width)));
 }
@@ -219,11 +225,17 @@ export function AppShell({ appName }: { appName: string }) {
   const { t, locale } = useI18n();
   const isMobile = useIsMobile();
   const [selectedSession, setSelectedSession] = useState<SessionInfo | null>(null);
-  // When user clicks +, we only store the cwd — no fake session id
+  // The transient identity belongs to one intentional new chat, not one request attempt.
   const [newSessionCwd, setNewSessionCwd] = useState<string | null>(null);
   // Host of newSessionCwd; undefined is this machine. Every host-aware state
   // here uses that form (see remoteHostId).
   const [newSessionHostId, setNewSessionHostId] = useState<string | undefined>(undefined);
+  const [newSessionCreation, setNewSessionCreation] = useState<{ id?: string; initialization?: string }>({});
+  const newSessionCreationId = newSessionCreation.id;
+  const handleNewSessionInitialization = useCallback((initialization: string) => {
+    setNewSessionCreation((current) => current.id === newSessionCreationId && current.initialization === undefined ? { ...current, initialization } : current);
+  }, [newSessionCreationId]);
+  const [newSessionPoolProject, setNewSessionPoolProject] = useState<ManagedProject | null>(null);
   const [workspaceOptions, setWorkspaceOptions] = useState<{ projects: ManagedProject[]; selectedProject: string | null; cwd: string | null; hostId: string }>({ projects: [], selectedProject: null, cwd: null, hostId: LOCAL_HOST_ID });
   const [addProjectOpen, setAddProjectOpen] = useState(false);
   const [addProjectHostId, setAddProjectHostId] = useState<string>(LOCAL_HOST_ID);
@@ -231,7 +243,7 @@ export function AppShell({ appName }: { appName: string }) {
     setAddProjectHostId(hostId);
     setAddProjectOpen(open);
   }, []);
-  const { hosts } = useHostRows();
+  const { hosts, pools, poolsLoaded } = useHostRows();
   const handleWorkspaceOptionsChange = useCallback((projects: ManagedProject[], selectedProject: string | null, cwd: string | null, hostId: string) => {
     setWorkspaceOptions({ projects, selectedProject, cwd, hostId });
   }, []);
@@ -907,10 +919,18 @@ export function AppShell({ appName }: { appName: string }) {
   // flight, so the wand disables — with an explanatory tooltip — while busy.
   const [selectedSessionBusy, setSelectedSessionBusy] = useState(false);
   const handleBusyChange = useCallback((busy: boolean) => setSelectedSessionBusy(busy), []);
-  const activeSessionIdRef = useRef<string | null>(selectedSession?.id ?? null);
+  const activeSelectedSessionId = selectedSession?.id ?? null;
+  const activeSelectedSessionHostId = selectedSession?.hostId;
+  const activeSessionIdRef = useRef<string | null>(activeSelectedSessionId);
+  const activeSessionTargetRef = useRef<{ id: string; hostId?: string } | null>(
+    activeSelectedSessionId ? { id: activeSelectedSessionId, hostId: activeSelectedSessionHostId } : null,
+  );
   const activeSettingsTabRef = useRef(settingsTab);
-  activeSessionIdRef.current = selectedSession?.id ?? null;
-  activeSettingsTabRef.current = settingsTab;
+  useLayoutEffect(() => {
+    activeSessionIdRef.current = activeSelectedSessionId;
+    activeSessionTargetRef.current = activeSelectedSessionId ? { id: activeSelectedSessionId, hostId: activeSelectedSessionHostId } : null;
+    activeSettingsTabRef.current = settingsTab;
+  }, [activeSelectedSessionId, activeSelectedSessionHostId, settingsTab]);
   const handleSessionStatsChange = useCallback((stats: SessionStatsInfo | null) => {
     setSessionStats(stats);
   }, []);
@@ -1287,7 +1307,8 @@ export function AppShell({ appName }: { appName: string }) {
   const initialSessionId = initialNavigation.sessionId;
   const [activeCwd, setActiveCwd] = useState<string | null>(null);
   const [activeHostId, setActiveHostId] = useState<string | undefined>(undefined);
-  // Owned by the sidebar; rendered by the right workbench's Worktrees view.
+  const [activePoolProject, setActivePoolProject] = useState<ManagedProject | null>(null);
+  // Owned by the sidebar; rendered by the file panel's Worktrees tab.
   const [worktreeCtx, setWorktreeCtx] = useState<WorktreeContext | null>(null);
   // The boot gate stays closed until the sidebar has either restored a URL /
   // remembered session or conclusively found no session to restore.
@@ -1342,11 +1363,31 @@ export function AppShell({ appName }: { appName: string }) {
     return () => controller.abort();
   }, [initialNavigation, armCwdSuppression]);
 
-  const handleCwdChange = useCallback((cwd: string | null, projectRoot: string | null, hostId: string) => {
-    setActiveCwd(cwd);
-    setActiveHostId(remoteHostId(hostId));
-    // Skip if cwd is null (initial mount) or during the initial URL restore.
+  const handleCwdChange = useCallback((cwd: string | null, projectRoot: string | null, hostId: string, project?: ManagedProject) => {
+    setActivePoolProject(project?.poolId ? project : null);
+    setActiveCwd(project?.poolId ? null : cwd);
+    setActiveHostId(project?.poolId ? undefined : remoteHostId(hostId));
+    if (project?.poolId) {
+      if (selectedSession?.poolId === project.poolId && selectedSession.projectId === project.projectId) return;
+      if (newSessionPoolProject?.poolId === project.poolId && newSessionPoolProject.projectId === project.projectId) return;
+      setNewSessionPoolProject(project);
+      setNewSessionCreation({ id: randomUUID() });
+      setNewSessionCwd(null);
+      setNewSessionHostId(undefined);
+      setSelectedSession(null);
+      setSessionKey((key) => key + 1);
+      setBranchTree([]);
+      setBranchActiveLeafId(null);
+      setSystemPrompt(null);
+      setSystemPromptLoading(false);
+      setActiveTopPanel(null);
+      router.replace("/");
+      return;
+    }
+    // A standalone path is never a fallback for a pending pool placement.
     if (!cwd) return;
+    // Leaving a pool project: the new chat re-targets to a plain folder.
+    setNewSessionPoolProject(null);
     const newProject = projectRoot ?? cwd;
     const pendingCwd = suppressCwdBumpRef.current;
     if (pendingCwd) {
@@ -1384,6 +1425,7 @@ export function AppShell({ appName }: { appName: string }) {
     setSelectedSession(null);
     setNewSessionCwd(null);
     setNewSessionHostId(remoteHostId(hostId));
+    setNewSessionCreation({ id: randomUUID() });
     setSessionKey((k) => k + 1);
     setBranchTree([]);
     setBranchActiveLeafId(null);
@@ -1391,25 +1433,38 @@ export function AppShell({ appName }: { appName: string }) {
     setSystemPromptLoading(false);
     setActiveTopPanel(null);
     router.replace("/");
-  }, [router, selectedSession, armCwdSuppression]);
+  }, [router, selectedSession, newSessionPoolProject]);
 
-  // Client-built transient SessionInfo (new session / fork) lacks the
+  // Fork fix: `setSelectedSession(session)` stores a SessionInfo without the
   // server-computed projectRoot, which the same-project check in
   // handleCwdChange relies on. Hydrate it from the session list so switching
   // worktrees right after creating a session doesn't close the chat.
-  const hydrateSelectedSession = useCallback((sessionId: string) => {
+  const hydrateSelectedSession = useCallback((sessionId: string, hostId?: string) => {
+    const target = { id: sessionId, hostId };
     void fetch("/api/sessions")
       .then((r) => (r.ok ? (r.json() as Promise<{ sessions: SessionInfo[] }>) : null))
       .then((d) => {
-        const full = d?.sessions.find((s) => s.id === sessionId);
+        const full = findSessionTarget(d?.sessions ?? [], target);
         if (!full) return;
-        setSelectedSession((prev) => (prev && prev.id === sessionId && (!prev.projectRoot || prev.path === "") ? full : prev));
+        setSelectedSession((prev) => (prev && sameSessionTarget(prev, target) && (!prev.projectRoot || prev.path === "") ? full : prev));
       })
       .catch(() => {});
   }, []);
 
   const handleSelectSession = useCallback((session: SessionInfo, isRestore = false) => {
+    // Re-picking the already-open session (sidebar double-click, palette
+    // re-select, notification click) must not bump sessionKey: that remounts
+    // ChatWindow, reconnects SSE, and drops the mid-run streaming view.
+    setSettingsTab(null);
+    // Re-picking the current conversation still closes/rearms the drawer,
+    // without remounting the chat or disturbing its draft.
+    if (isMobile && !isRestore) {
+      setSidebarOpen(false);
+      requestAnimationFrame(() => chatInputRef.current?.focus());
+    }
+    if (!isRestore && selectedSession && sameSessionTarget(session, selectedSession)) return;
     setNewSessionCwd(null);
+    setNewSessionPoolProject(null);
     setSelectedSession(session);
     setSessionKey((k) => k + 1);
     setSystemPrompt(null);
@@ -1431,9 +1486,9 @@ export function AppShell({ appName }: { appName: string }) {
     hydrateSelectedSession(session.id);
     // Skip router.replace when restoring from the URL: the param is already correct.
     if (!isRestore) {
-      router.replace(`?session=${encodeURIComponent(session.id)}`);
+      router.replace(sessionNavigationUrl(session));
     }
-  }, [router, isMobile, hydrateSelectedSession, armCwdSuppression]);
+  }, [router, isMobile, selectedSession, hydrateSelectedSession, armCwdSuppression]);
 
   const [usageDashboardOpen, setUsageDashboardOpen] = useState(false);
   const [usageDashboardTab, setUsageDashboardTab] = useState<"limits" | "models" | "projects" | "logs">("limits");
@@ -1465,11 +1520,14 @@ export function AppShell({ appName }: { appName: string }) {
     return () => window.removeEventListener("omp-open-usage-dashboard", handler);
   }, []);
 
-  const handleNewSession = useCallback((_sessionId: string, cwd: string | null, hostId?: string) => {
+  const handleNewSession = useCallback((creationId: string, cwd: string | null, hostId?: string, project?: ManagedProject, initialization?: string) => {
+    setSettingsTab(null);
     setSelectedSession(null);
-    setNewSessionCwd(cwd);
-    setNewSessionHostId(remoteHostId(hostId));
-    setInitialSessionRestored(true);
+    const target = project ?? (cwd === activeCwd ? activePoolProject : null);
+    setNewSessionCreation({ id: creationId || randomUUID(), initialization });
+    setNewSessionPoolProject(target?.poolId ? target : null);
+    setNewSessionCwd(target?.poolId ? null : cwd);
+    setNewSessionHostId(target?.poolId ? undefined : remoteHostId(hostId));
     setSessionKey((k) => k + 1);
     setBranchTree([]);
     setBranchActiveLeafId(null);
@@ -1481,7 +1539,7 @@ export function AppShell({ appName }: { appName: string }) {
       requestAnimationFrame(() => chatInputRef.current?.focus());
     }
     router.replace("/");
-  }, [router, isMobile]);
+  }, [router, isMobile, activeCwd, activePoolProject]);
 
   // ---- In-app Navigate back / forward over visited chat views ----
   // Own stack, not the browser History API (that one belongs to the mobile
@@ -1499,24 +1557,28 @@ export function AppShell({ appName }: { appName: string }) {
   const navViewVersionRef = useRef(0);
   const navSessionId = selectedSession?.id ?? null;
   const navSessionCwd = selectedSession?.cwd ?? null;
+  const navHostId = navSessionId ? remoteHostId(selectedSession?.hostId) : newSessionHostId;
   useEffect(() => {
     navViewVersionRef.current += 1;
     recordNavigationView({
       sessionId: navSessionId,
       cwd: navSessionId ? navSessionCwd : newSessionCwd,
-      ...(!navSessionId && newSessionHostId ? { hostId: newSessionHostId } : {}),
+      ...(navHostId ? { hostId: navHostId } : {}),
+      ...(!navSessionId && newSessionPoolProject ? { poolId: newSessionPoolProject.poolId, projectId: newSessionPoolProject.projectId } : {}),
+      ...(!navSessionId ? { creationId: newSessionCreationId } : {}),
+      ...(!navSessionId && newSessionPoolProject && newSessionCreation.initialization ? { initialization: newSessionCreation.initialization } : {}),
     });
-  }, [navSessionId, navSessionCwd, newSessionCwd, newSessionHostId, recordNavigationView]);
+  }, [navSessionId, navSessionCwd, navHostId, newSessionCwd, newSessionPoolProject, newSessionCreation, newSessionCreationId, recordNavigationView]);
 
   // Resolves a history entry's session id against the live list. `null`
   // means the id is gone (entry should be dropped); "unavailable" means the
   // list itself could not be fetched (keep the entry, abort this navigation).
-  const fetchSessionForNavigation = useCallback(async (sessionId: string): Promise<SessionInfo | null | "unavailable"> => {
+  const fetchSessionForNavigation = useCallback(async (sessionId: string, hostId?: string): Promise<SessionInfo | null | "unavailable"> => {
     try {
-      const res = await fetch("/api/sessions");
+      const res = await fetch(`/api/sessions?id=${encodeURIComponent(sessionId)}`);
       if (!res.ok) return "unavailable";
       const data = (await res.json()) as { sessions?: SessionInfo[] };
-      return data.sessions?.find((s) => s.id === sessionId) ?? null;
+      return data.sessions?.find((session) => sameSessionTarget(session, { id: sessionId, hostId })) ?? null;
     } catch {
       return "unavailable";
     }
@@ -1537,11 +1599,13 @@ export function AppShell({ appName }: { appName: string }) {
         // Mobile: the workbench is full-width there, so a chat switch would
         // otherwise land behind it (see rightPanelOpen width in the render).
         if (isMobile) setRightPanelOpen(false);
-        handleNewSession("navigate-history", entry.cwd, entry.hostId);
+        const project = entry.poolId ? workspaceOptions.projects.find((candidate) => candidate.poolId === entry.poolId && candidate.projectId === entry.projectId) : undefined;
+        if (entry.poolId && !project) { toast.error(translate("errors.generic")); return; }
+        handleNewSession(entry.creationId ?? randomUUID(), entry.cwd, entry.hostId, project, entry.initialization);
         return;
       }
       const versionAtPress = navViewVersionRef.current;
-      const session = await fetchSessionForNavigation(entry.sessionId);
+      const session = await fetchSessionForNavigation(entry.sessionId, entry.hostId);
       if (navViewVersionRef.current !== versionAtPress) return; // user moved on: do nothing
       if (session === "unavailable") return; // list fetch failed: keep the entry, try again next press
       if (session) {
@@ -1556,7 +1620,7 @@ export function AppShell({ appName }: { appName: string }) {
       if (direction === -1) navigationHistory.dropPeekedBack();
       else navigationHistory.dropPeekedForward();
     }
-  }, [navigationHistory, peekNavigationBack, peekNavigationForward, fetchSessionForNavigation, handleNewSession, handleSelectSession, isMobile]);
+  }, [navigationHistory, peekNavigationBack, peekNavigationForward, fetchSessionForNavigation, handleNewSession, handleSelectSession, isMobile, workspaceOptions.projects]);
 
   // Shared by the sidebar buttons and the global shortcuts. The keyboard
   // layer always swallows the keystroke, so both directions stop dead at the
@@ -1582,46 +1646,49 @@ export function AppShell({ appName }: { appName: string }) {
 
   // Global keyboard shortcuts (handles Esc, Ctrl+Alt+N etc.)
   useGlobalKeyboardShortcuts({
-    onNewSession: (cwd: string) => handleNewSession(`kb-${Date.now()}`, cwd, activeHostId),
+    onNewSession: (cwd: string) => handleNewSession(randomUUID(), activePoolProject ? null : cwd, activeHostId, activePoolProject ?? undefined),
     onNavigateBack: handleNavigateBack,
     onNavigateForward: handleNavigateForward,
-    activeCwd,
+    activeCwd: activePoolProject ? projectIdentity(activePoolProject) : activeCwd,
   });
 
   // Called by ChatWindow when a new session gets its real id from pi
   const handleSessionCreated = useCallback((session: SessionInfo) => {
     setNewSessionCwd(null);
+    setNewSessionPoolProject(null);
     setSelectedSession(session);
     setRefreshKey((k) => k + 1);
-    hydrateSelectedSession(session.id);
-    router.replace(`?session=${encodeURIComponent(session.id)}`);
+    hydrateSelectedSession(session.id, session.hostId);
+    router.replace(sessionNavigationUrl(session));
   }, [router, hydrateSelectedSession]);
 
   const handleSessionMoved = useCallback((oldId: string, newId: string) => {
     if (activeSessionIdRef.current !== oldId) return;
+    const hostId = activeSelectedSessionHostId;
     activeSessionIdRef.current = newId;
-    setSelectedSession((current) => current?.id === oldId ? { ...current, id: newId, path: "" } : current);
+    activeSessionTargetRef.current = { id: newId, hostId };
+    setSelectedSession((current) => current && sameSessionTarget(current, { id: oldId, hostId }) ? { ...current, id: newId, path: "" } : current);
     setRefreshKey((key) => key + 1);
-    hydrateSelectedSession(newId);
+    hydrateSelectedSession(newId, hostId);
     // This is the same conversation. Preserve ChatWindow's run/edit fences
     // and its mounted composer, including unfinished attachments and audio.
-    router.replace(`?session=${encodeURIComponent(newId)}`);
-  }, [router, hydrateSelectedSession]);
+    router.replace(sessionNavigationUrl({ id: newId, hostId }));
+  }, [router, hydrateSelectedSession, activeSelectedSessionHostId]);
 
   const handleAgentEnd = useCallback(() => {
     setRefreshKey((k) => k + 1);
     setExplorerRefreshKey((k) => k + 1);
   }, []);
 
-  // Notification clicks name a session id; the session list carries its cwd
-  // and project, which selecting needs. When the list cannot be read (the
-  // sign-in expired), load the session URL: sign-in carries it through.
-  const openSessionById = useCallback((sessionId: string) => {
+  // Session links and notification clicks name a session id; links may also
+  // carry its host so copied IDs on different machines stay distinct.
+  const openSessionById = useCallback((sessionId: string, hostId?: string) => {
     window.focus();
     // On narrow screens the file panel covers the chat it is about to show.
     if (isMobile) setRightPanelOpen(false);
     // A full load (not router navigation) so an expired sign-in reaches proxy.ts and the login page.
-    const sessionUrl = new URL(`/?session=${encodeURIComponent(sessionId)}`, window.location.origin).href;
+    const query = `/?session=${encodeURIComponent(sessionId)}${hostId ? `&host=${encodeURIComponent(hostId)}` : ""}`;
+    const sessionUrl = new URL(query, window.location.origin).href;
     void fetch("/api/sessions")
       .then((r) => {
         if (!r.ok) {
@@ -1629,7 +1696,8 @@ export function AppShell({ appName }: { appName: string }) {
           return;
         }
         return (r.json() as Promise<{ sessions: SessionInfo[] }>).then((d) => {
-          const session = d.sessions.find((s) => s.id === sessionId);
+          const session = d.sessions.find((candidate) => candidate.id === sessionId
+            && (!hostId || (candidate.hostId ?? "local") === hostId));
           if (session) handleSelectSession(session);
           else toast.error(translate("notifications.sessionNotFound"));
         });
@@ -1667,8 +1735,9 @@ export function AppShell({ appName }: { appName: string }) {
 
 
   const handleAutoName = useCallback(async () => {
-    const sessionId = selectedSession?.id;
-    if (!sessionId || autoNameStatus.kind === "naming") return;
+    if (!activeSelectedSessionId || autoNameStatus.kind === "naming") return;
+    const sessionId = activeSelectedSessionId;
+    const sessionTarget = { id: sessionId, hostId: activeSelectedSessionHostId };
     clearTimeout(autoNameTimerRef.current);
     setActiveTopPanel(null);
     setAutoNameStatus({ kind: "naming" });
@@ -1699,12 +1768,12 @@ export function AppShell({ appName }: { appName: string }) {
       setAutoNameStatus({ kind: "success" });
       autoNameTimerRef.current = setTimeout(() => setAutoNameStatus({ kind: "idle" }), 1800);
     } catch (error) {
-      if (activeSessionIdRef.current !== sessionId) return;
+      if (!activeSessionTargetRef.current || !sameSessionTarget(activeSessionTargetRef.current, sessionTarget)) return;
       const message = error instanceof Error ? error.message : String(error);
       setAutoNameStatus({ kind: "error", message });
       autoNameTimerRef.current = setTimeout(() => setAutoNameStatus({ kind: "idle" }), 5000);
     }
-  }, [autoNameStatus.kind, selectedSession?.id]);
+  }, [autoNameStatus.kind, activeSelectedSessionId, activeSelectedSessionHostId]);
 
   useEffect(() => {
     clearTimeout(autoNameTimerRef.current);
@@ -1727,16 +1796,18 @@ export function AppShell({ appName }: { appName: string }) {
   }, []);
 
   const handleSessionForked = useCallback((newSessionId: string) => {
+    const hostId = activeSelectedSessionHostId;
     setRefreshKey((k) => k + 1);
     setSessionKey((k) => k + 1);
     setNewSessionCwd(null);
+    setNewSessionPoolProject(null);
     setSelectedSession((prev) => ({
       ...(prev ?? { path: "", cwd: "", created: "", modified: "", messageCount: 0, firstMessage: "" }),
       id: newSessionId,
     }));
-    hydrateSelectedSession(newSessionId);
-    router.replace(`?session=${encodeURIComponent(newSessionId)}`);
-  }, [router, hydrateSelectedSession]);
+    hydrateSelectedSession(newSessionId, hostId);
+    router.replace(sessionNavigationUrl({ id: newSessionId, hostId }));
+  }, [router, hydrateSelectedSession, activeSelectedSessionHostId]);
 
   const handleInitialRestoreDone = useCallback(() => {
     setInitialSessionRestored(true);
@@ -1747,7 +1818,10 @@ export function AppShell({ appName }: { appName: string }) {
     if (selectedSession?.id === sessionId) {
       const cwd = selectedSession.cwd;
       setSelectedSession(null);
-      setNewSessionCwd(cwd ?? null);
+      setNewSessionCwd(selectedSession.poolId ? null : cwd ?? null);
+      setNewSessionCreation({ id: randomUUID() });
+      setNewSessionPoolProject(selectedSession.poolId ? workspaceOptions.projects.find((project) => project.poolId === selectedSession.poolId && project.projectId === selectedSession.projectId) ?? null : null);
+      setNewSessionHostId(remoteHostId(selectedSession.hostId));
       setSessionKey((k) => k + 1);
       setBranchTree([]);
       setBranchActiveLeafId(null);
@@ -1790,14 +1864,10 @@ export function AppShell({ appName }: { appName: string }) {
     const absolute = filePath.startsWith("/") || filePath.startsWith("~/") || filePath.startsWith("\\\\") || /^[a-zA-Z]:[\\/]/.test(filePath);
     const rooted = !absolute && source.cwd ? joinFilePath(source.cwd, filePath) : filePath;
     const target = filePath.startsWith("~/") ? filePath : normalizeLocalPath(rooted);
-    const tabId = `file:${hostProjectKey(source.hostId, target)}`;
-    setFileTabs((prev) => {
-      const existing = prev.find((tab) => tab.id === tabId);
-      const sourceSessionId = source.sessionId ?? existing?.sourceSessionId;
-      if (!existing) return [...prev, { id: tabId, label: fileName, filePath: target, hostId: source.hostId, sourceCwd: source.cwd, sourceSessionId }];
-      if (existing.sourceSessionId === sourceSessionId && existing.sourceCwd === source.cwd) return prev;
-      return prev.map((tab) => tab.id === tabId ? { ...tab, sourceSessionId, sourceCwd: source.cwd } : tab);
-    });
+    const tabId = `file:${source.sessionId ?? hostProjectKey(source.hostId, source.cwd ?? "")}:${target}`;
+    setFileTabs((prev) => prev.some((tab) => tab.id === tabId)
+      ? prev
+      : [...prev, { id: tabId, label: fileName, filePath: target, hostId: source.hostId, sourceCwd: source.cwd, sourceSessionId: source.sessionId }]);
     setActiveFileTabId(tabId);
     setWorkbenchRequestedView({ view: "files", nonce: Date.now() });
     setRightPanelOpen(true);
@@ -1970,15 +2040,26 @@ export function AppShell({ appName }: { appName: string }) {
     );
   }, [selectedSession]);
 
-  // A project selection is not an intent to start a conversation. Only an
-  // explicit user action (or a validated ?cwd= launch request) sets this.
+  // Show chat area if a session is selected, or if we have a cwd to start a new session in
+  const effectivePoolProject = selectedSession ? null : newSessionPoolProject ?? activePoolProject;
   const effectiveNewSessionCwd = newSessionCwd;
-  const newSessionHost = newSessionCwd !== null ? newSessionHostId : activeHostId;
-  const newSessionHostKey = newSessionHost ?? LOCAL_HOST_ID;
-  const hostProjects = workspaceOptions.projects.filter((project) => (project.hostId ?? LOCAL_HOST_ID) === newSessionHostKey);
+  const newSessionHost = effectivePoolProject ? undefined : newSessionCwd !== null ? newSessionHostId : activeHostId;
+  const newSessionHostKey = effectivePoolProject ? projectTargetId(effectivePoolProject) : newSessionHost ?? LOCAL_HOST_ID;
+  const newSessionProject = effectivePoolProject ? projectIdentity(effectivePoolProject) : (workspaceOptions.cwd === effectiveNewSessionCwd && workspaceOptions.hostId === newSessionHostKey ? workspaceOptions.selectedProject : null) ?? effectiveNewSessionCwd ?? "";
+  // The panel's target is the group the sidebar lists the project under: the cluster for a member's pinned project. The real host (above) is where the session runs.
+  const newSessionGroupKey = projectTargetId(effectivePoolProject ?? { hostId: newSessionHostKey }, pools);
+  // Pool projects first (stable), as in the sidebar's cluster group.
+  const hostProjects = workspaceOptions.projects.filter((project) => projectTargetId(project, pools) === newSessionGroupKey).sort((a, b) => Number(Boolean(b.poolId)) - Number(Boolean(a.poolId)));
+  // Two members' projects can share a path, so a non-pool option's value carries its host.
+  const newSessionWorkspaceValue = effectivePoolProject ? projectIdentity(effectivePoolProject) : effectiveNewSessionCwd ? hostProjectKey(newSessionHost, effectiveNewSessionCwd) : "";
+  const memberIds = new Set(pools.flatMap((pool) => pool.members.map((member) => member.hostId)));
+  const creationTargets = [...(hosts ?? []).filter((host) => !memberIds.has(host.id) && (poolsLoaded || host.id === LOCAL_HOST_ID)).map((host) => ({ id: host.id, label: hostName(t, host) })), ...pools.map((pool) => ({ id: `pool:${pool.id}`, label: pool.label }))];
   const chatHost = remoteHost ? hosts?.find((host) => host.id === currentHostId) : undefined;
   const settingsHostId = activeCwd ? activeHostId : currentHostId;
-  const showChat = selectedSession !== null || effectiveNewSessionCwd !== null;
+  // What Settings act for, as settingsHostId picks it: the sidebar's project, else the open session, the new chat, the pool project.
+  const settingsTarget = activeCwd ? { hostId: activeHostId } : selectedSession ?? (newSessionCwd !== null ? { hostId: newSessionHostId } : effectivePoolProject);
+  const clusterSettings = isClusterTarget(settingsTarget, settingsHostId, pools);
+  const showChat = selectedSession !== null || effectiveNewSessionCwd !== null || effectivePoolProject !== null;
   // While restoring initial session from URL, don't show the placeholder
   const showPlaceholder = initialSessionRestored && !showChat;
 
@@ -2005,11 +2086,17 @@ export function AppShell({ appName }: { appName: string }) {
     handleNewSession("", cwd);
   }, [showPlaceholder, initialNavigation.requestedCwd, initialCwdStatus, workspaceOptions, activeCwd, handleNewSession]);
 
+  // Mobile/compact: the workbench covers the chat, so the back gesture has to
+  // close it before the sidebar history can take over (a6350655).
+  const rightPanelIsModal = isMobile && rightPanelOpen && !settingsTab;
+  const closeRightPanel = useCallback(() => setRightPanelOpen(false), []);
   const sidebarHistory = useSidebarHistory({
     active: isMobile && (showChat || Boolean(initialSessionId)),
     ready: mobileSidebarReady,
     sidebarOpen,
     setSidebarOpen,
+    panelOpen: rightPanelIsModal,
+    closePanel: closeRightPanel,
     url: searchParams.toString(),
   });
   useEffect(() => {
@@ -2042,7 +2129,15 @@ export function AppShell({ appName }: { appName: string }) {
   // The daemon owns the workspace folder now, so a remote workspace browses too (#391).
   const workspaceHostId = currentHostId ?? LOCAL_HOST_ID;
   const sidebarCwd = (activeHostId ?? LOCAL_HOST_ID) === workspaceHostId ? activeCwd : null;
-  const explorerCwd = selectedSession ? (sessionWorktreeRemoved ? sidebarCwd : sessionCwd) : newSessionCwd ?? sidebarCwd;
+  const explorerCwd = selectedSession ? (sessionWorktreeRemoved ? sidebarCwd : sessionCwd) : newSessionPoolProject || activePoolProject ? null : newSessionCwd ?? sidebarCwd;
+  // Files opened from the explorer/git panel belong to the session being read:
+  // the source session id threads through so relative paths, mentions and
+  // reveals resolve against that session's folder and host.
+  const sourceSessionId = selectedSession?.id ?? null;
+  const openWorkspaceFile = useCallback((filePath: string, fileName: string) => {
+    handleOpenFile(filePath, fileName, { hostId: currentHostId ?? LOCAL_HOST_ID, sessionId: sourceSessionId, cwd: explorerCwd });
+  }, [handleOpenFile, currentHostId, sourceSessionId, explorerCwd]);
+  const activeFileMatchesSource = activeFileTab !== null && activeFileTab.hostId === (currentHostId ?? LOCAL_HOST_ID) && (activeFileTab.sourceSessionId ?? null) === sourceSessionId;
   useEffect(() => {
     const syncWindowTitle = () => {
       if (document.title !== windowTitle) document.title = windowTitle;
@@ -2135,8 +2230,8 @@ export function AppShell({ appName }: { appName: string }) {
           // An empty cwd is truthy, so showChat would render the shell while
           // useAgentSession refuses to start — every send a silent no-op.
           // Fall back to the server's default cwd (~/omp-cwd-<date>) instead.
-          if (activeCwd) {
-            handleNewSession(`palette-${Date.now()}`, activeCwd, activeHostId);
+          if (activeCwd || activePoolProject) {
+            handleNewSession(randomUUID(), activeCwd, activeHostId, activePoolProject ?? undefined);
             return;
           }
           const targetHost = currentHostId ?? LOCAL_HOST_ID;
@@ -2158,6 +2253,7 @@ export function AppShell({ appName }: { appName: string }) {
         onSelectSession={handleSelectSession}
         onNewSession={handleNewSession}
         initialSessionId={initialSessionId}
+        initialSessionHostId={initialNavigation.hostId}
         skipInitialProjectSelection={initialNavigation.requestedCwd !== null}
         onInitialRestoreDone={handleInitialRestoreDone}
         refreshKey={refreshKey}
@@ -2165,6 +2261,7 @@ export function AppShell({ appName }: { appName: string }) {
         optimisticRename={wandTitleRename}
         selectedCwd={selectedSession?.cwd ?? newSessionCwd ?? null}
         selectedHostId={selectedSession ? selectedSession.hostId ?? LOCAL_HOST_ID : newSessionHostId ?? LOCAL_HOST_ID}
+        selectedLogicalProjectKey={selectedSession?.poolId ? selectedSession.projectKey : effectivePoolProject ? projectIdentity(effectivePoolProject) : null}
         onCwdChange={handleCwdChange}
         onWorkspaceOptionsChange={handleWorkspaceOptionsChange}
         onWorktreeContextChange={setWorktreeCtx}
@@ -2978,14 +3075,19 @@ export function AppShell({ appName }: { appName: string }) {
             <ChatWindow
               key={sessionKey}
               session={selectedSession}
-              newSessionCwd={effectiveNewSessionCwd}
+              newSessionCwd={effectivePoolProject ? null : effectiveNewSessionCwd}
               newSessionHostId={newSessionHost}
+              newSessionCreationId={effectivePoolProject ? newSessionCreationId : undefined}
+              newSessionPoolId={effectivePoolProject?.poolId}
+              newSessionProjectId={effectivePoolProject?.projectId}
+              newSessionInitialization={effectivePoolProject ? newSessionCreation.initialization : undefined}
+              onNewSessionInitialization={handleNewSessionInitialization}
               hostStatus={chatHost?.status}
               hostLabel={chatHost ? hostName(t, chatHost) : undefined}
-              newSessionWorkspace={effectiveNewSessionCwd && (
-                <>
-                  {hosts && hosts.length > 1 && (
-                    <div className="new-session-workspace">
+              newSessionWorkspace={(effectiveNewSessionCwd || effectivePoolProject) && (
+                <div className="new-session-workspace">
+                  {creationTargets.length > 1 && (
+                    <>
                       <label htmlFor="new-session-host" className="new-session-workspace-label">
                         {t("hosts.pickerLabel")}
                       </label>
@@ -2993,52 +3095,92 @@ export function AppShell({ appName }: { appName: string }) {
                         <span className="new-session-workspace-icon" aria-hidden="true">
                           <Server size={17} strokeWidth={1.8} />
                         </span>
-                        <select
+                        <ThemedSelect
+                          className="workspace-select-trigger"
                           id="new-session-host"
-                          value={newSessionHostKey}
-                          onChange={(event) => {
-                            // Workspaces belong to one host: land on its first one.
-                            const first = workspaceOptions.projects.find((project) => (project.hostId ?? LOCAL_HOST_ID) === event.target.value);
-                            if (!first || event.target.value === newSessionHostKey) return;
+                          value={newSessionGroupKey}
+                          onChange={(key) => {
+                            const matches = workspaceOptions.projects.filter((project) => projectTargetId(project, pools) === key);
+                            const first = matches.find((project) => project.poolId) ?? matches[0];
+                            if (!first || key === newSessionGroupKey) return;
                             armCwdSuppression(first.path);
-                            setActiveCwd(first.path);
-                            setActiveHostId(remoteHostId(event.target.value));
-                            handleNewSession("", first.path, event.target.value);
+                            setActivePoolProject(first.poolId ? first : null);
+                            setActiveCwd(first.poolId ? null : first.path);
+                            setActiveHostId(first.poolId ? undefined : remoteHostId(first.hostId));
+                            handleNewSession(randomUUID(), first.poolId ? null : first.path, first.hostId, first);
                           }}
-                        >
-                          {hosts.map((host) => {
-                            const hasProjects = workspaceOptions.projects.some((project) => (project.hostId ?? LOCAL_HOST_ID) === host.id);
-                            return (
-                              <option key={host.id} value={host.id} disabled={host.id !== newSessionHostKey && (!isLinkUp(host.status) || !hasProjects)}>
-                                {isLinkUp(host.status) ? hostName(t, host) : `${hostName(t, host)} — ${hostStatusText(t, host)}`}
-                              </option>
-                            );
-                          })}
-                        </select>
+                          options={creationTargets.map((target) => ({
+                            value: target.id,
+                            label: target.label,
+                            disabled: !workspaceOptions.projects.some((project) => projectTargetId(project, pools) === target.id),
+                          }))}
+                        />
                         <ChevronDown className="new-session-workspace-chevron" size={16} strokeWidth={1.8} aria-hidden="true" />
                       </div>
-
+                    </>
+                  )}
+                  <label id="new-session-workspace-label" htmlFor="new-session-workspace" className="new-session-workspace-label">
+                    {t("settingsConfig.chipWorkspace")}
+                  </label>
+                  <div className="new-session-workspace-control">
+                    <span className="new-session-workspace-icon" aria-hidden="true">
+                      <Folder size={17} strokeWidth={1.8} />
+                    </span>
+                    <ThemedSelect
+                      className="workspace-select-trigger"
+                      id="new-session-workspace"
+                      aria-describedby="new-session-workspace-path"
+                      value={newSessionWorkspaceValue}
+                      onChange={(key) => {
+                        if (!key) { openAddProject(true, newSessionGroupKey); return; }
+                        const project = hostProjects.find((candidate) => projectIdentity(candidate) === key || (!candidate.poolId && hostProjectKey(candidate.hostId, candidate.path) === key));
+                        if (!project) return;
+                        armCwdSuppression(project.path);
+                        setActivePoolProject(project.poolId ? project : null);
+                        setActiveCwd(project.poolId ? null : project.path);
+                        setActiveHostId(project.poolId ? undefined : remoteHostId(project.hostId));
+                        handleNewSession(randomUUID(), project.poolId ? null : project.path, project.hostId, project);
+                      }}
+                      options={[
+                        ...(!effectivePoolProject && effectiveNewSessionCwd && !hostProjects.some((project) => foldedHostProjectKey(project.hostId, project.path) === foldedHostProjectKey(newSessionHost, newSessionProject))
+                          ? [{ value: newSessionWorkspaceValue, label: projectLabel(effectiveNewSessionCwd) }] : []),
+                        ...hostProjects.map((project) => {
+                          const name = project.alias ?? project.name ?? projectLabel(project.path);
+                          // A member's pinned project: its option names the node.
+                          const node = !project.poolId && projectTargetId(project, pools) !== (project.hostId ?? LOCAL_HOST_ID) ? hosts?.find((host) => host.id === (project.hostId ?? LOCAL_HOST_ID)) : undefined;
+                          return {
+                            value: project.poolId ? projectIdentity(project) : hostProjectKey(project.hostId, foldedHostProjectKey(project.hostId, project.path) === foldedHostProjectKey(newSessionHost, newSessionProject) ? effectiveNewSessionCwd ?? project.path : project.path),
+                            label: node ? t("hosts.projectOnNode", { name, node: hostName(t, node) }) : name,
+                          };
+                        }),
+                        { value: "", label: t("projects.add"), action: true },
+                      ]}
+                    />
+                    <ChevronDown className="new-session-workspace-chevron" size={16} strokeWidth={1.8} aria-hidden="true" />
+                  </div>
+                  {/* The workspace's worktrees: picking one sets where the new
+                      session starts (same switch as the file panel's Worktrees tab). */}
+                  {worktreeCtx && !worktreeCtx.error && worktreeCtx.hostId === newSessionHostKey && worktreeCtx.worktrees.length > 1
+                    && comparableProjectPath(worktreeCtx.projectRoot) === comparableProjectPath(newSessionProject) && (
+                    <div className="new-session-workspace-control">
+                      <span className="new-session-workspace-icon" aria-hidden="true">
+                        <GitBranch size={17} strokeWidth={1.8} />
+                      </span>
+                      <ThemedSelect
+                        className="workspace-select-trigger"
+                        aria-label={t("sessionSidebar.switchWorktree")}
+                        aria-describedby="new-session-workspace-path"
+                        value={worktreeCtx.currentPath}
+                        onChange={(path) => worktreeCtx.select(path)}
+                        options={worktreeCtx.worktrees.map((wt) => ({ value: wt.path, label: wt.branch ?? getFileName(wt.path) }))}
+                      />
+                      <ChevronDown className="new-session-workspace-chevron" size={16} strokeWidth={1.8} aria-hidden="true" />
                     </div>
                   )}
-                  <WorkspaceSelector
-                    projects={hostProjects}
-                    selectedPath={effectiveNewSessionCwd}
-                    onSelect={(cwd) => {
-                      if (cwd === effectiveNewSessionCwd) return;
-                      armCwdSuppression(cwd);
-                      setActiveCwd(cwd);
-                      handleNewSession("", cwd, newSessionHostKey);
-                    }}
-                    onAdd={() => openAddProject(true, newSessionHostKey)}
-                    worktreePicker={worktreeCtx && worktreeCtx.worktrees.length > 1
-                      && (comparableProjectPath(worktreeCtx.projectRoot) === comparableProjectPath(effectiveNewSessionCwd)
-                        || comparableProjectPath(worktreeCtx.currentPath) === comparableProjectPath(effectiveNewSessionCwd)) ? {
-                      currentPath: worktreeCtx.currentPath,
-                      worktrees: worktreeCtx.worktrees,
-                      onSelect: worktreeCtx.select,
-                    } : undefined}
-                  />
-                </>
+                  <div id="new-session-workspace-path" className="new-session-workspace-path" title={effectivePoolProject?.origin ?? effectiveNewSessionCwd ?? undefined}>
+                    {effectivePoolProject?.origin ?? effectiveNewSessionCwd}
+                  </div>
+                </div>
               )}
               onAgentEnd={handleAgentEnd}
               onSessionCreated={handleSessionCreated}
@@ -3046,7 +3188,7 @@ export function AppShell({ appName }: { appName: string }) {
               onSessionMoved={handleSessionMoved}
               modelsRefreshKey={modelsRefreshKey}
               chatInputRef={chatInputRef}
-              onOpenFile={handleOpenFile}
+              onOpenFile={selectedSession || !effectivePoolProject ? handleOpenFile : undefined}
               onOpenUrl={handleSessionOpenUrl}
               onBranchDataChange={handleBranchDataChange}
               onSystemPromptChange={handleSystemPromptChange}
@@ -3233,6 +3375,7 @@ export function AppShell({ appName }: { appName: string }) {
             hostId={currentHostId ?? LOCAL_HOST_ID}
             remoteHost={remoteHost}
             worktrees={<WorktreesPanel key={worktreeCtx?.projectRoot ?? ""} ctx={worktreeCtx} />}
+            sourceSessionId={sourceSessionId}
             connectionEnabled={connectionDiagnosticsOn}
             connection={(active) => <ConnectionDiagnosticsPanel active={active && rightPanelOpen} />}
             files={(
@@ -3248,7 +3391,13 @@ export function AppShell({ appName }: { appName: string }) {
                         type="button"
                         onClick={() => {
                           if (!activeFileTab) return;
-                          setRevealTarget({ path: activeFileTab.filePath, hostId: activeFileTab.hostId });
+                          // Reveal only makes sense for the tab belonging to the read
+                          // session; otherwise point the user at that session first.
+                          if ((activeFileTab.sourceSessionId ?? null) === sourceSessionId) {
+                            setRevealTarget({ path: activeFileTab.filePath, hostId: activeFileTab.hostId });
+                          } else {
+                            toast.info(t("appShell.revealSourceSession"));
+                          }
                         }}
                         title={t("appShell.revealInExplorer") ?? "Reveal in explorer"}
                         aria-label={t("appShell.revealInExplorer") ?? "Reveal in explorer"}
@@ -3317,18 +3466,20 @@ export function AppShell({ appName }: { appName: string }) {
                     <div style={{ display: fileTabs.length > 0 ? "none" : "block", height: "100%", minHeight: 0 }}>
                       {activeCwd ? (
                         <FileExplorer
+                          key={`${currentHostId ?? LOCAL_HOST_ID}:${sourceSessionId ?? ""}:${activeCwd}`}
                           ref={fileExplorerRef}
                           cwd={activeCwd}
                           hostId={currentHostId ?? LOCAL_HOST_ID}
+                          sourceSessionId={sourceSessionId}
                           refreshKey={explorerRefreshKey}
-                          onOpenFile={(path, name) => handleOpenFile(path, name, { hostId: currentHostId ?? LOCAL_HOST_ID, cwd: activeCwd, sessionId: null })}
+                          onOpenFile={openWorkspaceFile}
                           onAtMention={handleAtMention}
                           onAtMentions={handleAtMentions}
                           onRefreshDone={handleExplorerRefreshDone}
                           onUploadBusyChange={setExplorerUploadBusy}
                           fileSearchOpen={fileSearchOpen}
                           onFileSearchOpenChange={setFileSearchOpen}
-                          activeFilePath={activeFileTab && activeFileTab.hostId === (currentHostId ?? LOCAL_HOST_ID) ? activeFileTab.filePath : null}
+                          activeFilePath={activeFileMatchesSource ? activeFileTab?.filePath ?? null : null}
                           revealPath={revealTarget && revealTarget.hostId === (currentHostId ?? LOCAL_HOST_ID) ? revealTarget.path : null}
                           onRevealDone={() => setRevealTarget(null)}
                           onGitStatusChange={handleExplorerGitStatus}
@@ -3340,7 +3491,7 @@ export function AppShell({ appName }: { appName: string }) {
                     <div style={{ display: fileTabs.length > 0 ? "block" : "none", height: "100%", minHeight: 0 }}>
                       {fileTabs.map((tab) => (
                         <div key={tab.id} style={{ display: tab.id === activeFileTabId ? "block" : "none", height: "100%", minHeight: 0 }}>
-                          <FileViewer filePath={tab.filePath} hostId={tab.hostId} cwd={tab.sourceCwd ?? undefined} sourceSessionId={tab.sourceSessionId} gitRefreshKey={explorerRefreshKey} onMentionLines={tab.hostId === (currentHostId ?? LOCAL_HOST_ID) && tab.id === activeFileTabId && rightPanelOpen ? handleFileLineMention : undefined} onOpenFile={(filePath) => handleOpenFile(filePath, getFileName(filePath), { hostId: tab.hostId, cwd: tab.sourceCwd ?? activeCwd, sessionId: tab.sourceSessionId ?? null })} active={tab.id === activeFileTabId && rightPanelOpen} />
+                          <FileViewer filePath={tab.filePath} hostId={tab.hostId} cwd={tab.sourceCwd ?? undefined} sourceSessionId={tab.sourceSessionId} gitRefreshKey={explorerRefreshKey} onMentionLines={tab.id === activeFileTabId && rightPanelOpen && (tab.sourceSessionId ?? null) === (selectedSession?.id ?? null) ? handleFileLineMention : undefined} onOpenFile={(filePath) => handleOpenFile(filePath, getFileName(filePath), { hostId: tab.hostId, cwd: tab.sourceCwd ?? activeCwd, sessionId: tab.sourceSessionId ?? null })} active={tab.id === activeFileTabId && rightPanelOpen} />
                         </div>
                       ))}
                     </div>
@@ -3362,6 +3513,7 @@ export function AppShell({ appName }: { appName: string }) {
     {settingsTab && (
       <SettingsConfig
         activeTab={settingsTab}
+        cluster={clusterSettings}
         toolCallsDefaultCollapsed={toolCallsDefaultCollapsed}
         onToolCallsDefaultCollapsedChange={handleToolCallsDefaultCollapsedChange}
         hideToolActivity={hideToolActivity}

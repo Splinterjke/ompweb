@@ -1,5 +1,6 @@
 import { execFile } from "child_process";
 import packageJson from "../package.json";
+import { isNewerVersion } from "./version-compare";
 import { homedir } from "os";
 import { join, normalize, sep } from "path";
 import { isUpdateDisabled } from "./update-policy";
@@ -54,25 +55,6 @@ export interface NpmUpdateStatus {
 
 let cached: { checkedAt: number; status: NpmUpdateStatus } | null = null;
 
-function parseVersion(version: string): { parts: number[]; prerelease: boolean } | null {
-  const match = version.match(/^v?(\d+)\.(\d+)\.(\d+)(-.+)?$/);
-  if (!match) return null;
-  return { parts: match.slice(1, 4).map(Number), prerelease: Boolean(match[4]) };
-}
-
-export function isNewerVersion(availableVersion: string, currentVersion: string): boolean {
-  const available = parseVersion(availableVersion);
-  const current = parseVersion(currentVersion);
-  if (!available || !current) return false;
-
-  for (let index = 0; index < available.parts.length; index += 1) {
-    if (available.parts[index] !== current.parts[index]) {
-      return available.parts[index] > current.parts[index];
-    }
-  }
-  return !available.prerelease && current.prerelease;
-}
-
 // Server boot epoch: the "OmpWeb started" notice shows once per process boot,
 // independent of the npm version (a rebuild may not bump the version).
 export const SERVER_STARTED_AT = Date.now();
@@ -84,7 +66,7 @@ export async function checkNpmUpdate(force = false): Promise<NpmUpdateStatus> {
   // legacy tooling) there is no Bun global at all, so probe it through globalThis.
   const standalone = (globalThis as unknown as { Bun?: { isStandaloneExecutable?: boolean } }).Bun?.isStandaloneExecutable === true;
   const installMethod = standalone ? "binary" as const : detectInstallMethod(packageDir);
-  const updateCommand = installMethod === "binary" ? RELEASES_URL : installMethod === "bun" ? "bun add -g @Splinterjke/ompweb" : "npm install -g @Splinterjke/ompweb";
+  const updateCommand = installMethod === "binary" ? RELEASES_URL : installMethod === "bun" ? `bun add -g ${NPM_PACKAGE}` : `npm install -g ${NPM_PACKAGE}`;
 
   // Opt-out: OMP_WEB_DISABLE_AUTOUPDATE skips the registry round-trip and
   // never reports an available update, even if a stale cache claims one.

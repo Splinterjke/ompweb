@@ -60,8 +60,9 @@ interface FileNode {
 
 interface Props {
   cwd: string;
+  sourceSessionId?: string | null;
   hostId: string;
-  onOpenFile: (filePath: string, fileName: string) => void;
+  onOpenFile: (filePath: string, fileName: string, sourceSessionId?: string | null) => void;
   refreshKey?: number;
   onAtMention?: (relativePath: string, isDir: boolean) => void;
   onAtMentions?: (relativePaths: string[]) => void;
@@ -105,15 +106,15 @@ interface UploadSummary {
   errors: UploadError[];
 }
 
-interface UploadOperation { files: File[]; hostId: string; directory: string; key: string; controller: AbortController; handle?: UploadHandle }
+interface UploadOperation { files: File[]; hostId: string; sourceSessionId?: string | null; directory: string; key: string; controller: AbortController; handle?: UploadHandle }
 interface PendingConflict {
   operation: UploadOperation;
   conflicts: string[];
   nonReplaceable: string[];
 }
 
-async function fetchEntries(dirPath: string, root: string, hostId: string): Promise<FileNode[]> {
-  const res = await fetch(getFileApiUrl(dirPath, "list", hostId, null, { root }));
+async function fetchEntries(dirPath: string, root: string, hostId: string, sourceSessionId?: string | null): Promise<FileNode[]> {
+  const res = await fetch(getFileApiUrl(dirPath, "list", hostId, sourceSessionId, { root }));
   if (!res.ok) {
     let message = translate("fileExplorer.loadFailed", { status: res.status });
     try {
@@ -137,8 +138,9 @@ async function fetchEntries(dirPath: string, root: string, hostId: string): Prom
   }));
 }
 
-async function fetchGitStatus(cwd: string, hostId: string): Promise<GitStatusResponse> {
+async function fetchGitStatus(cwd: string, hostId: string, sourceSessionId?: string | null): Promise<GitStatusResponse> {
   const params = new URLSearchParams({ cwd, hostId });
+  if (sourceSessionId) params.set("sessionId", sourceSessionId);
   const res = await fetch(`/api/git/status?${params.toString()}`);
   if (!res.ok) throw new Error(translate("fileExplorer.gitStatusFailed", { status: res.status }));
   return res.json() as Promise<GitStatusResponse>;
@@ -226,6 +228,7 @@ interface ExplorerRowProps {
   rowHeight: number;
   rowCount: number;
   cwd: string;
+  sourceSessionId?: string | null;
   hostId: string;
   open: boolean;
   loading: boolean;
@@ -251,6 +254,7 @@ const ExplorerRow = memo(function ExplorerRow({
   rowCount,
   rowHeight,
   cwd,
+  sourceSessionId,
   hostId,
   open,
   loading,
@@ -302,6 +306,7 @@ const ExplorerRow = memo(function ExplorerRow({
 
   return (
     <div
+      className="file-explorer-row"
       onClick={() => onActivate(node, index)}
       onKeyDown={(e) => onKeyDown(e, node, index)}
       onMouseEnter={() => setHovered(true)}
@@ -337,11 +342,10 @@ const ExplorerRow = memo(function ExplorerRow({
         height: rowHeight,
         cursor: blocked ? "default" : "pointer",
         opacity: blocked ? 0.5 : 1,
-        background: isActiveFile ? "var(--bg-selected)" : hovered && !blocked ? "var(--bg-hover)" : "transparent",
+        background: isActiveFile ? "var(--bg-selected)" : undefined,
         borderRadius: "var(--radius-control)",
         userSelect: "none",
-        boxShadow: focused ? "inset 0 0 0 1px color-mix(in srgb, var(--accent) 70%, transparent)" : isActiveFile ? "inset 2px 0 0 var(--accent)" : "none",
-        outline: "none",
+        boxShadow: isActiveFile ? "inset 2px 0 0 var(--accent)" : undefined,
         transition: `background var(--dur-fast) var(--ease-out-warm)`,
       }}
     >
@@ -417,6 +421,7 @@ const ExplorerRow = memo(function ExplorerRow({
           {secondaryLabel}
         </span>
       )}
+      <span className="file-explorer-row-status">
       {highlighted && (
         <span
           title={t("fileExplorer.newlyUploaded")}
@@ -457,9 +462,12 @@ const ExplorerRow = memo(function ExplorerRow({
       {loading && (
         <Loader2 size={10} strokeWidth={2} color="var(--text-dim)" style={{ animation: "spin 0.8s linear infinite", flexShrink: 0 }} aria-hidden="true" />
       )}
+      </span>
+      <span className="file-explorer-row-actions">
       {onAtMention && (
         <Tooltip content={mentionLabel}>
           <button
+            type="button"
             onClick={(e) => {
               e.stopPropagation();
               onAtMention(getRelativeFilePath(node.fullPath, cwd), node.isDir);
@@ -468,7 +476,7 @@ const ExplorerRow = memo(function ExplorerRow({
             style={{
               // Collapsed it takes no slot at all, so the name keeps the row's
               // whole width; revealing it only moves where the ellipsis lands.
-              flexShrink: 0,
+              flex: "0 0 auto",
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
@@ -496,43 +504,27 @@ const ExplorerRow = memo(function ExplorerRow({
           </button>
         </Tooltip>
       )}
-      {!node.isDir && !blocked && (
+      {!node.isDir && !blocked ? (
         <Tooltip content={downloadLabel}>
           <a
-            href={getFileApiUrl(node.fullPath, "download", hostId)}
+            href={getFileApiUrl(node.fullPath, "download", hostId, sourceSessionId)}
             download
             onClick={(e) => e.stopPropagation()}
             aria-label={downloadLabel}
-            style={{
-              flexShrink: 0,
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: 4,
-              padding: "0 5px",
-              minWidth: 24, height: 24,
-              background: "var(--bg-panel)",
-              border: "1px solid var(--border)",
-              borderRadius: "var(--radius-control)",
-              color: "var(--text-muted)",
-              cursor: "pointer",
-              fontSize: 11,
-              fontWeight: 600,
-              whiteSpace: "nowrap",
-              textDecoration: "none",
-              transition: `background var(--dur-fast) var(--ease-out-warm), color var(--dur-fast) var(--ease-out-warm)`,
-            }}
+            className="file-explorer-row-action"
           >
-            <Download size={11} strokeWidth={2.2} aria-hidden="true" />
+            <Download size={14} strokeWidth={1.8} aria-hidden="true" />
           </a>
         </Tooltip>
-      )}
+      ) : <span className="file-explorer-row-action-slot" aria-hidden="true" />}
+      </span>
     </div>
   );
 });
 
 export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileExplorer({
   cwd,
+  sourceSessionId,
   hostId,
   onOpenFile,
   refreshKey,
@@ -576,7 +568,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
   const [searchFailed, setSearchFailed] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const prevWorkspaceRef = useRef<string | null>(null);
-  const workspaceKey = hostProjectKey(hostId, cwd);
+  const workspaceKey = `${sourceSessionId ?? ""}:${hostProjectKey(hostId, cwd)}`;
   const workspaceRef = useRef(workspaceKey);
   workspaceRef.current = workspaceKey;
   const uploadInputRef = useRef<HTMLInputElement>(null);
@@ -588,6 +580,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
     operation?.handle?.abort();
   }, [workspaceKey]);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const scrollFrameRef = useRef<number | null>(null);
   const loadingPathsRef = useRef<Set<string>>(new Set());
   // Listing generation: advanced whenever every cached listing is dropped
   // (cwd change). An in-flight fetch carries the generation it started on; a
@@ -655,6 +648,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
         kind: "file",
       });
       if (forceRefresh) params.set("refresh", "1");
+      if (sourceSessionId) params.set("sessionId", sourceSessionId);
       fetch(`/api/file-index?${params.toString()}`, { signal: controller.signal })
         .then((res) => res.ok
           ? res.json() as Promise<{ matches?: FileIndexEntry[]; truncated?: boolean }>
@@ -679,7 +673,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
     return () => { clearTimeout(timer); controller.abort(); };
     // refreshToken participates so the toolbar refresh button and a finished
     // upload re-run the visible query against a freshly built listing.
-  }, [cwd, hostId, fileSearchOpen, searchQuery, refreshToken]);
+  }, [cwd, hostId, sourceSessionId, fileSearchOpen, searchQuery, refreshToken]);
 
   // Rows stay in the order the index ranked them, so the closest name matches
   // sit at the top. Folding them into a directory tree would re-sort them
@@ -760,7 +754,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
     const isCurrent = () => listingGenerationRef.current === generation && workspaceRef.current === workspaceKey;
     loadingPathsRef.current.add(dirPath);
     setLoadingPaths((prev) => new Set(prev).add(dirPath));
-    return fetchEntries(dirPath, cwd, hostId)
+    return fetchEntries(dirPath, cwd, hostId, sourceSessionId)
       .then((entries) => {
         if (!isCurrent()) return;
         setChildrenByPath((prev) => {
@@ -782,7 +776,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
           return next;
         });
       });
-  }, [cwd, hostId, workspaceKey]);
+  }, [cwd, hostId, sourceSessionId, workspaceKey]);
 
   // Scroll the virtual window so a row is visible, then focus it. The focus
   // retries across frames: the scroll triggers an async window re-render and
@@ -829,9 +823,9 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
         return new Set(prev).add(node.fullPath);
       });
     } else {
-      onOpenFile(node.fullPath, node.name);
+      onOpenFile(node.fullPath, node.name, sourceSessionId);
     }
-  }, [onOpenFile]);
+  }, [onOpenFile, sourceSessionId]);
 
   const handleRowKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>, node: FileNode, index: number) => {
     if (event.target !== event.currentTarget) return;
@@ -887,11 +881,20 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
   }, [goToRow, handleActivateRow, handleToggleExpanded]);
 
   const handleTreeScroll = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    setScrollTop(el.scrollTop);
-    setViewportHeight(el.clientHeight);
-  }, []);
+    if (scrollFrameRef.current !== null) return;
+    scrollFrameRef.current = requestAnimationFrame(() => {
+      scrollFrameRef.current = null;
+      const el = scrollRef.current;
+      if (!el) return;
+      // The virtual window changes only at row boundaries, not every pixel.
+      setScrollTop(Math.floor(el.scrollTop / rowHeight) * rowHeight);
+    });
+  }, [rowHeight]);
+
+  useEffect(() => () => {
+    if (scrollFrameRef.current !== null) cancelAnimationFrame(scrollFrameRef.current);
+    scrollFrameRef.current = null;
+  }, [rowHeight]);
 
   // Track the viewport height so the window math stays correct across panel
   // resizes; rows themselves are fixed-height and never measured.
@@ -945,6 +948,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
           await handle.promise;
           if (operation.controller.signal.aborted) break;
           const params = new URLSearchParams({ type: "upload", hostId: operation.hostId, conflict: strategy });
+          if (operation.sourceSessionId) params.set("sessionId", operation.sourceSessionId);
           const response = await fetch(`/api/files/${encodeFilePathForApi(operation.directory)}?${params}`, {
             method: "POST", headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ uploads: [{ id: handle.id, name: file.name }] }),
@@ -975,7 +979,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
 
   const prepareUpload = useCallback(async (files: File[]) => {
     if (files.length === 0 || uploadBusy) return;
-    const operation: UploadOperation = { files, hostId, directory: cwd, key: workspaceKey, controller: new AbortController() };
+    const operation: UploadOperation = { files, hostId, sourceSessionId, directory: cwd, key: workspaceKey, controller: new AbortController() };
     uploadOperationRef.current?.controller.abort();
     uploadOperationRef.current = operation;
     const current = () => operation === uploadOperationRef.current && operation.key === workspaceRef.current;
@@ -988,6 +992,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
     try {
       if (files.some((file) => file.size > MAX_UPLOAD_BYTES)) throw new Error(t("errors.upload_too_large"));
       const params = new URLSearchParams({ type: "upload-check", hostId });
+      if (sourceSessionId) params.set("sessionId", sourceSessionId);
       const response = await fetch(`/api/files/${encodeFilePathForApi(cwd)}?${params}`, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ fileNames: files.map((file) => file.name) }), signal: operation.controller.signal,
@@ -1003,7 +1008,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
     } catch (error) {
       if (current()) setUploadError(operation.controller.signal.aborted ? t("fileExplorer.uploadCancelled") : error instanceof Error ? error.message : String(error));
     } finally { if (current()) setUploadPhase("idle"); }
-  }, [cwd, hostId, workspaceKey, performUpload, uploadBusy, t]);
+  }, [cwd, hostId, sourceSessionId, workspaceKey, performUpload, uploadBusy, t]);
 
   const handleUploadInput = useCallback((event: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(event.target.files ?? []);
@@ -1032,11 +1037,11 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
   onRefreshDoneRef.current = onRefreshDone;
 
   useEffect(() => {
-    const cwdChanged = prevWorkspaceRef.current !== workspaceKey;
+    const workspaceChanged = prevWorkspaceRef.current !== workspaceKey;
     prevWorkspaceRef.current = workspaceKey;
 
-    // Reset expanded state only when cwd changes, not on refreshKey bumps
-    if (cwdChanged) {
+    // Refreshes retain expansion; a different owner or cwd must drop its namespace.
+    if (workspaceChanged) {
       // Supersede in-flight listings of the previous directory too.
       listingGenerationRef.current += 1;
       setExpandedPaths(new Set());
@@ -1051,9 +1056,12 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
       setLoadingPaths(new Set());
       setFocusedIndex(0);
       setScrollTop(0);
+      setSearchPaths([]);
+      setSearchTruncated(false);
+      setGitFiles([]);
     }
 
-    setLoading(cwdChanged);
+    setLoading(workspaceChanged);
     setError(null);
     // Refresh re-reads the root plus every expanded directory so renames and
     // deletions surface; the expand effect below covers newly opened ones.
@@ -1067,11 +1075,11 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
       setLoading(false);
       onRefreshDoneRef.current?.();
     });
-    if (!cwdChanged) {
+    if (!workspaceChanged) {
       for (const path of expandedPathsRef.current) fetchDir(path);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cwd, hostId, workspaceKey, refreshKey, treeRefreshKey]);
+  }, [cwd, hostId, sourceSessionId, workspaceKey, refreshKey, treeRefreshKey]);
 
   // Fetch any expanded directory that has no listing yet. Clicks, keyboard,
   // and reveal all funnel through expandedPaths, so this single effect covers
@@ -1082,12 +1090,12 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
       if (!childrenByPath.has(path)) fetchDir(path);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [expandedPaths, childrenByPath, cwd]);
+  }, [expandedPaths, childrenByPath, cwd, sourceSessionId]);
 
   const [isGitRepo, setIsGitRepo] = useState(false);
   useEffect(() => {
     let cancelled = false;
-    fetchGitStatus(cwd, hostId)
+    fetchGitStatus(cwd, hostId, sourceSessionId)
       .then((status) => {
         if (cancelled) return;
         setGitFiles(status.isGitRepository ? status.files : []);
@@ -1099,7 +1107,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
         setIsGitRepo(false);
       });
     return () => { cancelled = true; };
-  }, [cwd, hostId, refreshKey, treeRefreshKey]);
+  }, [cwd, hostId, sourceSessionId, refreshKey, treeRefreshKey]);
 
   useEffect(() => {
     onGitStatusChange?.(gitFiles.length, isGitRepo);
@@ -1185,6 +1193,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
                   rowHeight={rowHeight}
                   rowCount={rows.length}
                   cwd={cwd}
+                  sourceSessionId={sourceSessionId}
                   hostId={hostId}
                   open={false}
                   loading={false}
@@ -1214,6 +1223,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
                 rowHeight={rowHeight}
                 rowCount={rows.length}
                 cwd={cwd}
+                sourceSessionId={sourceSessionId}
                 hostId={hostId}
                 open={node.isDir && !node.outsideRoot && expandedPaths.has(node.fullPath)}
                 loading={loadingPaths.has(node.fullPath)}

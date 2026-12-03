@@ -257,6 +257,7 @@ export function RightWorkbench({
   requestedView,
   onActiveViewChange,
   onOpenFile,
+  sourceSessionId,
 }: {
   storageKey?: string;
   cwd: string | null;
@@ -279,6 +280,9 @@ export function RightWorkbench({
   /** Reports which view the panes show, so the shell can badge/mark-read the Notifications tab. */
   onActiveViewChange?: (view: WorkbenchView | null) => void;
   onOpenFile?: (filePath: string, fileName: string) => void;
+  /** Session whose workspace the Git view reads: status/diff and opened files
+   *  resolve through it (folder + host of that session). */
+  sourceSessionId?: string | null;
 }) {
   const { t } = useI18n();
   const unreadNotifications = useUnreadNotificationCount();
@@ -376,12 +380,12 @@ export function RightWorkbench({
     if (view === "worktrees") return worktrees;
     if (view === "git") return remoteHost
       ? <div style={{ height: "100%", display: "grid", placeItems: "center", padding: 20, color: "var(--text-dim)", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))", textAlign: "center" }}>{t("hosts.notAvailableRemote")}</div>
-      : cwd && onOpenFile ? <GitChangesPanel cwd={cwd} hostId={hostId ?? LOCAL_HOST_ID} active={active} onOpenFile={onOpenFile} /> : <div style={{ height: "100%", display: "grid", placeItems: "center", padding: 20, color: "var(--text-dim)", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))", textAlign: "center" }}>Select a workspace first.</div>;
+      : cwd && onOpenFile ? <GitChangesPanel key={`${hostId ?? LOCAL_HOST_ID}:${sourceSessionId ?? ""}:${cwd}`} cwd={cwd} hostId={hostId ?? LOCAL_HOST_ID} sourceSessionId={sourceSessionId} active={active} onOpenFile={onOpenFile} /> : <div style={{ height: "100%", display: "grid", placeItems: "center", padding: 20, color: "var(--text-dim)", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))", textAlign: "center" }}>Select a workspace first.</div>;
     if (view === "sidechat") return <SideChatView cwd={cwd} />;
     if (view === "memory") return <MemoryPanel cwd={cwd} />;
     if (view === "connection") return connection ? connection(active) : null;
     return <BrowserView />;
-  }, [agents, connection, cwd, hostId, files, onOpenFile, remoteHost, t, worktrees]);
+  }, [agents, connection, cwd, hostId, files, onOpenFile, remoteHost, sourceSessionId, t, worktrees]);
 
   // The Notifications entry belongs to the top-bar bell on desktop (upstream 351237d7);
   // the Connection entry belongs to this browser's diagnostics setting.

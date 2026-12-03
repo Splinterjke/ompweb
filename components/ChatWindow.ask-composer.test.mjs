@@ -8,7 +8,7 @@ test("an open ask hides the composer without unmounting it", () => {
   // The ask panel is the only place to answer; a visible composer invites
   // typing into the void. display:none (not an unmount) keeps the draft,
   // attachments and a live recording alive (port of upstream ac4d5ecb).
-  assert.match(source, /const askOpen = extensionDialog\?\.method === "ask";/);
+  assert.match(source, /const askOpen = extensionDialog\?\.method === "askDialog" \|\| extensionDialog\?\.method === "formDialog";/);
   assert.match(source, /<div ref=\{hiddenComposerRef\} style=\{\{ display: askOpen \? "none" : "contents" \}\}>\{chatInputElement\}<\/div>/);
 });
 

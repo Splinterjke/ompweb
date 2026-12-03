@@ -2,29 +2,21 @@ import type { spawn } from "child_process";
 import { proxyEnv } from "../proxy-config";
 import { sanitizeProjectCommandEnvironment } from "../project-command-env";
 import { isRecord } from "../type-guards";
-import { resolveOmpBin } from "./omp-cli";
+import { OMP_NOT_FOUND, resolveOmpBin } from "./omp-cli";
 import { type RpcTransport, spawnLocalRpcTransport } from "./rpc-transport";
-import { MAX_IPC_FRAME_BYTES, RpcFrameDecoder, type RpcFrameRecord, type RpcProtocolVersion } from "./rpc-frame";
 import { LINK_LIMITS } from "../hosts/link-protocol";
 
 /**
- * Process + protocol layer for `omp --mode rpc-ui` (NDJSON over stdio).
- * Protocol v1: commands `{id, type, ...}` on stdin; `{type:"response", id, ...}`
- * plus interleaved event frames on stdout. omp announces readiness with a
- * `{type:"ready"}` frame before accepting commands. When readiness advertises
- * protocol v2, callers negotiate it before sending normal commands; oversized
- * logical frames are then carried as bounded `rpc_chunk` sequences.
+ * Process + protocol layer for ompweb's omp (`ompweb-omp --headless`), which speaks the channel of
+ * runner/src/channel.ts as NDJSON over stdio. Frames pass through as `{type: t, ...rest}`, except:
+ *
+ *   hello                          → readiness (`waitReady` resolves `{type:"ready", ...hello}`)
+ *   event {event}                  → the event object itself
+ *   res {id, ok, data?, error?}    → settles `sendCommand`
+ *
+ * and back: `sendCommand({type, ...args})` → `cmd {id, op: type, args}`, any other `{type, ...rest}`
+ * → `{t: type, ...rest}` (`ui_response`, `ui_input`, `host_tool_result`, …).
  */
-
-export interface RpcResponseFrame {
-  type: "response";
-  id?: string;
-  command: string;
-  success: boolean;
-  data?: unknown;
-  error?: string;
-  code?: string;
-}
 
 export type RpcFrame = { type: string; [key: string]: unknown };
 
@@ -65,7 +57,7 @@ interface PendingCommand {
 export interface RpcProcessOptions {
   /** Working directory for the agent (also passed as --cwd). */
   cwd: string;
-  /** Extra CLI args appended after the base `--mode rpc-ui --cwd <cwd>`. */
+  /** Extra CLI args appended after the base `--headless --cwd <cwd>`. */
   extraArgs?: string[];
   /** Environment overrides merged over process.env. */
   env?: Record<string, string>;
@@ -73,11 +65,11 @@ export interface RpcProcessOptions {
   onFrame?: (frame: RpcFrame) => void;
   /** Called once when the child exits, after pending commands are rejected. */
   onExit?: (info: { code: number | null; signal: NodeJS.Signals | null; stderrTail: string }) => void;
-  /** Byte transport to run over. Omitted → spawn the installed omp (see spawnLocalRpcTransport). */
+  /** Byte transport to run over. Omitted → spawn ompweb's omp (see spawnLocalRpcTransport). */
   transport?: RpcTransport;
-  /** The daemon already owns readiness/negotiation, or a legacy child outlived its server:
-   * decode v2 immediately, skip partial chunk tails, and hold frames until `release` (after `replay`). */
-  adopted?: { protocolVersion: 2 };
+  /** The daemon already saw this child's hello, or it outlived its server: ready at once,
+   * and frames are held until `release` (after `replay`). */
+  adopted?: true;
   /** Injectable process boundary for deterministic transport tests. */
   dependencies?: {
     resolveOmpBin?: typeof resolveOmpBin;
@@ -86,8 +78,16 @@ export interface RpcProcessOptions {
 }
 
 const STDERR_TAIL_LIMIT = 8 * 1024;
+/**
+ * Largest line omp-web writes to omp's stdin. Command bodies are already capped at 8 MiB by the
+ * agent routes (`MAX_AGENT_COMMAND_REQUEST_BYTES`); this bound only turns a pathological command
+ * into a clear error instead of an unbounded pipe write.
+ */
+const MAX_INBOUND_LINE_BYTES = 32 * 1024 * 1024;
+/** Frames whose numeric `id` names the cmd they belong to; ompweb correlates them with `onReply`'s string id. */
+const COMMAND_ID_FRAMES = new Set(["prompt_result", "prompt_error", "bash_output"]);
 
-/** A stdout line as JSON; undefined when blank or not JSON (omp guards stdout in RPC mode, but never let a stray line kill the reader). */
+/** A stdout line as JSON; undefined when blank or not JSON (never let a stray line kill the reader). */
 function parseLine(line: string): unknown {
   const trimmed = line.trim();
   if (!trimmed) return undefined;
@@ -98,17 +98,18 @@ function parseLine(line: string): unknown {
   }
 }
 
-const REQUEST_TYPES = new Set(["host_tool_call", "host_uri_request", "extension_ui_request"]);
-const requestId = (frame: RpcFrame) => (REQUEST_TYPES.has(frame.type) && typeof frame.id === "string" ? frame.id : null);
+const REQUEST_TYPES = new Set(["host_tool_call", "host_uri_request", "ui_request"]);
+const requestId = (frame: RpcFrame) =>
+  REQUEST_TYPES.has(frame.type) && (typeof frame.id === "string" || typeof frame.id === "number") ? String(frame.id) : null;
 
-/** Spawns the installed omp in RPC mode with the sanitized child environment. */
+/** Spawns ompweb's omp headless with the sanitized child environment. */
 export function spawnOmpTransport(options: RpcProcessOptions): RpcTransport {
   const resolveBin = options.dependencies?.resolveOmpBin ?? resolveOmpBin;
   const bin = resolveBin();
   if (!bin) {
-    throw new Error("omp binary not found. Install oh-my-pi or set OMP_WEB_OMP_BIN.");
+    throw new Error(OMP_NOT_FOUND);
   }
-  const args = ["--mode", "rpc-ui", "--cwd", options.cwd, ...(options.extraArgs ?? [])];
+  const args = ["--headless", "--cwd", options.cwd, ...(options.extraArgs ?? [])];
   // omp-web ignores named profiles (OMP_PROFILE/PI_PROFILE): strip them so the
   // child resolves the same default agent dir. An explicit options.env entry
   // still wins (used to force the default profile for isolated test runs).
@@ -129,7 +130,7 @@ export class RpcProcess {
   /** Read by the session wrapper for host-specific signals (a remote link's resync and lost child). */
   readonly transport: RpcTransport;
   private readonly exitedPromise: Promise<void>;
-  private readonly pending = new Map<string, PendingCommand>();
+  private readonly pending = new Map<number, PendingCommand>();
   private readonly frameListeners = new Set<(frame: RpcFrame) => void>();
   private readyPromise: Promise<RpcFrame>;
   private readonly resolveReady: (frame: RpcFrame) => void;
@@ -140,16 +141,12 @@ export class RpcProcess {
   private heldOverflow: Error | null = null;
   /** Ids of the requests `replay` delivered (see `release`). */
   private readonly replayedRequests = new Set<string>();
+  // The daemon maps each link's ids onto its own, so a plain counter cannot meet another server's.
   private nextId = 1;
-  // An adopted child may still answer the previous server's commands; a fresh prefix per process keeps those
-  // late answers from settling this process's commands with the same number.
-  private readonly idPrefix = `w${crypto.randomUUID().slice(0, 8)}-`;
   private stderrTail = "";
   private exited = false;
   private exitInfo: { code: number | null; signal: NodeJS.Signals | null } | null = null;
-  private protocolVersion: RpcProtocolVersion = 1;
-  // Commands are written to stdin one logical frame at a time (never chunked,
-  // however large) so two of them cannot interleave on the pipe.
+  // Lines are written one at a time so two of them cannot interleave on the pipe.
   private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(options: RpcProcessOptions) {
@@ -166,27 +163,17 @@ export class RpcProcess {
     const exitDeferred = Promise.withResolvers<void>();
     this.exitedPromise = exitDeferred.promise;
     if (options.adopted) {
-      // It announced readiness and negotiated this version with the server that spawned it.
-      this.protocolVersion = options.adopted.protocolVersion;
+      // Its hello went to the daemon or the server that spawned it.
       this.heldFrames = [];
-      ready.resolve({ type: "ready", supportedProtocolVersions: [options.adopted.protocolVersion], supportsBashExcludeFromContext: this.transport.supportsBashExcludeFromContext === true });
+      // The child's advertised capabilities reach the wrapper through the transport: the
+      // daemon read its hello and reported them on `open` (RemoteRpcTransport).
+      ready.resolve({ type: "ready", supportsBashExcludeFromContext: this.transport.supportsBashExcludeFromContext === true });
     }
 
-    let decoder = new RpcFrameDecoder();
-    // An adopted child's output can resume mid chunk sequence, and a linked host's resync drops lines
-    // (the half-read sequence is gone): skip to the next frame's start.
-    let midSequence = options.adopted !== undefined;
-    this.transport.onResync?.(() => {
-      decoder = new RpcFrameDecoder();
-      midSequence = true;
-    });
     this.transport.onLine((line) => {
       if (this.heldFrames && !this.holdable(line)) return;
       const parsed = parseLine(line);
-      if (parsed === undefined) return;
-      if (midSequence && isRecord(parsed) && parsed.type === "rpc_chunk" && parsed.index !== 0) return;
-      midSequence = false;
-      this.receive(parsed, decoder);
+      if (parsed !== undefined) this.receive(parsed);
     });
 
     this.transport.onStderr((chunk) => {
@@ -202,7 +189,7 @@ export class RpcProcess {
       );
       ready.reject(exitError);
       for (const [, entry] of this.pending) {
-        if (entry.timer) clearTimeout(entry.timer);
+        clearTimeout(entry.timer);
         entry.reject(exitError);
       }
       this.pending.clear();
@@ -219,25 +206,15 @@ export class RpcProcess {
     return this.exitInfo ? { ...this.exitInfo, stderrTail: this.stderrTail } : null;
   }
 
-  /** Resolves with the `ready` frame; rejects if the process dies first or the
+  /** Resolves with `{type:"ready", ...hello}`; rejects if the process dies first or the
    * timeout elapses. omp startup can take a few seconds (extensions, LSP). */
   waitReady(timeoutMs = 60_000): Promise<RpcFrame> {
     const timeout = new Promise<never>((_, reject) => {
-      const timer = setTimeout(() => reject(new Error(`omp RPC ready timeout after ${timeoutMs}ms`)), timeoutMs);
+      const timer = setTimeout(() => reject(new Error(`omp ready timeout after ${timeoutMs}ms`)), timeoutMs);
       timer.unref?.();
       this.readyPromise.finally(() => clearTimeout(timer)).catch(() => {});
     });
     return Promise.race([this.readyPromise, timeout]);
-  }
-
-  /** Enables bounded protocol-v2 framing when the ready frame advertises it. */
-  async negotiateProtocol(ready: RpcFrame, timeoutMs?: number): Promise<RpcProtocolVersion> {
-    const supported = Array.isArray(ready.supportedProtocolVersions) ? ready.supportedProtocolVersions : [];
-    if (!supported.includes(2)) return this.protocolVersion;
-    const response = await this.sendCommand<{ protocolVersion?: unknown }>({ type: "negotiate_protocol", protocolVersion: 2 }, timeoutMs);
-    if (response?.protocolVersion !== 2) throw new Error("OMP rejected RPC protocol v2 negotiation");
-    this.protocolVersion = 2;
-    return this.protocolVersion;
   }
 
   onFrame(listener: (frame: RpcFrame) => void): () => void {
@@ -249,11 +226,9 @@ export class RpcProcess {
    * if just read. They are older than anything held, which `release` delivers next. */
   replay(lines: string[]): void {
     if (this.heldOverflow) throw this.heldOverflow;
-    // Its own decoder: a live chunk sequence may be half-read.
-    const decoder = new RpcFrameDecoder();
     for (const line of lines) {
       const parsed = parseLine(line);
-      if (parsed !== undefined) this.receive(parsed, decoder, true);
+      if (parsed !== undefined) this.receive(parsed, true);
     }
   }
 
@@ -290,31 +265,23 @@ export class RpcProcess {
     return false;
   }
 
-  /** `replayed`: a daemon line (see `replay`), delivered past the frames still held. */
-  private receive(parsed: unknown, decoder: RpcFrameDecoder, replayed = false): void {
-    let frame: RpcFrameRecord;
-    try {
-      if (isRecord(parsed) && parsed.type === "rpc_chunk" && this.protocolVersion !== 2) {
-        throw new Error("RPC chunk received before protocol negotiation");
-      }
-      const decoded = decoder.push(parsed);
-      if (!decoded) return;
-      frame = decoded;
-    } catch (error) {
-      this.stderrTail = (this.stderrTail + `\nRPC protocol error: ${error instanceof Error ? error.message : String(error)}`).slice(-STDERR_TAIL_LIMIT);
-      console.warn("[omp-web] rpc-protocol-dispose", JSON.stringify({ transport: this.transport.id, protocolVersion: this.protocolVersion, errorType: error instanceof Error ? error.name : typeof error, at: new Date().toISOString() }));
-      void this.dispose(0);
-      return;
+  /** One channel frame from omp. `replayed`: a daemon line (see `replay`), delivered past the frames still held. */
+  private receive(parsed: unknown, replayed = false): void {
+    if (!isRecord(parsed) || typeof parsed.t !== "string") return;
+    const { t, ...rest } = parsed;
+    switch (t) {
+      case "hello":
+        this.resolveReady({ type: "ready", ...rest });
+        return;
+      case "res":
+        this.handleResponse(rest);
+        return;
+      case "event":
+        if (isRecord(rest.event) && typeof rest.event.type === "string") this.dispatch(rest.event as RpcFrame, replayed);
+        return;
+      default:
+        this.dispatch({ type: t, ...rest, ...(COMMAND_ID_FRAMES.has(t) && typeof rest.id === "number" ? { id: String(rest.id) } : {}) }, replayed);
     }
-    if (frame.type === "ready") {
-      this.resolveReady(frame);
-      return;
-    }
-    if (frame.type === "response") {
-      this.handleResponse(frame as unknown as RpcResponseFrame);
-      return;
-    }
-    this.dispatch(frame, replayed);
   }
 
   private dispatch(frame: RpcFrame, replayed = false): void {
@@ -340,29 +307,30 @@ export class RpcProcess {
    * cap pass `timeoutMs` (>0); when set, the timer is unref'd so it never
    * keeps the event loop alive on its own. `onReply` runs synchronously when
    * the response is read, before any frame after it is dispatched; it is told whether the command succeeded and its
-   * wire id (what omp's `prompt_result` names). */
+   * wire id as a string (what `prompt_result`, `prompt_error` and `bash_output` name). */
   sendCommand<T = unknown>(command: { type: string; [key: string]: unknown }, timeoutMs?: number, onReply?: (success: boolean, id: string) => void): Promise<T> {
     if (this.exited) {
-      return Promise.reject(new Error("omp RPC process has exited"));
+      return Promise.reject(new Error("omp process has exited"));
     }
     if (this.heldOverflow) return Promise.reject(this.heldOverflow);
     const dispatchedAt = Date.now();
-    const id = `${this.idPrefix}${this.nextId++}`;
+    const id = this.nextId++;
+    const { type: op, ...args } = command;
     return new Promise<T>((resolve, reject) => {
       const entry: PendingCommand = {
-        command: command.type,
+        command: op,
         resolve: resolve as (data: unknown) => void,
         reject,
         onReply,
       };
       if (timeoutMs && timeoutMs > 0) {
         entry.timer = setTimeout(() => {
-          // Only reject if this exact entry is still pending — a reused id or a
-          // response that landed between the timer firing and this callback must
-          // not spuriously reject a different command.
+          // Only reject if this exact entry is still pending — a response that
+          // landed between the timer firing and this callback must not
+          // spuriously reject.
           if (this.pending.get(id) === entry) {
             this.pending.delete(id);
-            reject(new RpcCommandTimeoutError(command.type, timeoutMs, undefined, dispatchedAt));
+            reject(new RpcCommandTimeoutError(op, timeoutMs, undefined, dispatchedAt));
           }
         }, timeoutMs);
         // A pending command timer must never keep the event loop alive on its own
@@ -370,12 +338,12 @@ export class RpcProcess {
         entry.timer.unref?.();
       }
       this.pending.set(id, entry);
-      this.writeFrame({ ...command, id }, (error) => {
+      this.writeFrame({ t: "cmd", id, op, args }, (error) => {
         if (error) {
           const pending = this.pending.get(id);
           if (pending) {
             this.pending.delete(id);
-            if (pending.timer) clearTimeout(pending.timer);
+            clearTimeout(pending.timer);
             reject(error);
           }
         }
@@ -383,41 +351,29 @@ export class RpcProcess {
     });
   }
 
-  /** Fire-and-forget frame write (extension_ui_response, host_tool_result). */
+  /** Fire-and-forget frame (ui_response, ui_input, host_tool_result, login_input_response, …). */
   sendFrame(frame: { type: string; [key: string]: unknown }): void {
     if (this.exited) return;
-    this.writeFrame(frame, () => {});
+    const { type, ...rest } = frame;
+    this.writeFrame({ t: type, ...rest }, () => {});
   }
 
-  private writeFrame(frame: RpcFrame, callback: (error?: Error | null) => void): void {
-    // omp's stdin parser reads WHOLE JSONL records and does not understand
-    // protocol v2 rpc_chunk (chunking is OUTBOUND-only — a child answers
-    // inbound chunks with "Unknown command" even after a successful
-    // negotiate_protocol, while multi-megabyte single lines are accepted).
-    // Every command therefore goes out as exactly one line, bounded by the
-    // shared transport cap; the promise-chain queue still serializes writers
-    // so two concurrent sends can never interleave bytes mid-line on the pipe.
-    let line: string;
-    try {
-      line = JSON.stringify(frame);
-    } catch (error) {
-      callback(error instanceof Error ? error : new Error(String(error)));
+  private writeFrame(frame: { t: string; [key: string]: unknown }, callback: (error?: Error | null) => void): void {
+    const line = `${JSON.stringify(frame)}\n`;
+    if (Buffer.byteLength(line, "utf8") > MAX_INBOUND_LINE_BYTES) {
+      callback(new Error(`omp command exceeds the ${MAX_INBOUND_LINE_BYTES}-byte inbound transport limit`));
       return;
     }
-    if (Buffer.byteLength(line) + 1 > MAX_IPC_FRAME_BYTES) {
-      callback(new Error(`Prompt payload is too large for the OMP transport limit (${(Buffer.byteLength(line) / (1024 * 1024)).toFixed(1)} MB > ${MAX_IPC_FRAME_BYTES / (1024 * 1024)} MB) — attach fewer or smaller images.`));
-      return;
-    }
-    // Enqueue the whole logical frame; the next frame only starts after this
-    // frame's write callback completes.
+    // Serialized so two lines never interleave on the pipe and a failed write
+    // cannot reorder the responses callers are awaiting.
     this.writeQueue = this.writeQueue.then(
       () => new Promise<void>((resolve) => {
         if (this.exited) {
-          callback(new Error("RPC process is not running"));
+          callback(new Error("omp process is not running"));
           resolve();
           return;
         }
-        this.transport.write(line + "\n", (error) => {
+        this.transport.write(line, (error) => {
           callback(error ?? null);
           resolve();
         });
@@ -425,27 +381,22 @@ export class RpcProcess {
     );
   }
 
-  private handleResponse(response: RpcResponseFrame): void {
+  /** A `res`; one for no pending command (timed out, or another server's) is dropped. */
+  private handleResponse(response: Record<string, unknown>): void {
     const id = response.id;
-    const entry = id ? this.pending.get(id) : undefined;
-    // A late answer naming another command is not this one's either (defense beside the per-process id prefix).
-    if (!entry || !id || (response.command && response.command !== entry.command)) {
-      // Unsolicited response (or a command we already timed out) — surface to
-      // frame listeners so nothing is silently dropped.
-      this.dispatch(response as unknown as RpcFrame);
-      return;
-    }
+    const entry = typeof id === "number" ? this.pending.get(id) : undefined;
+    if (!entry || typeof id !== "number") return;
     this.pending.delete(id);
-    if (entry.timer) clearTimeout(entry.timer);
-    entry.onReply?.(response.success === true, id);
-    if (response.success) {
+    clearTimeout(entry.timer);
+    entry.onReply?.(response.ok === true, String(id));
+    if (response.ok === true) {
       entry.resolve(response.data);
     } else {
-      entry.reject(new RpcCommandError(response.command, response.error ?? "RPC command failed", response.code));
+      entry.reject(new RpcCommandError(entry.command, typeof response.error === "string" ? response.error : "omp command failed", typeof response.code === "string" ? response.code : undefined));
     }
   }
 
-  /** Close shared membership unless explicitly stopping the child. Legacy shutdown
+  /** Close shared membership unless explicitly stopping the child. Local shutdown
    * closes stdin, escalates to SIGTERM/SIGKILL and waits for actual exit. */
   async dispose(gracePeriodMs = 5_000, stopShared = false): Promise<void> {
     if (this.exited) return;

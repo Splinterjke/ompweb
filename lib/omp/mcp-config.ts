@@ -5,6 +5,7 @@ import { basename, dirname, join, relative, resolve, sep } from "path";
 import { stripAnsi } from "../ansi";
 import { getAgentDir } from "./paths";
 import { isRecord } from "../type-guards";
+import { createGitEnvironment } from "../project-command-env";
 
 const MAX_MCP_CONFIG_BYTES = 512 * 1024;
 const MAX_DISCOVERED_MCP_CONFIG_BYTES = 5 * 1024 * 1024;
@@ -241,7 +242,7 @@ function stringRecord(value: unknown, name: string): void {
 
 function projectRoot(cwd: string): string {
   try {
-    return resolve(execFileSync("git", ["-c", "safe.directory=*", "-C", cwd, "rev-parse", "--show-toplevel"], { encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }).trim());
+    return resolve(execFileSync("git", ["-c", "safe.directory=*", "-C", cwd, "rev-parse", "--show-toplevel"], { encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"], timeout: 10_000, env: createGitEnvironment() }).trim());
   } catch {
     return resolve(cwd);
   }

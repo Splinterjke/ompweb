@@ -7,7 +7,7 @@ import { registerAbortHandler } from "@/hooks/useKeyboardShortcuts";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowDown, Loader2 } from "lucide-react";
 import { useSpeechSynthesis, SpeechSynthesisProvider } from "@/hooks/useSpeechSynthesis";
-import type { AgentMessage, AssistantMessage, CustomMessage, ExtensionUiRequest, SessionInfo, SessionTreeNode, ToolResultMessage } from "@/lib/types";
+import type { AgentMessage, AssistantMessage, CustomMessage, SessionInfo, SessionTreeNode, ToolResultMessage, UiCustomFrame } from "@/lib/types";
 import { translate, useI18n } from "@/lib/i18n";
 import { isGroupAnchor } from "@/lib/chat-segments";
 import { collectToolResults } from "@/lib/passive-tool-context";
@@ -60,6 +60,11 @@ interface Props {
   newSessionCwd: string | null;
   /** Host a fresh chat starts on (this machine when absent). */
   newSessionHostId?: string;
+  newSessionCreationId?: string;
+  newSessionPoolId?: string;
+  newSessionProjectId?: string;
+  newSessionInitialization?: string;
+  onNewSessionInitialization?: (body: string) => void;
   /** The chat's host from the `hosts` channel: the source of truth until a
    *  `host_status` frame reports a change, and for a chat opened mid-outage. */
   hostStatus?: HostStatus;
@@ -586,7 +591,7 @@ const JUMP_TO_BOTTOM_THRESHOLD_PX = 80;
 // the bottom (matches the hook's FOLLOW_BOTTOM_TOLERANCE_PX follow rule);
 // a reader parked further above the bottom keeps their place.
 const BOTTOM_FOLLOW_TOLERANCE_PX = 24;
-export function ChatWindow({ session, newSessionCwd, newSessionHostId, hostStatus: channelHostStatus, hostLabel, newSessionWorkspace, toolCallsDefaultCollapsed = true, hideToolActivity = true, neverFoldActivity = false, showToolCallsUnfolded = false, showGoalTokenBudget = false, thinkingDisplayMode = "auto", thinkingAutoFollow = true, hideThinkingBlock = false, messageActionsVisible = true, toolInputExpanded = false, messageTimeFormat = "24h", onAgentEnd, onSessionCreated, onSessionForked, onSessionMoved, modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange, onSessionStatsChange, onBusyChange, sessionInfoButtonVisible, sessionInfoContainer, contextRingMobile, showJumpToBottomButton = true, hubBarLayout = "stack", hubBarsVisible = { git: true, tasks: true, subagents: true }, liveStatusPlacement = "bar", composerAccentBg = "off", onOpenGitTab, onOpenFile: onOpenWorkspaceFile, onOpenUrl, onSelectSubagent, onOpenPlan, onSubagentsChange, searchQuery = "", searchTarget = null, onSearchTargetHandled }: Props) {
+export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessionCreationId, newSessionPoolId, newSessionProjectId, newSessionInitialization, onNewSessionInitialization, hostStatus: channelHostStatus, hostLabel, newSessionWorkspace, toolCallsDefaultCollapsed = true, hideToolActivity = true, neverFoldActivity = false, showToolCallsUnfolded = false, showGoalTokenBudget = false, thinkingDisplayMode = "auto", thinkingAutoFollow = true, hideThinkingBlock = false, messageActionsVisible = true, toolInputExpanded = false, messageTimeFormat = "24h", onAgentEnd, onSessionCreated, onSessionForked, onSessionMoved, modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange, onSessionStatsChange, onBusyChange, sessionInfoButtonVisible, sessionInfoContainer, contextRingMobile, showJumpToBottomButton = true, hubBarLayout = "stack", hubBarsVisible = { git: true, tasks: true, subagents: true }, liveStatusPlacement = "bar", composerAccentBg = "off", onOpenGitTab, onOpenFile: onOpenWorkspaceFile, onOpenUrl, onSelectSubagent, onOpenPlan, onSubagentsChange, searchQuery = "", searchTarget = null, onSearchTargetHandled }: Props) {
   const { t, tn } = useI18n();
   const fileSource = useMemo<WorkspaceFileSource>(() => ({
     hostId: session?.hostId ?? newSessionHostId ?? "local",
@@ -655,14 +660,15 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, hostStatu
     sessionIdRef, messagesEndRef, scrollContainerRef, holdScrollPosition,
     handleSend, handleAbort, handleFork, handleEdit, handleModelChange, retrySession, scrollToBottom,
     handleSteer, handleFollowUp, handlePromptWithStreamingBehavior, handleAbortCompaction, handleCompact,
-    heldMessages, deleteHeldMessage,
+    heldMessages, deleteHeldMessage, retryHeldMessage,
     toolPreset, handleToolPresetChange,
     removeQueuedMessage, promoteQueuedToSteer,
     handleBuiltinSlashCommand, togglePreCompactionHistory,
     btw, askBtw,
     handleThinkingLevelChange, handleFastModeChange, handleSlowModeChange, handleModelRestore, handleCycleModel, handleCycleThinkingLevel, handleAbortRetry, loadSlashCommands,
+    resolveUploadHost,
   } = useAgentSession({
-    session, newSessionCwd, newSessionHostId, onAgentEnd: wrappedOnAgentEnd, onSessionCreated, onSessionForked, onSessionMoved: handleSessionMoved,
+    session, newSessionCwd, newSessionHostId, newSessionCreationId, newSessionPoolId, newSessionProjectId, newSessionInitialization, onNewSessionInitialization, onAgentEnd: wrappedOnAgentEnd, onSessionCreated, onSessionForked, onSessionMoved: handleSessionMoved,
     modelsRefreshKey, chatInputRef: composerRef, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange,
     onOpenFile: onOpenWorkspaceFile, onOpenUrl,
   });
@@ -781,7 +787,7 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, hostStatu
     return () => window.removeEventListener("keydown", handler);
   }, [session, handleCycleModel, handleCycleThinkingLevel]);
 
-  const draftKey = session?.id ?? (newSessionCwd ? newChatDraftKey(newSessionCwd, newSessionHostId) : undefined);
+  const draftKey = session?.id ?? (newSessionPoolId && newSessionProjectId ? `new:pool:${newSessionPoolId}:${newSessionProjectId}` : newSessionCwd ? newChatDraftKey(newSessionCwd, newSessionHostId) : undefined);
   // --- 虚拟化（doc 14 T2.1/T2.2）---
   // 消息全量在内存（session-reader 全量解析）；组索引只依赖消息结构，
   // 流式 token 帧（length/id 不变）复用缓存，不重建。
@@ -1265,6 +1271,7 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, hostStatu
     onFollowUp: (question) => askBtw(question, activeBtwRecord.id),
     onClose: () => btw.setActiveId(null),
     cwd: messageCwd,
+    sourceSessionId: session?.id ?? sessionIdRef.current,
     onOpenFile,
   } : null;
 
@@ -1340,7 +1347,10 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, hostStatu
     sendAgentCommand(sid, { type: "predict_word_feedback", text, cursor, suggestion, accepted }).catch(() => {});
   }, [session?.id, sessionIdRef]);
 
-  const askOpen = extensionDialog?.method === "ask";
+  // omp's ask tool uses formDialog whenever the UI has one; askDialog is its per-question fallback.
+  // Like omp's TUI, which swaps its editor for the ask, nothing is sent while either is open:
+  // a steer would interrupt the ask ("Ask interrupted by message").
+  const askOpen = extensionDialog?.method === "askDialog" || extensionDialog?.method === "formDialog";
   const hiddenComposerRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     // A hidden composer that keeps focus keeps the phone keyboard up: the
@@ -1451,8 +1461,9 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, hostStatu
       onAudioUnlock={unlockAudio}
       draftKey={draftKey}
       uploadHostId={session ? session.hostId : newSessionHostId}
+      resolveUploadHost={!session && newSessionPoolId ? resolveUploadHost : undefined}
       // @-mentions and skill lookups read this machine's disk: not for a remote workspace yet.
-      cwd={remoteWorkspace ? null : session?.cwd ?? newSessionCwd}
+      cwd={remoteWorkspace || (!session && newSessionPoolId) ? null : session?.cwd ?? newSessionCwd}
       narrowColumn={isEmptyNew}
     />
   );
@@ -1677,7 +1688,7 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, hostStatu
             <ChatLiveTail
               streamingMessage={streamState.streamingMessage}
               isStreaming={streamState.isStreaming}
-              tokensPerSecond={tokensPerSecond}
+              liveTokensPerSecond={tokensPerSecond}
               pendingToolHeaders={pendingToolHeaders}
               liveStatusText={liveStatusText}
               statusHostExists={statusHostExists}
@@ -1699,7 +1710,7 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, hostStatu
 
             {/* After the live turn, in submission order: what omp does not have yet. */}
             {heldMessages.map((held) => (
-              <HeldMessageView key={held.id} held={held} hostLabel={hostLabel} timeFormat={messageTimeFormat} onDelete={deleteHeldMessage} />
+              <HeldMessageView key={held.id} held={held} hostLabel={hostLabel} timeFormat={messageTimeFormat} onDelete={deleteHeldMessage} onRetry={retryHeldMessage} />
             ))}
 
             <div ref={messagesEndRef} />
@@ -1801,6 +1812,7 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, hostStatu
         records={btw.records}
         onFollowUp={(recordId) => { btw.setActiveId(recordId); btw.setHistoryOpen(false); }}
         cwd={messageCwd}
+        sourceSessionId={session?.id ?? sessionIdRef.current}
         onOpenFile={onOpenFile}
       />
       </div>
@@ -1946,8 +1958,6 @@ function NoticeShelf({ notices, floating = false, align = "left" }: { notices: N
   );
 }
 
-type ExtensionCustomRequest = Extract<ExtensionUiRequest, { method: "custom" }>;
-
 function renderAnsiLine(line: string, keyPrefix: string): ReactNode[] {
   return parseAnsiLine(line).map((segment, index) => (
     Object.keys(segment.style).length > 0
@@ -1960,8 +1970,8 @@ function ExtensionCustomPanel({
   request,
   onInput,
 }: {
-  request: ExtensionCustomRequest;
-  onInput: (request: ExtensionCustomRequest, data: string) => void;
+  request: UiCustomFrame;
+  onInput: (request: UiCustomFrame, data: string) => void;
 }) {
   const { t } = useI18n();
   const inputRef = useRef<HTMLTextAreaElement>(null);

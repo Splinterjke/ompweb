@@ -149,12 +149,16 @@ export async function GET(request: Request) {
     // child); the UI then fetches live status separately so the static
     // inventory paints first.
     const includeLive = params.get("live") !== "0";
+    // `attach=1`: live status from a process already running, never one started here. A cluster session on another
+    // member is read where it runs (spec K7); its file is not this machine's to start.
+    const attachOnly = params.get("attach") === "1";
     let liveServers: McpLiveServer[] | undefined;
     let liveError: string | undefined;
     if (includeLive && sessionId) {
       try {
         let session = getRpcSession(sessionId);
         if (!session?.isAlive()) {
+          if (attachOnly) throw new WebRpcError("The session is not running", "session_not_running");
           // MCP settings are this machine's only.
           const host = getHost(LOCAL_HOST_ID);
           const target = await sessionSpawnTarget(sessionId, host);

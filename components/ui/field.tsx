@@ -24,7 +24,7 @@ import {
   type ReactNode,
 } from "react";
 import { AlertCircle, Eye, EyeOff } from "lucide-react";
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/primitives";
+import { Dialog, DialogContent, DialogTitle, ThemedSelect } from "@/components/ui/primitives";
 
 /* ────────────────────────── Field wrapper ────────────────────────── */
 
@@ -449,6 +449,9 @@ interface SelectProps {
   error?: string | null;
   disabled?: boolean;
   id?: string;
+  "aria-label"?: string;
+  "aria-labelledby"?: string;
+  "aria-describedby"?: string;
 }
 
 export function Select({
@@ -461,73 +464,24 @@ export function Select({
   error,
   disabled,
   id,
+  ...aria
 }: SelectProps) {
-  const [focused, setFocused] = useState(false);
-  /** Set on pointer interaction so a mouse-driven pick can blur the select. */
-  const pointerTouchedRef = useRef(false);
   const isInvalid = Boolean(invalid || error);
   return (
-    <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
-    <select
+    <ThemedSelect
+      {...aria}
       id={id}
       value={value}
-      onChange={(e) => {
-        onChange(e.target.value);
-        if (pointerTouchedRef.current) {
-          pointerTouchedRef.current = false;
-          // The native <select> keeps DOM focus after a mouse pick, so the
-          // focus glow stays lit while the user looks at the next field —
-          // it reads as a stuck highlight unlike a text input the user
-          // naturally clicks away from. The selection is complete; drop the
-          // focus. Keyboard picks (no pointerdown) keep focus on purpose.
-          e.currentTarget.blur();
-        }
-      }}
-      onPointerDown={() => {
-        pointerTouchedRef.current = true;
-      }}
+      onChange={onChange}
       disabled={disabled}
+      required={required}
       aria-invalid={isInvalid || undefined}
-      onFocus={() => setFocused(true)}
-      onBlur={() => {
-        pointerTouchedRef.current = false;
-        setFocused(false);
-      }}
-      style={{
-        ...inputShellStyle({ invalid: isInvalid }),
-        ...focusGlowStyle(focused, isInvalid),
-        color: value ? "var(--text)" : "var(--text-dim)",
-        appearance: "none",
-        width: "100%",
-        paddingRight: 24,
-        opacity: disabled ? 0.6 : 1,
-      }}
-    >
-      {!required && <option value="">{placeholder ?? ""}</option>}
-      {options.map((o) => {
-        const opt = typeof o === "string" ? { value: o, label: o } : o;
-        return (
-          <option key={opt.value} value={opt.value}>
-            {opt.label}
-          </option>
-        );
-      })}
-    </select>
-    <svg
-      width="10"
-      height="10"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      style={{ position: "absolute", right: 8, color: "var(--text-dim)", pointerEvents: "none" }}
-    >
-      <polyline points="6 9 12 15 18 9" />
-    </svg>
-    </div>
+      style={{ width: "100%", color: value ? "var(--text)" : "var(--text-dim)" }}
+      options={[
+        ...(!required ? [{ value: "", label: placeholder ?? "" }] : []),
+        ...options.map((option) => (typeof option === "string" ? { value: option, label: option } : option)),
+      ]}
+    />
   );
 }
 
@@ -698,7 +652,7 @@ export function ConfirmDialog({
             {description}
           </p>
         )}
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+        <div className="dialog-actions" style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
           <button
             type="button"
             onClick={() => onOpenChange(false)}

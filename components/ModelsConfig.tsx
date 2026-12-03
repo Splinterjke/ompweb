@@ -13,6 +13,7 @@ import {
   Dialog,
   DialogContent,
   DialogTitle,
+  ThemedSelect,
 } from "@/components/ui/primitives";
 import {
   Field as FormField,
@@ -198,17 +199,22 @@ type RetrySettings = {
   retry?: { enabled?: boolean; maxRetries?: number; modelFallback?: boolean; fallbackRevertPolicy?: "cooldown-expiry" | "never"; fallbackOn?: "any" | "usage-limit" | "except-usage-limit"; fallbackChains?: Record<string, string[]> };
 };
 
-function RetryFallbackDetail({ models }: { models: RuntimeModelEntry[] }) {
+export function RetryFallbackDetail({ models }: { models: RuntimeModelEntry[] }) {
   const { t } = useI18n();
   const [settings, setSettings] = useState<RetrySettings | null>(null);
   const [role, setRole] = useState("default");
   const [candidate, setCandidate] = useState("");
+  const [candidateEffort, setCandidateEffort] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     fetch("/api/omp-settings")
       .then((response) => response.ok ? response.json() : Promise.reject(new Error(`HTTP ${response.status}`)))
-      .then((data: { settings?: RetrySettings }) => setSettings(data.settings ?? {}))
+      .then((data: { settings?: RetrySettings }) => {
+        const loaded = data.settings ?? {};
+        confirmedRef.current = loaded;
+        setSettings(loaded);
+      })
       .catch((reason) => setError(reason instanceof Error ? reason.message : String(reason)));
   }, []);
 
@@ -217,6 +223,7 @@ function RetryFallbackDetail({ models }: { models: RuntimeModelEntry[] }) {
   // the latest snapshot and drain a single serialized save always writing the
   // most recent state (fixes rapid fallback-chain edits scheduling stale writes).
   const latestRef = useRef<RetrySettings | null>(null);
+  const confirmedRef = useRef<RetrySettings | null>(null);
   const drainingRef = useRef(false);
   const save = (next: RetrySettings) => {
     setSettings(next);
@@ -233,8 +240,12 @@ function RetryFallbackDetail({ models }: { models: RuntimeModelEntry[] }) {
             const response = await fetch("/api/omp-settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ settings: snapshot }) });
             const data = await response.json() as { settings?: RetrySettings; error?: string };
             if (!response.ok || data.error) throw new Error(data.error || `HTTP ${response.status}`);
-            if (latestRef.current === null) setSettings(data.settings ?? snapshot);
+            const confirmed = data.settings ?? snapshot;
+            confirmedRef.current = confirmed;
+            if (latestRef.current === null) setSettings(confirmed);
           } catch (reason) {
+            latestRef.current = null;
+            setSettings(confirmedRef.current ?? {});
             setError(reason instanceof Error ? reason.message : String(reason));
             break;
           }
@@ -249,6 +260,8 @@ function RetryFallbackDetail({ models }: { models: RuntimeModelEntry[] }) {
   const retry = settings.retry ?? {};
   const chain = retry.fallbackChains?.[role] ?? [];
   const modelOptions = models.map((model) => `${model.provider}/${model.id}`);
+  const candidateModel = models.find((model) => `${model.provider}/${model.id}` === candidate);
+  const candidateSelector = candidate ? `${candidate}${candidateEffort ? `:${candidateEffort}` : ""}` : "";
   const updateChain = (next: string[]) => void save({ ...settings, retry: { ...retry, fallbackChains: { ...(retry.fallbackChains ?? {}), [role]: next } } });
 
   return <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -256,13 +269,17 @@ function RetryFallbackDetail({ models }: { models: RuntimeModelEntry[] }) {
     <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 9 }}>
       <label style={{ padding: "10px 12px", border: "1px solid var(--border)", borderRadius: "var(--radius-card)", background: "var(--bg-panel)", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))", color: "var(--text)" }}><input type="checkbox" checked={retry.enabled ?? true} onChange={(event) => void save({ ...settings, retry: { ...retry, enabled: event.target.checked } })} /> {t("modelsConfig.retryTransientErrors")}</label>
       <label style={{ padding: "10px 12px", border: "1px solid var(--border)", borderRadius: "var(--radius-card)", background: "var(--bg-panel)", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))", color: "var(--text)" }}><input type="checkbox" checked={retry.modelFallback ?? true} onChange={(event) => void save({ ...settings, retry: { ...retry, modelFallback: event.target.checked } })} /> {t("modelsConfig.allowModelFallback")}</label>
-      <label style={{ padding: "10px 12px", border: "1px solid var(--border)", borderRadius: "var(--radius-card)", background: "var(--bg-panel)", color: "var(--text)", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))" }}>{t("modelsConfig.retryAttempts")} <select value={retry.maxRetries ?? 10} onChange={(event) => void save({ ...settings, retry: { ...retry, maxRetries: Number(event.target.value) } })} style={{ marginLeft: 8, padding: "4px 8px", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", background: "var(--bg)", color: "var(--text)" }}>{[0, 1, 2, 3, 5, 10, 15, 20].map((count) => <option key={count} value={count}>{count}</option>)}</select></label>
-      <label style={{ padding: "10px 12px", border: "1px solid var(--border)", borderRadius: "var(--radius-card)", background: "var(--bg-panel)", color: "var(--text)", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))" }}>{t("modelsConfig.returnToPrimary")} <select value={retry.fallbackRevertPolicy ?? "cooldown-expiry"} onChange={(event) => void save({ ...settings, retry: { ...retry, fallbackRevertPolicy: event.target.value as "cooldown-expiry" | "never" } })} style={{ marginLeft: 8, padding: "4px 8px", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", background: "var(--bg)", color: "var(--text)" }}><option value="cooldown-expiry">{t("modelsConfig.afterCooldown")}</option><option value="never">{t("modelsConfig.never")}</option></select></label>
-      <label style={{ padding: "10px 12px", border: "1px solid var(--border)", borderRadius: "var(--radius-card)", background: "var(--bg-panel)", color: "var(--text)", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))" }}>{t("modelsConfig.fallbackTrigger")} <select value={retry.fallbackOn ?? "any"} onChange={(event) => void save({ ...settings, retry: { ...retry, fallbackOn: event.target.value as "any" | "usage-limit" | "except-usage-limit" } })} style={{ marginLeft: 8, padding: "4px 8px", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", background: "var(--bg)", color: "var(--text)" }}><option value="any">{t("modelsConfig.fallbackTriggerAny")}</option><option value="usage-limit">{t("modelsConfig.fallbackTriggerUsageLimit")}</option><option value="except-usage-limit">{t("modelsConfig.fallbackTriggerExceptUsageLimit")}</option></select></label>
+      <label style={{ padding: "10px 12px", border: "1px solid var(--border)", borderRadius: "var(--radius-card)", background: "var(--bg-panel)", color: "var(--text)", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))" }}>{t("modelsConfig.retryAttempts")} <ThemedSelect value={retry.maxRetries ?? 10} onChange={(nextValue) => void save({ ...settings, retry: { ...retry, maxRetries: Number(nextValue) } })} style={{ marginLeft: 8, padding: "4px 8px", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", background: "var(--bg)", color: "var(--text)" }} options={[...[0, 1, 2, 3, 5, 10, 15, 20].map((count) => ({ value: count, label: count }))]} /></label>
+      <label style={{ padding: "10px 12px", border: "1px solid var(--border)", borderRadius: "var(--radius-card)", background: "var(--bg-panel)", color: "var(--text)", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))" }}>{t("modelsConfig.returnToPrimary")} <ThemedSelect value={retry.fallbackRevertPolicy ?? "cooldown-expiry"} onChange={(nextValue) => void save({ ...settings, retry: { ...retry, fallbackRevertPolicy: nextValue as "cooldown-expiry" | "never" } })} style={{ marginLeft: 8, padding: "4px 8px", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", background: "var(--bg)", color: "var(--text)" }} options={[{ value: "cooldown-expiry", label: t("modelsConfig.afterCooldown") }, { value: "never", label: t("modelsConfig.never") }]} /></label>
+      <label style={{ padding: "10px 12px", border: "1px solid var(--border)", borderRadius: "var(--radius-card)", background: "var(--bg-panel)", color: "var(--text)", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))" }}>{t("modelsConfig.fallbackTrigger")} <ThemedSelect value={retry.fallbackOn ?? "any"} onChange={(nextValue) => void save({ ...settings, retry: { ...retry, fallbackOn: nextValue as "any" | "usage-limit" | "except-usage-limit" } })} style={{ marginLeft: 8, padding: "4px 8px", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", background: "var(--bg)", color: "var(--text)" }} options={[{ value: "any", label: t("modelsConfig.fallbackTriggerAny") }, { value: "usage-limit", label: t("modelsConfig.fallbackTriggerUsageLimit") }, { value: "except-usage-limit", label: t("modelsConfig.fallbackTriggerExceptUsageLimit") }]} /></label>
     </div>
     <section style={{ border: "1px solid var(--border)", borderRadius: "var(--radius-card)", overflow: "hidden" }}>
-      <div style={{ padding: "10px 12px", background: "var(--bg-panel)", display: "flex", alignItems: "center", gap: 8 }}><span style={{ color: "var(--text)", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))", fontWeight: 600 }}>{t("modelsConfig.fallbackChainFor")}</span><select aria-label={t("modelsConfig.fallbackChainFor")} value={role} onChange={(event) => setRole(event.target.value)} style={{ padding: "4px 8px", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", background: "var(--bg)", color: "var(--text)" }}>{NATIVE_MODEL_ROLES.map((value) => <option key={value} value={value}>{value}</option>)}</select></div>
-      <div style={{ padding: 12, display: "flex", gap: 8 }}><select aria-label={t("modelsConfig.selectFallbackModel")} value={candidate} onChange={(event) => setCandidate(event.target.value)} style={{ flex: 1, minWidth: 0, padding: "6px 8px", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", background: "var(--bg)", color: "var(--text)" }}><option value="">{t("modelsConfig.selectFallbackModel")}</option>{modelOptions.filter((value) => !chain.includes(value)).map((value) => <option key={value} value={value}>{value}</option>)}</select><button type="button" disabled={!candidate} onClick={() => { updateChain([...chain, candidate]); setCandidate(""); }} style={{ padding: "6px 10px", border: "none", borderRadius: "var(--radius-control)", background: "var(--accent)", color: "white", cursor: "pointer", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))" }}>{t("modelsConfig.add")}</button></div>
+      <div style={{ padding: "10px 12px", background: "var(--bg-panel)", display: "flex", alignItems: "center", gap: 8 }}><span style={{ color: "var(--text)", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))", fontWeight: 600 }}>{t("modelsConfig.fallbackChainFor")}</span><ThemedSelect aria-label={t("modelsConfig.fallbackChainFor")} value={role} onChange={(nextValue) => setRole(nextValue)} style={{ padding: "4px 8px", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", background: "var(--bg)", color: "var(--text)" }} options={[...NATIVE_MODEL_ROLES.map((value) => ({ value: value, label: value }))]} /></div>
+      <div style={{ padding: 12, display: "flex", gap: 8 }}>
+        <ThemedSelect aria-label={t("modelsConfig.selectFallbackModel")} value={candidate} onChange={(nextValue) => { setCandidate(nextValue); setCandidateEffort(""); }} style={{ flex: 1, minWidth: 0, padding: "6px 8px", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", background: "var(--bg)", color: "var(--text)" }} options={[{ value: "", label: t("modelsConfig.selectFallbackModel") }, ...modelOptions.map((value) => ({ value: value, label: value }))]} />
+        <ThemedSelect aria-label={t("modelsConfig.thinkingLevels")} value={candidateEffort} disabled={!candidateModel} onChange={setCandidateEffort} style={{ minWidth: 110, padding: "6px 8px", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", background: "var(--bg)", color: "var(--text)", opacity: candidateModel ? 1 : 0.55 }} options={[{ value: "", label: t("modelsConfig.modelDefault") }, ...(candidateModel?.thinkingLevels ?? []).map((level) => ({ value: level, label: level }))]} />
+        <button type="button" disabled={!candidate || chain.includes(candidateSelector)} onClick={() => { updateChain([...chain, candidateSelector]); setCandidate(""); setCandidateEffort(""); }} style={{ padding: "6px 10px", border: "none", borderRadius: "var(--radius-control)", background: "var(--accent-strong)", color: "white", cursor: "pointer", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))" }}>{t("modelsConfig.add")}</button>
+      </div>
       {chain.length === 0 ? (
         <div style={{ padding: "0 12px 12px", color: "var(--text-dim)", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))" }}>{t("modelsConfig.noExplicitChain")}</div>
       ) : (
@@ -582,15 +599,19 @@ function ModelRolesDetail({ models }: { models: RuntimeModelEntry[] }) {
           const model = models.find((item) => `${item.provider}/${item.id}` === modelKey);
           const modelKnown = !modelKey || Boolean(model);
           return <>
-            <select aria-label={`Model override for ${role}`} value={modelKey} onChange={(event) => updateRoleModel(role, event.target.value)} style={{ minWidth: 0, padding: "7px 9px", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", background: "var(--bg)", color: "var(--text)", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))" }}>
-              <option value="">{t("modelsConfig.noOverride")}</option>
-              {!modelKnown && <option value={modelKey}>{modelKey} (not currently available)</option>}
-              {models.map((item) => <option key={`${item.provider}:${item.id}`} value={`${item.provider}/${item.id}`}>{item.name || item.id} ({item.provider}/{item.id})</option>)}
-            </select>
-            <select aria-label={`Thinking level for ${role}`} value={effort} disabled={!model} onChange={(event) => updateRoleThinking(role, event.target.value)} style={{ minWidth: 0, padding: "7px 9px", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", background: "var(--bg)", color: "var(--text)", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))", opacity: model ? 1 : 0.55 }}>
-              <option value="">{t("modelsConfig.modelDefault")}</option>
-              {(model?.thinkingLevels ?? []).filter((level) => level !== "off").map((level) => <option key={level} value={level}>{level}</option>)}
-            </select>
+            <ThemedSelect aria-label={`Model override for ${role}`} value={modelKey} onChange={(nextValue) => updateRoleModel(role, nextValue)} style={{ minWidth: 0, padding: "7px 9px", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", background: "var(--bg)", color: "var(--text)", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))" }}
+              options={[
+                { value: "", label: t("modelsConfig.noOverride") },
+                ...(!modelKnown && [{ value: modelKey, label: <>{modelKey} (not currently available)</> }] || []),
+                ...models.map((item) => ({ value: `${item.provider}/${item.id}`, label: <>{item.name || item.id} ({item.provider}/{item.id})</> })),
+              ]}
+            />
+            <ThemedSelect aria-label={`Thinking level for ${role}`} value={effort} disabled={!model} onChange={(nextValue) => updateRoleThinking(role, nextValue)} style={{ minWidth: 0, padding: "7px 9px", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", background: "var(--bg)", color: "var(--text)", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))", opacity: model ? 1 : 0.55 }}
+              options={[
+                { value: "", label: t("modelsConfig.modelDefault") },
+                ...(model?.thinkingLevels ?? []).filter((level) => level !== "off").map((level) => ({ value: level, label: level })),
+              ]}
+            />
             {raw !== "" && (
               <Tooltip content={t("modelsConfig.clearRoleOverride") ?? "Clear override"}>
                 <button
@@ -2818,6 +2839,8 @@ export function ModelsConfig({ onClose, onSelectTab, onSaved, embedded = false }
                     {providers.map(([pName, pData]) => {
                       const isProviderSelected = selection?.type === "provider" && selection.name === pName;
                       const models = pData.models ?? [];
+                      const configuredIds = new Set(models.map((model) => model.id));
+                      const discoveredModels = (runtimeModelsByProvider[pName] ?? []).filter((model) => !configuredIds.has(model.id));
                       const isCollapsed = collapsedProviderGroups.custom.includes(pName);
                       const regionId = `custom-provider-models-${pName.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
                       return (
@@ -2830,7 +2853,7 @@ export function ModelsConfig({ onClose, onSelectTab, onSaved, embedded = false }
                             onClick={() => { setSelection({ type: "provider", name: pName }); toggleProviderCollapse("custom", pName); }}
                             aria-expanded={!isCollapsed}
                             aria-controls={regionId}
-                            style={{ display: "flex", alignItems: "center", gap: 7, padding: "8px 10px", cursor: "pointer", width: "100%", border: "none", textAlign: "left", fontFamily: "inherit", background: isProviderSelected ? "var(--bg-selected)" : "var(--bg)", borderBottom: !isCollapsed && models.length ? "1px solid var(--border)" : "none" }}
+                            style={{ display: "flex", alignItems: "center", gap: 7, padding: "8px 10px", cursor: "pointer", width: "100%", border: "none", textAlign: "left", fontFamily: "inherit", background: isProviderSelected ? "var(--bg-selected)" : "var(--bg)", borderBottom: !isCollapsed && (models.length || discoveredModels.length) ? "1px solid var(--border)" : "none" }}
                             {...hoverRow(isProviderSelected)}
                           >
                             <ChevronRight size={13} aria-hidden="true" style={{ color: "var(--text-dim)", flexShrink: 0, transform: isCollapsed ? "rotate(0deg)" : "rotate(90deg)", transition: "transform var(--dur-fast) var(--ease-out-warm)" }} />
@@ -2845,6 +2868,11 @@ export function ModelsConfig({ onClose, onSelectTab, onSaved, embedded = false }
                           </Tooltip>
 
                           {!isCollapsed && <div id={regionId}>
+                          {models.length === 0 && discoveredModels.length === 0 && (
+                            <div style={{ padding: "7px 10px 7px 32px", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))", color: "var(--text-dim)", borderTop: "1px solid var(--border)" }}>
+                              {runtimeModelsLoading ? t("modelsConfig.loadingRuntimeModels") : <>No models configured or discovered. Click &quot;Add Model&quot; or &quot;Catalog&quot; above to configure models.</>}
+                            </div>
+                          )}
                           {/* Model rows */}
                           {models.map((m, i) => {
                             const isModelSelected = selection?.type === "model" && selection.providerName === pName && selection.index === i;
@@ -2865,6 +2893,15 @@ export function ModelsConfig({ onClose, onSelectTab, onSaved, embedded = false }
                               </button>
                             );
                           })}
+
+                          {/* Models OMP discovers at runtime but that are not written
+                              to models.yml — listed for visibility, not editable. */}
+                          {discoveredModels.map((model) => (
+                            <div key={model.id} title="Automatically discovered by OMP" style={{ display: "flex", alignItems: "center", gap: 6, padding: "6px 10px 6px 32px", borderTop: "1px solid var(--border)", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))", fontFamily: "var(--font-mono)" }}>
+                              <span style={{ flex: 1, minWidth: 0, color: "var(--text)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{model.id}</span>
+                              <span style={{ fontSize: "calc(9px * var(--ui-font-scale-sm, 1))", padding: "1px 4px", borderRadius: 3, background: "var(--bg)", border: "1px solid var(--border)", color: "var(--text-dim)", flexShrink: 0 }}>OMP</span>
+                            </div>
+                          ))}
 
                           {/* Add model buttons */}
                           <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "7px 8px", background: "var(--bg-subtle)", borderTop: "1px solid var(--border)", flexWrap: "nowrap" }}>

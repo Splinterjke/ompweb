@@ -23,14 +23,15 @@ import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useRunBadges } from "@/hooks/useRunBadges";
 import { clearLastOpenSession, clearLastOpenSessionGlobal, getLastOpenSession, getLastOpenSessionGlobal, setLastOpenSession, setLastOpenSessionGlobal, workspaceKeyOf } from "@/lib/workspace-memory";
-import { LOCAL_HOST_ID, foldedHostProjectKey, groupProjectsByHost, groupSessionsByProject, hostProjectKey, nextPinOrder, orderProjects, projectActivityCounts, remoteHostId, type ProjectSortMode } from "@/lib/project-ordering";
+import { LOCAL_HOST_ID, foldedHostProjectKey, groupProjectsByHost, groupSessionsByProject, hostProjectKey, projectIdentity, projectTargetId, nextPinOrder, orderProjects, projectActivityCounts, remoteHostId, type ProjectSortMode } from "@/lib/project-ordering";
 import { isLinkUp, type HostStatus } from "@/lib/hosts/host";
 import { useHostRows } from "@/hooks/useHostRows";
 import { HOST_STATUS_COLOR, hostName, hostStatusText } from "./host-status";
 import { comparableProjectPath } from "@/lib/comparable-path";
+import { initialSessionMatches } from "@/lib/initial-navigation";
 import { SessionSearchMatches, type SearchMatchTarget } from "./SessionSearchMatches";
 import { compileSearchQuery, FIRST_MESSAGE_WEIGHT, scoreSearchFields, searchField, TITLE_WEIGHT } from "@/lib/session-search";
-import { AlertTriangle, Archive, ArrowDownUp, ArrowLeft, ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, Clock, FileUp, Folder, FolderTree, GitBranch, Loader2, MoreHorizontal, PanelsTopLeft, Pencil, Pin, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, Smartphone, Trash2, Upload, X } from "lucide-react";
+import { AlertTriangle, Archive, ArrowDownUp, ArrowLeft, ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, Clock, FileUp, Folder, FolderTree, GitBranch, Loader2, MessageCircleQuestion, MoreHorizontal, PanelsTopLeft, Pencil, Pin, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, Smartphone, Trash2, Upload, X } from "lucide-react";
 import { openEventStream } from "@/lib/event-stream";
 import {
   loadRecentRuns,
@@ -74,8 +75,9 @@ interface Props {
    *  existing settle effect drops it once the fetched name matches. */
   optimisticRename?: { id: string; name: string; nonce: number } | null;
   onSelectSession: (session: SessionInfo, isRestore?: boolean) => void;
-  onNewSession?: (sessionId: string, cwd: string, hostId: string) => void;
+  onNewSession?: (sessionId: string, cwd: string | null, hostId?: string, project?: ManagedProject) => void;
   initialSessionId?: string | null;
+  initialSessionHostId?: string;
   skipInitialProjectSelection?: boolean;
   onInitialRestoreDone?: () => void;
   refreshKey?: number;
@@ -83,7 +85,8 @@ interface Props {
   selectedCwd?: string | null;
   /** Host `selectedCwd` lives on (this machine when absent). */
   selectedHostId?: string | null;
-  onCwdChange?: (cwd: string | null, projectRoot: string | null, hostId: string) => void;
+  selectedLogicalProjectKey?: string | null;
+  onCwdChange?: (cwd: string | null, projectRoot: string | null, hostId: string, project?: ManagedProject) => void;
   onOpenFile?: (filePath: string, fileName: string, source: WorkspaceFileSource) => void;
   explorerRefreshKey?: number;
   onExplorerRefresh?: () => void;
@@ -444,6 +447,7 @@ function SidebarPortalMenu({
   placement = "below",
   align = "end",
   minWidth = 136,
+  point,
   style,
   children,
 }: {
@@ -454,6 +458,8 @@ function SidebarPortalMenu({
   /** "end" right-aligns to the anchor, "start" left-aligns to it. */
   align?: "start" | "end";
   minWidth?: number;
+  /** Open at this viewport point (a context-menu event) instead of at the anchor. */
+  point?: { x: number; y: number } | null;
   style?: CSSProperties;
   children: ReactNode;
 }) {
@@ -493,11 +499,14 @@ function SidebarPortalMenu({
       }
     }
     if (top < MENU_VIEWPORT_PAD) top = MENU_VIEWPORT_PAD;
-    const left = align === "start"
-      ? Math.max(MENU_VIEWPORT_PAD, Math.min(ru.left, vw - width - MENU_VIEWPORT_PAD))
-      : Math.max(MENU_VIEWPORT_PAD, Math.min(ru.right - width, vw - width - MENU_VIEWPORT_PAD));
+    const left = point
+      ? Math.max(MENU_VIEWPORT_PAD, Math.min(point.x / scale, vw - width - MENU_VIEWPORT_PAD))
+      : align === "start"
+        ? Math.max(MENU_VIEWPORT_PAD, Math.min(ru.left, vw - width - MENU_VIEWPORT_PAD))
+        : Math.max(MENU_VIEWPORT_PAD, Math.min(ru.right - width, vw - width - MENU_VIEWPORT_PAD));
+    if (point) top = Math.max(MENU_VIEWPORT_PAD, Math.min(point.y / scale, vh - height - MENU_VIEWPORT_PAD));
     setPos({ top, left });
-  }, [placement, align]);
+  }, [placement, align, point]);
 
   // Measure on open: the portal is mounted during commit, so the menu's own
   // size is available synchronously in the layout effect.
@@ -534,6 +543,17 @@ function SidebarPortalMenu({
       onClose();
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.ctrlKey && !e.altKey && !e.metaKey && !e.isComposing
+        && e.key.length === 1 && menuRef.current?.contains(e.target as Node)) {
+        const button = Array.from(menuRef.current.querySelectorAll<HTMLButtonElement>("button[data-menu-shortcut]:not([disabled])"))
+          .find((item) => item.dataset.menuShortcut === e.key.toLowerCase());
+        if (button) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!e.repeat) button.click();
+          return;
+        }
+      }
       if (e.key === "Escape") {
         e.stopPropagation();
         e.preventDefault();
@@ -594,6 +614,9 @@ function SidebarPortalMenu({
 
 /** The host a project or session belongs to: this machine unless it says otherwise. */
 const hostOf = (item: { hostId?: string }): string => item.hostId ?? LOCAL_HOST_ID;
+const projectRequestTarget = (project: ManagedProject) => project.poolId && project.projectId
+  ? { poolId: project.poolId, projectId: project.projectId }
+  : { cwd: project.path, hostId: remoteHostId(project.hostId) };
 const THIS_MACHINE = { id: LOCAL_HOST_ID, label: "" };
 const COLLAPSED_HOSTS_STORAGE_KEY = "omp-web:collapsed-hosts";
 
@@ -610,6 +633,11 @@ function loadCollapsedHosts(): Set<string> {
 interface LivePlace {
   cwd: string;
   hostId?: string;
+  poolId?: string;
+  projectId?: string;
+  projectKey?: string;
+  /** Running entries only: a blocking dialog waits for the user. */
+  awaitingInput?: boolean;
 }
 
 /** Where a live session the session list lacks gets its placeholder row: the
@@ -763,7 +791,7 @@ function OmpWebTitle({ onMobileClick }: { onMobileClick?: () => void }) {
     </span>
   );
 }
-export function SessionSidebar({ selectedSessionId, optimisticSession, optimisticRename, onSelectSession, onNewSession, initialSessionId, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, selectedCwd: selectedCwdProp, selectedHostId: selectedHostIdProp, onCwdChange, onWorkspaceOptionsChange, onWorktreeContextChange, addProjectOpen, addProjectHostId = LOCAL_HOST_ID, setAddProjectOpen, onOpenFile, explorerRefreshKey, onExplorerRefresh, explorerRefreshing, onExplorerRefreshDone, onAtMention, onAtMentions, onOpenSettings, onOpenRemote, onOpenArchive, navigation, onServerRestarted, onUiUpdated, onChatEventAction, onOpenGitGraph, updateAvailable, settingsOpen, onBrandClick, gitStatsPlacement = "inline", workspaceGitGraphButton = "auto", onClose, onSearchQueryChange, onOpenSearchMatch }: Props) {
+export function SessionSidebar({ selectedSessionId, optimisticSession, optimisticRename, onSelectSession, onNewSession, initialSessionId, initialSessionHostId, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, selectedCwd: selectedCwdProp, selectedHostId: selectedHostIdProp, selectedLogicalProjectKey, onCwdChange, onWorkspaceOptionsChange, onWorktreeContextChange, addProjectOpen, addProjectHostId = LOCAL_HOST_ID, setAddProjectOpen, onOpenFile, explorerRefreshKey, onExplorerRefresh, explorerRefreshing, onExplorerRefreshDone, onAtMention, onAtMentions, onOpenSettings, onOpenRemote, onOpenArchive, navigation, onServerRestarted, onUiUpdated, onChatEventAction, onOpenGitGraph, updateAvailable, settingsOpen, onBrandClick, gitStatsPlacement = "inline", workspaceGitGraphButton = "auto", onClose, onSearchQueryChange, onOpenSearchMatch }: Props) {
   const { t } = useI18n();
   const [allSessions, setAllSessions] = useState<SessionInfo[]>([]);
   const [loading, setLoading] = useState(true);
@@ -772,10 +800,14 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
   const [homeDir, setHomeDir] = useState<string>("");
   // Host of selectedCwd: the same path can be a workspace on several hosts.
   const [selectedHostId, setSelectedHostId] = useState<string>(LOCAL_HOST_ID);
+  const [selectedPoolKey, setSelectedPoolKey] = useState<string | null>(null);
+  const { hosts, pools, poolsLoaded, poolsFailed } = useHostRows();
+  const hostList = useMemo(() => {
+    // Physical groups keep existing owner-bound work visible; only creation controls filter members.
+    return [...(hosts ?? [THIS_MACHINE]), ...pools.map((pool) => ({ id: `pool:${pool.id}`, label: pool.label }))];
+  }, [hosts, pools]);
   const selectedWorkspaceRef = useRef("");
   selectedWorkspaceRef.current = hostProjectKey(selectedHostId, selectedCwd ?? "");
-  const { hosts } = useHostRows();
-  const hostList = useMemo(() => hosts ?? [THIS_MACHINE], [hosts]);
   // Host group headers only exist once a remote host is linked.
   const showHostGroups = hostList.some((host) => host.id !== LOCAL_HOST_ID);
   // The server renders no groups; collapse state is read after mount.
@@ -801,6 +833,7 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
   }, [hosts, t]);
   // Managed + session-discovered projects (server-merged, hidden excluded).
   const [projects, setProjects] = useState<ManagedProject[]>([]);
+  const selectedPoolProject = projects.find((project) => project.poolId && projectIdentity(project) === selectedPoolKey);
   const [draggedProject, setDraggedProject] = useState<ManagedProject | null>(null);
   const [projectsError, setProjectsError] = useState<string | null>(null);
   const [addProjectBusy, setAddProjectBusy] = useState(false);
@@ -908,6 +941,7 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
   /** id -> where each live session runs (cwd + host), so a remote run's
    *  placeholder row is grouped under its own host, never This machine. */
   const [runningSessionPlaces, setRunningSessionPlaces] = useState<Record<string, LivePlace>>({});
+  const awaitingInputIds = useMemo(() => new Set(Object.keys(runningSessionPlaces).filter((id) => runningSessionPlaces[id].awaitingInput)), [runningSessionPlaces]);
   const knownRunningPlacesRef = useRef<Map<string, LivePlace>>(new Map());
   const [unreadSessionIds, setUnreadSessionIds] = useState<Set<string>>(() => loadUnreadSessionIds());
   const { limit: recentRunsLimit } = useRecentRunsLimit();
@@ -1199,6 +1233,20 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
     if (hosts) prevHostsRef.current = hosts;
   }, [hosts, loadProjects, scheduleRefresh]);
 
+  // A join or leave changes which projects the server lists and which project its sessions belong to (it tags them
+  // with the bindings when they are fetched), not only their grouping. Frames repeat unchanged pools, and the first
+  // load fetches on its own: refetch both only when the loaded content changes.
+  const loadedPoolsRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!poolsLoaded) return;
+    const loaded = JSON.stringify(pools);
+    if (loadedPoolsRef.current !== null && loadedPoolsRef.current !== loaded) {
+      void loadSessions(false);
+      void loadProjects();
+    }
+    loadedPoolsRef.current = loaded;
+  }, [pools, poolsLoaded, loadProjects, loadSessions]);
+
   useEffect(() => {
     // Live running status and session-list invalidations arrive on the shared
     // event stream; the sidebar never has to poll while an agent is working.
@@ -1364,8 +1412,9 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
     // case-insensitive, so a session's cwd/projectRoot can spell the same
     // folder with different casing), and the registered path itself is
     // returned so the caller gets a canonical value. Same-path projects on
-    // two hosts are two projects, so the host must match too.
-    const registered = projects.find((p) => hostOf(p) === hostId && comparableProjectPath(p.path) === comparableProjectPath(cwd));
+    // two hosts are two projects, so the host must match too. Pool projects
+    // never own a local cwd.
+    const registered = projects.find((p) => !p.poolId && hostOf(p) === hostId && comparableProjectPath(p.path) === comparableProjectPath(cwd));
     if (registered) return registered.path;
     const foldedCwd = comparableProjectPath(cwd);
     const match = allSessions.find((s) => hostOf(s) === hostId && comparableProjectPath(s.cwd) === foldedCwd);
@@ -1398,7 +1447,7 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
   }, []);
 
   const toggleProjectExpanded = useCallback((project: ManagedProject) => {
-    const key = foldedHostProjectKey(project.hostId, project.path);
+    const key = foldedHostProjectKey(project.hostId, workspaceKeyOf(project));
     setExpandedProjects((prev) => {
       const next = new Set(prev ?? []);
       if (next.has(key)) next.delete(key);
@@ -1411,20 +1460,22 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
    *  opening a session. */
   const activateProject = useCallback((project: ManagedProject) => {
     provisionalSelectionRef.current = false;
-    setSelectedCwd(project.path);
-    setSelectedHostId(hostOf(project));
-    expandProject(project.path, hostOf(project));
+    setSelectedPoolKey(project.poolId ? projectIdentity(project) : null);
+    setSelectedCwd(project.poolId ? null : project.path);
+    setSelectedHostId(projectTargetId(project));
+    expandProject(workspaceKeyOf(project), projectTargetId(project));
   }, [expandProject]);
 
   // Notify parent only when the effective cwd actually changes (not when
   // projectRootFor identity changes due to session/worktree refreshes).
   const lastNotifiedCwdRef = useRef<string | null>(null);
   useEffect(() => {
-    const notifyKey = selectedCwd === null ? null : hostProjectKey(selectedHostId, selectedCwd);
+    const notifyKey = selectedPoolKey ?? (selectedCwd === null ? null : hostProjectKey(selectedHostId, selectedCwd));
     if (lastNotifiedCwdRef.current === notifyKey) return;
+    if (selectedPoolKey && !selectedPoolProject) return;
     lastNotifiedCwdRef.current = notifyKey;
-    onCwdChange?.(selectedCwd, projectRootFor(selectedCwd, selectedHostId), selectedHostId);
-  }, [selectedCwd, selectedHostId, onCwdChange, projectRootFor]);
+    onCwdChange?.(selectedPoolProject ? null : selectedCwd, selectedPoolProject ? selectedPoolKey : projectRootFor(selectedCwd, selectedHostId), selectedHostId, selectedPoolProject);
+  }, [selectedCwd, selectedHostId, selectedPoolKey, selectedPoolProject, onCwdChange, projectRootFor]);
 
   // Sync the worktree switcher to the selected session's cwd. Sessions of all
   // worktrees in a project share one list, so clicking a session from another
@@ -1434,6 +1485,16 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
   // their containing project.
   const lastSyncedCwdPropRef = useRef<string | null>(null);
   useEffect(() => {
+    if (selectedLogicalProjectKey?.startsWith("pool:")) {
+      if (lastSyncedCwdPropRef.current !== selectedLogicalProjectKey) {
+        lastSyncedCwdPropRef.current = selectedLogicalProjectKey;
+        setSelectedPoolKey(selectedLogicalProjectKey);
+        if (selectedCwdProp) setSelectedCwd(selectedCwdProp);
+        setSelectedHostId(selectedHostIdProp ?? LOCAL_HOST_ID);
+        expandProject(selectedLogicalProjectKey);
+      }
+      return;
+    }
     // A withdrawn command must not swallow the next one: without this reset,
     // re-commanding a cwd the sidebar already synced (A -> sidebar B -> A)
     // stays stuck on B.
@@ -1446,11 +1507,12 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
     if (syncKey !== lastSyncedCwdPropRef.current) {
       lastSyncedCwdPropRef.current = syncKey;
       setSelectedCwd(selectedCwdProp);
+      setSelectedPoolKey(null);
       setSelectedHostId(hostId);
       const project = projectRootFor(selectedCwdProp, hostId);
       if (project) expandProject(project, hostId);
     }
-  }, [selectedCwdProp, selectedHostIdProp, projectRootFor, expandProject]);
+  }, [selectedCwdProp, selectedHostIdProp, selectedLogicalProjectKey, projectRootFor, expandProject]);
 
   // Load worktrees/branch data for the repository containing the current
   // effective cwd. Results are cached in worktreeStateByProject keyed by the
@@ -1477,7 +1539,7 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
     });
   }, []);
   useLayoutEffect(() => {
-    if (!selectedCwd) return;
+    if (!selectedCwd || selectedPoolKey) return;
     let cancelled = false;
     const requestedCwd = selectedCwd;
     const requestedHost = selectedHostId;
@@ -1486,7 +1548,7 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
       .then((d) => { if (!cancelled) storeWorktreeState(requestedCwd, requestedHost, d); })
       .catch((error: unknown) => { if (!cancelled) storeWorktreeState(requestedCwd, requestedHost, { error: error instanceof Error ? error.message : String(error) }); });
     return () => { cancelled = true; };
-  }, [selectedCwd, selectedHostId, wtRefreshKey, refreshKey, storeWorktreeState]);
+  }, [selectedCwd, selectedHostId, selectedPoolKey, wtRefreshKey, refreshKey, storeWorktreeState]);
 
   // Keep a just-created session and its project visible while omp is still
   // flushing the JSONL file. The server list remains authoritative once it
@@ -1497,7 +1559,7 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
   const optimisticProjectRoot = (() => {
     if (!optimisticSession) return null;
     if (optimisticSession.projectRoot) return optimisticSession.projectRoot;
-    if (optimisticSession.projectKey) return optimisticSession.projectKey;
+    if (optimisticSession.projectKey && !optimisticSession.poolId) return optimisticSession.projectKey;
     const cw = optimisticSession.cwd ?? "";
     if (!cw) return null;
     const reg = projects.find((p) => hostOf(p) === hostOf(optimisticSession) && comparableProjectPath(p.path) === comparableProjectPath(cw));
@@ -1516,16 +1578,17 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
   const placeholderTsRef = useRef<Map<string, string>>(new Map());
   useEffect(() => {
     if (optimisticSession?.id && optimisticSession.cwd) {
-      const { id, cwd, hostId } = optimisticSession;
-      knownRunningPlacesRef.current.set(id, { cwd, hostId });
-      setRunningSessionPlaces((prev) => (prev[id]?.cwd === cwd && prev[id]?.hostId === hostId ? prev : { ...prev, [id]: { cwd, hostId } }));
+      const { id, cwd, hostId, poolId, projectId, projectKey } = optimisticSession;
+      const place = { cwd, hostId, poolId, projectId, projectKey };
+      knownRunningPlacesRef.current.set(id, place);
+      setRunningSessionPlaces((prev) => ({ ...prev, [id]: place }));
     }
   }, [optimisticSession]);
   const visibleSessions = useMemo(() => {
     let base = allSessions;
     if (optimisticSession && !base.some((session) => session.id === optimisticSession.id)) {
       const stableRoot = optimisticProjectRoot ?? optimisticSession.cwd;
-      const stableKey = stableRoot ? comparableProjectPath(stableRoot) : undefined;
+      const stableKey = optimisticSession.poolId ? workspaceKeyOf(optimisticSession) : stableRoot ? comparableProjectPath(stableRoot) : undefined;
       base = [...base, { ...optimisticSession, projectRoot: stableRoot ?? optimisticSession.cwd, ...(stableKey ? { projectKey: stableKey } : {}) }];
     }
     // A running session's JSONL may not exist yet (first turn still
@@ -1568,7 +1631,7 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
         // The first prompt is the row's title until the file lands; without it,
         firstMessage: meta?.prompt ?? "",
         projectRoot: phRoot,
-        ...(phKey ? { projectKey: phKey } : {}),
+        ...(place.poolId && place.projectId ? { poolId: place.poolId, projectId: place.projectId, projectKey: workspaceKeyOf(place) } : phKey ? { projectKey: phKey } : {}),
         ...(phHostId ? { hostId: phHostId } : {}),
       });
     }
@@ -1626,14 +1689,14 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
   }, [optimisticRename, handleOptimisticRename]);
   const visibleProjects = useMemo(() => {
     let base = projects;
-    const hasOpt = optimisticProjectRoot ? base.some((p) => foldedHostProjectKey(p.hostId, p.path) === foldedHostProjectKey(optimisticSession?.hostId, optimisticProjectRoot)) : false;
-    if (optimisticProjectRoot && !hasOpt) {
+    const hasOpt = optimisticSession ? base.some((p) => projectIdentity(p) === hostProjectKey(optimisticSession.hostId, workspaceKeyOf(optimisticSession))) : false;
+    if (optimisticProjectRoot && !hasOpt && !optimisticSession?.poolId) {
       base = [...base, { path: optimisticProjectRoot, ...(optimisticSession?.hostId ? { hostId: optimisticSession.hostId } : {}) }];
     }
     // Running placeholders may belong to a project not yet in the managed list
     // (new session's cwd wasn't registered as a project). Keep that workspace
     // visible so the placeholder row has a bucket to render in.
-    const knownFolded = new Set(base.map((p) => foldedHostProjectKey(p.hostId, p.path)));
+    const knownFolded = new Set(base.map((p) => foldedHostProjectKey(p.hostId, workspaceKeyOf(p))));
     const visibleLiveIds = new Set(runningSessionIds);
     for (const id of exitedSessions.keys()) visibleLiveIds.add(id);
     for (const id of visibleLiveIds) {
@@ -1641,6 +1704,7 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
       const isOptimistic = optimisticSession?.id === id;
       const meta = runningMeta.get(id);
       const place = livePlace(id, optimisticSession, runningSessionPlaces, exitedSessions, knownRunningPlacesRef.current, { cwd: selectedCwd ?? "", hostId: selectedHostId });
+      if (place.poolId) continue;
       const hostId = remoteHostId(place.hostId);
       // The fork keeps placeholder roots synchronous (registered-project match)
       // so a row never jumps buckets when the async Git lookup resolves.
@@ -1657,7 +1721,7 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
   }, [optimisticProjectRoot, projects, runningSessionIds, runningSessionPlaces, exitedSessions, runningMeta, allSessions, optimisticSession, placeholderRootForCwd, selectedCwd, selectedHostId]);
 
   // ---- Derived project list ---------------------------------------------------
-  const selectedProject = useMemo(() => projectRootFor(selectedCwd, selectedHostId), [projectRootFor, selectedCwd, selectedHostId]);
+  const selectedProject = useMemo(() => selectedPoolKey ?? projectRootFor(selectedCwd, selectedHostId), [selectedPoolKey, projectRootFor, selectedCwd, selectedHostId]);
   // While a fresh optimistic/placeholder is pending (JSONL not yet on disk),
   // freeze ordering so the new project row does not flicker optimistic ->
   // confirmed position. New projects are allowed to append at the end. A
@@ -1667,21 +1731,21 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
   // Only "Last updated" reads sessions; other modes must not re-sort on every session refresh.
   const orderingSessions = projectSortMode === "updated" ? visibleSessions : NO_SESSIONS;
   const sortedProjectsBase = useMemo(
-    () => orderProjects(visibleProjects, projectSortMode, orderingSessions, (project) => project.alias ?? projectLabel(project.path)),
+    () => orderProjects(visibleProjects, projectSortMode, orderingSessions, (project) => project.alias ?? project.name ?? projectLabel(project.path)),
     [visibleProjects, projectSortMode, orderingSessions],
   );
   const orderingKey = useMemo(
-    () => [projectSortMode, ...projects.map((p) => `${hostProjectKey(p.hostId, p.path)}\t${p.sortOrder ?? ""}\t${p.pinOrder ?? ""}`)].join("\n"),
+    () => [projectSortMode, ...projects.map((p) => `${projectIdentity(p)}\t${p.sortOrder ?? ""}\t${p.pinOrder ?? ""}`)].join("\n"),
     [projectSortMode, projects],
   );
   const sortedProjectsRef = useRef<{ key: string; list: ManagedProject[] } | null>(null);
   const sortedProjects = useMemo(() => {
     const prev = sortedProjectsRef.current;
     if (hasPendingNewSession && prev && prev.key === orderingKey) {
-      const fresh = new Map(sortedProjectsBase.map((p) => [foldedHostProjectKey(p.hostId, p.path), p]));
-      const next = prev.list.map((p) => fresh.get(foldedHostProjectKey(p.hostId, p.path)) ?? p);
-      const prevKeys = new Set(prev.list.map((p) => foldedHostProjectKey(p.hostId, p.path)));
-      for (const p of sortedProjectsBase) if (!prevKeys.has(foldedHostProjectKey(p.hostId, p.path))) next.push(p);
+      const fresh = new Map(sortedProjectsBase.map((p) => [projectIdentity(p), p]));
+      const next = prev.list.map((p) => fresh.get(projectIdentity(p)) ?? p);
+      const prevKeys = new Set(prev.list.map(projectIdentity));
+      for (const p of sortedProjectsBase) if (!prevKeys.has(projectIdentity(p))) next.push(p);
       return next;
     }
     return sortedProjectsBase;
@@ -1781,11 +1845,11 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
     const serverScores = currentTranscriptSearch?.scores;
     const entries: { project: ManagedProject; hostId?: string; sessions: SessionInfo[]; scores?: Map<string, number>; rank: number }[] = [];
     for (const project of sortedProjects) {
-      let list = sessionsByProject.get(hostProjectKey(project.hostId, project.path)) ?? [];
+      let list = sessionsByProject.get(projectIdentity(project)) ?? [];
       if (runningOnly) list = list.filter((s) => runningSessionIds.has(s.id) || effectiveRecentCompletedSet.has(s.id));
       if (!query) {
         if (list.length === 0 && runningOnly) continue;
-        entries.push({ project, hostId: project.hostId, sessions: list, rank: 0 });
+        entries.push({ project, hostId: projectTargetId(project), sessions: list, rank: 0 });
         continue;
       }
       const scores = new Map<string, number>();
@@ -1798,10 +1862,11 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
       }
       list = list.filter((s) => scores.has(s.id));
       // Label/alias-only matches surface as empty workspaces; without this
-      // clause a custom workspace name would be unfindable by search.
-      const labelScore = scoreSearchFields([searchField(projectLabel(project.path), TITLE_WEIGHT), searchField(project.alias ?? "", TITLE_WEIGHT)], query);
+      // clause a custom workspace name would be unfindable by search. Pool
+      // projects carry a cluster-side name instead of a path label.
+      const labelScore = scoreSearchFields([searchField(project.name ?? projectLabel(project.path), TITLE_WEIGHT), searchField(project.alias ?? "", TITLE_WEIGHT)], query);
       if (list.length === 0 && (runningOnly || labelScore === null)) continue;
-      entries.push({ project, hostId: project.hostId, sessions: list, scores, rank: Math.max(labelScore ?? 0, ...scores.values()) });
+      entries.push({ project, hostId: projectTargetId(project), sessions: list, scores, rank: Math.max(labelScore ?? 0, ...scores.values()) });
     }
     // Best match first; ties keep the workspace order (stable sort).
     if (query) entries.sort((a, b) => b.rank - a.rank);
@@ -1810,7 +1875,7 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
 
   const treesByProject = useMemo(() => {
     const m = new Map<string, ReturnType<typeof buildSessionTree>>();
-    for (const { project, sessions, scores } of visibleProjectEntries) m.set(hostProjectKey(project.hostId, project.path), buildSessionTree(sessions, scores));
+    for (const { project, sessions, scores } of visibleProjectEntries) m.set(projectIdentity(project), buildSessionTree(sessions, scores));
     return m;
   }, [visibleProjectEntries]);
   // Paths of the visible workspaces for the git-stats chip in the workspace
@@ -1835,8 +1900,8 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
   // the first project fetch — an empty list mid-load must never wipe storage.
   useEffect(() => {
     if (expandedProjects === null || !projectsLoadedRef.current) return;
-    const known = new Set(sortedProjects.map((p) => foldedHostProjectKey(p.hostId, p.path)));
-    const stale = [...expandedProjects].filter((path) => !known.has(comparableProjectPath(path)));
+    const known = new Set(sortedProjects.map((p) => foldedHostProjectKey(p.hostId, workspaceKeyOf(p))));
+    const stale = [...expandedProjects].filter((path) => !known.has(path.startsWith("pool:") ? path : comparableProjectPath(path)));
     if (stale.length === 0) return;
     setExpandedProjects((prev) => {
       if (!prev) return prev;
@@ -1881,11 +1946,13 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
     const rememberedTargetExists = Boolean(rememberedSessionId && allSessions.some((session) => session.id === rememberedSessionId));
 
     if (rememberedSessionId) {
-      const target = allSessions.find((s) => s.id === rememberedSessionId);
+      // A URL deep-link pins its session to a host; a remembered id carries none.
+      const target = allSessions.find((session) => initialSessionMatches(session, { sessionId: rememberedSessionId, hostId: initialSessionId ? initialSessionHostId : undefined }));
       if (target) {
         restoreRetryRef.current = 0;
         restoredRef.current = true;
         setSelectedCwd(target.cwd);
+        setSelectedPoolKey(target.poolId ? workspaceKeyOf(target) : null);
         setSelectedHostId(hostOf(target));
         expandProject(workspaceKeyOf(target), hostOf(target));
         onSelectSession(target, true);
@@ -1934,16 +2001,19 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
       onInitialRestoreDone?.();
     }
     // No restored session: activate the top project for browsing, without
-    // implicitly opening a blank conversation.
-    if (selectedCwd !== null && !provisionalSelectionRef.current) return;
+    // implicitly opening a blank conversation. When projects have not loaded
+    // yet the ordering is provisional — re-pick once they arrive, unless the
+    // user already activated a project by hand.
+    if ((selectedCwd !== null || selectedPoolKey !== null) && !provisionalSelectionRef.current) return;
     // Only this machine's projects: a remote host may be offline.
-    const top = sortedProjects.find((project) => hostOf(project) === LOCAL_HOST_ID);
+    const top = sortedProjects.find((project) => project.poolId || hostOf(project) === LOCAL_HOST_ID);
     if (!top) return;
-    setSelectedCwd(top.path);
-    setSelectedHostId(LOCAL_HOST_ID);
-    expandProject(top.path);
+    setSelectedPoolKey(top.poolId ? projectIdentity(top) : null);
+    setSelectedCwd(top.poolId ? null : top.path);
+    setSelectedHostId(projectTargetId(top));
+    expandProject(workspaceKeyOf(top), projectTargetId(top));
     provisionalSelectionRef.current = allSessions.length === 0;
-  }, [allSessions, selectedCwd, initialSessionId, skipInitialProjectSelection, loading, onSelectSession, onInitialRestoreDone, sortedProjects, expandProject, loadSessions]);
+  }, [allSessions, selectedCwd, selectedPoolKey, initialSessionId, initialSessionHostId, skipInitialProjectSelection, loading, onSelectSession, onInitialRestoreDone, sortedProjects, expandProject, loadSessions]);
 
   // Default expansion: when the user has never stored an expansion choice,
   // expand only the active project.
@@ -1970,7 +2040,9 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
       const res = await fetch("/api/projects", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cwd: path, launchConfig, hostId: remoteHostId(addProjectHostId) }),
+        body: JSON.stringify(addProjectHostId.startsWith("pool:")
+          ? { poolId: addProjectHostId.slice(5), origin: path, launchConfig }
+          : { cwd: path, launchConfig, hostId: remoteHostId(addProjectHostId) }),
       });
       const data = await res.json().catch(() => ({})) as { project?: ManagedProject; error?: string; code?: string };
       if (!res.ok || data.error || !data.project) {
@@ -1979,20 +2051,18 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
       }
       await loadProjects();
       // Activate + expand the newly added project and close the picker.
-      setSelectedCwd(data.project.path);
-      setSelectedHostId(addProjectHostId);
-      expandProject(data.project.path, addProjectHostId);
+      activateProject(data.project);
       setAddProjectOpen(false);
     } catch (e) {
       setAddProjectError(e instanceof Error ? e.message : String(e));
     } finally {
       setAddProjectBusy(false);
     }
-  }, [addProjectBusy, addProjectHostId, loadProjects, expandProject, setAddProjectOpen]);
+  }, [addProjectBusy, addProjectHostId, loadProjects, activateProject, setAddProjectOpen]);
 
   const handleUpdateProjectPresentation = useCallback(async (project: ManagedProject, updates: { alias?: string | null; sortOrder?: number | null; pinOrder?: number | null; launchConfig?: ProjectLaunchConfig | null }) => {
     try {
-      const response = await fetch("/api/projects", { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cwd: project.path, hostId: remoteHostId(hostOf(project)), ...updates }) });
+      const response = await fetch("/api/projects", { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...projectRequestTarget(project), ...updates }) });
       if (!response.ok) {
         const body = await response.json().catch(() => ({})) as { error?: string; code?: string };
         throw new Error(body.error || body.code ? formatApiError(body) : t("projects.updateFailed"));
@@ -2006,72 +2076,98 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
     }
   }, [loadProjects, t]);
 
-  /** Projects of one host that Move up/down and drag can reorder: all of them
-   *  in manual mode, only the pinned ones while a sort is active (the rest
-   *  follow the sort). Order and pins are per host. */
+  /** Projects of one sidebar group that Move up/down and drag can reorder: all
+   *  of them in manual mode, only the pinned ones while a sort is active (the
+   *  rest follow the sort). Order and pins are per group; the cluster is one
+   *  group, pool projects and its members' own projects together. */
   const reorderableProjects = useCallback(
-    (hostId: string) => sortedProjects.filter((project) => hostOf(project) === hostId && (!pinsActive || project.pinOrder !== undefined)),
-    [pinsActive, sortedProjects],
+    (targetId: string) => sortedProjects.filter((project) => projectTargetId(project, pools) === targetId && (!pinsActive || project.pinOrder !== undefined)),
+    [pinsActive, pools, sortedProjects],
   );
 
   // One ordering write (reorder or pin) at a time: each computes its payload
   // from the list on screen, which is stale until the previous write reloads it.
   const orderWriteBusyRef = useRef(false);
 
-  /** Persist one whole-list order as a single atomic batched PATCH. */
-  const persistProjectOrder = useCallback(async (next: ManagedProject[], hostId: string) => {
+  /** Persist one group's whole order: one batched PATCH per store (the pool
+   *  registry, or one host's registry), each project at its index in `next`. */
+  const persistProjectOrder = useCallback(async (next: ManagedProject[]) => {
     if (orderWriteBusyRef.current) return;
     orderWriteBusyRef.current = true;
-    try {
-      // One batched request: the server applies every entry in a single
-      // atomic registry save, so per-project writes can't interleave and lose
-      // updates. Discovered projects included here are registered server-side.
-      const response = await fetch("/api/projects", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ hostId: remoteHostId(hostId), updates: next.map((project, index) => ({ cwd: project.path, ...(pinsActive ? { pinOrder: index } : { sortOrder: index }) })) }),
+    // A cluster group spans the pool's registry and each member host's.
+    const batches = new Map<string, { target: Record<string, string | undefined>; updates: Record<string, unknown>[] }>();
+    next.forEach((project, index) => {
+      // Only what moved: an unchanged store (an offline member's, say) gets no request it would have to answer.
+      if ((pinsActive ? project.pinOrder : project.sortOrder) === index) return;
+      const store = project.poolId ? `pool:${project.poolId}` : hostOf(project);
+      const batch = batches.get(store) ?? { target: project.poolId ? { poolId: project.poolId } : { hostId: remoteHostId(project.hostId) }, updates: [] };
+      batch.updates.push({
+        ...(project.poolId ? { projectId: project.projectId } : { cwd: project.path }),
+        ...(pinsActive ? { pinOrder: index } : { sortOrder: index }),
       });
-      if (!response.ok) throw new Error(t("projects.reorderFailed"));
+      batches.set(store, batch);
+    });
+    // A move that must change an offline member's positions is refused before anything is written.
+    const offline = [...batches.keys()].map((store) => (store.startsWith("pool:") ? null : hostUnavailableReason(store))).find((reason) => reason !== null);
+    if (offline) {
+      toast.error(offline);
+      orderWriteBusyRef.current = false;
+      return;
+    }
+    let failed = false;
+    try {
+      // shortcut: one request per store, not atomic across stores; a store that fails unexpectedly keeps its old indices until a later move reaches it.
+      for (const { target, updates } of batches.values()) {
+        // Within a store the server applies every entry in a single atomic
+        // registry save, so per-project writes can't interleave and lose
+        // updates. Discovered projects included here are registered server-side.
+        // Every store is tried: one that cannot answer must not hold back the others.
+        const response = await fetch("/api/projects", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...target, updates }),
+        }).catch(() => null);
+        if (!response?.ok) failed = true;
+      }
+      if (failed) toast.error(t("projects.reorderFailed"));
       await loadProjects();
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
     } finally {
       orderWriteBusyRef.current = false;
     }
-  }, [loadProjects, pinsActive, t]);
+  }, [hostUnavailableReason, loadProjects, pinsActive, t]);
 
   const handleProjectDrop = useCallback(async (target: ManagedProject) => {
     const source = draggedProject;
     setDraggedProject(null);
     // Order is per host: a drop onto another host's project means nothing.
-    if (!source || hostOf(source) !== hostOf(target)) return;
-    const next = [...reorderableProjects(hostOf(target))];
-    const from = next.findIndex((project) => project.path === source.path);
-    const to = next.findIndex((project) => project.path === target.path);
+    if (!source || projectTargetId(source, pools) !== projectTargetId(target, pools)) return;
+    const next = [...reorderableProjects(projectTargetId(target, pools))];
+    const from = next.findIndex((project) => projectIdentity(project) === projectIdentity(source));
+    const to = next.findIndex((project) => projectIdentity(project) === projectIdentity(target));
     if (from < 0 || to < 0 || from === to) return;
     const [moved] = next.splice(from, 1);
     if (!moved) return;
     next.splice(to, 0, moved);
-    await persistProjectOrder(next, hostOf(target));
-  }, [draggedProject, reorderableProjects, persistProjectOrder]);
+    await persistProjectOrder(next);
+  }, [draggedProject, pools, reorderableProjects, persistProjectOrder]);
 
   /** Keyboard-accessible reorder: move one project up/down the list. */
   const handleMoveProject = useCallback(async (project: ManagedProject, delta: -1 | 1) => {
-    const next = [...reorderableProjects(hostOf(project))];
-    const index = next.findIndex((candidate) => candidate.path === project.path);
+    const next = [...reorderableProjects(projectTargetId(project, pools))];
+    const index = next.findIndex((candidate) => projectIdentity(candidate) === projectIdentity(project));
     const target = index + delta;
     if (index < 0 || target < 0 || target >= next.length) return;
     const [moved] = next.splice(index, 1);
     if (!moved) return;
     next.splice(target, 0, moved);
-    await persistProjectOrder(next, hostOf(project));
-  }, [reorderableProjects, persistProjectOrder]);
+    await persistProjectOrder(next);
+  }, [pools, reorderableProjects, persistProjectOrder]);
 
   /** Pin to the end of the pinned group, or unpin. */
   const handleTogglePin = useCallback(async (project: ManagedProject) => {
     if (orderWriteBusyRef.current) return;
     orderWriteBusyRef.current = true;
-    const pinOrder = project.pinOrder !== undefined ? null : nextPinOrder(sortedProjects.filter((other) => hostOf(other) === hostOf(project)));
+    const pinOrder = project.pinOrder !== undefined ? null : nextPinOrder(sortedProjects.filter((other) => projectTargetId(other, pools) === projectTargetId(project, pools)));
     try {
       await handleUpdateProjectPresentation(project, { pinOrder });
     } catch {
@@ -2079,7 +2175,7 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
     } finally {
       orderWriteBusyRef.current = false;
     }
-  }, [sortedProjects, handleUpdateProjectPresentation]);
+  }, [pools, sortedProjects, handleUpdateProjectPresentation]);
 
   // The local portal menus have no container-level close handler (rows close
   // their own items), so the item click closes the menu and returns focus.
@@ -2092,13 +2188,13 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
 
   const handleRemoveProject = useCallback(async (project: ManagedProject) => {
     if (removeProjectKey) return;
-    const removedKey = hostProjectKey(project.hostId, project.path);
+    const removedKey = projectIdentity(project);
     setRemoveProjectKey(removedKey);
     try {
       const res = await fetch("/api/projects", {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cwd: project.path, hostId: remoteHostId(hostOf(project)) }),
+        body: JSON.stringify(projectRequestTarget(project)),
       });
       const data = await res.json().catch(() => ({})) as { success?: boolean; error?: string; code?: string };
       if (!res.ok || !data.success) {
@@ -2109,18 +2205,17 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
       // most-relevant project so New Session and Explorer stay usable.
       // Compare case-folded — the selected cwd can spell the project path
       // with different casing than this row (Windows/NTFS).
-      if (selectedProject !== null && selectedHostId === hostOf(project) && comparableProjectPath(selectedProject) === comparableProjectPath(project.path)) {
-        // Another host's workspace only if that host is reachable.
-        const next = sortedProjects.find((p) => hostProjectKey(p.hostId, p.path) !== removedKey && !hostUnavailableReason(hostOf(p)));
-        setSelectedCwd(next ? next.path : null);
-        if (next) setSelectedHostId(hostOf(next));
+      if (selectedProject !== null && (project.poolId ? selectedProject === removedKey : !selectedPoolKey && selectedHostId === hostOf(project) && comparableProjectPath(selectedProject) === comparableProjectPath(project.path))) {
+        const next = sortedProjects.find((p) => projectIdentity(p) !== removedKey && (p.poolId || !hostUnavailableReason(hostOf(p))));
+        if (next) activateProject(next);
+        else { setSelectedCwd(null); setSelectedPoolKey(null); }
       }
-      collapseProject(project.path, hostOf(project));
+      collapseProject(workspaceKeyOf(project), projectTargetId(project));
       await loadProjects();
     } finally {
       setRemoveProjectKey(null);
     }
-  }, [removeProjectKey, selectedProject, selectedHostId, sortedProjects, hostUnavailableReason, collapseProject, loadProjects]);
+  }, [removeProjectKey, selectedProject, selectedHostId, selectedPoolKey, sortedProjects, hostUnavailableReason, activateProject, collapseProject, loadProjects]);
 
   // Create/remove operate against the active repo's own cached Git state —
   // never a globally stored path, so the branch lands in the correct repo.
@@ -2261,6 +2356,7 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
     }
     provisionalSelectionRef.current = false;
     if (s.cwd) setSelectedCwd(s.cwd);
+    setSelectedPoolKey(s.poolId ? workspaceKeyOf(s) : null);
     setSelectedHostId(hostOf(s));
     expandProject(workspaceKeyOf(s), hostOf(s));
     onSelectSession(s);
@@ -2278,16 +2374,16 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
   }, [allSessions, handleSelectSessionFromList]);
 
   const handleNewSession = useCallback(() => {
-    if (!selectedCwd || hostUnavailableReason(selectedHostId)) return;
+    if ((!selectedCwd && !selectedPoolProject) || (!selectedPoolProject && hostUnavailableReason(selectedHostId))) return;
     // Generate a temporary UUID client-side — no backend call needed.
     // Pi will be spawned lazily when the user sends the first message.
     const tempId = typeof crypto.randomUUID === "function"
       ? crypto.randomUUID()
       : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
-    onNewSession?.(tempId, selectedCwd, selectedHostId);
-  }, [selectedCwd, selectedHostId, onNewSession, hostUnavailableReason]);
-  const newSessionBlockedReason = hostUnavailableReason(selectedHostId);
-  const newSessionEnabled = Boolean(selectedCwd) && newSessionBlockedReason === null;
+    onNewSession?.(tempId, selectedPoolProject ? null : selectedCwd, selectedPoolProject ? undefined : selectedHostId, selectedPoolProject);
+  }, [selectedCwd, selectedHostId, selectedPoolProject, onNewSession, hostUnavailableReason]);
+  const newSessionBlockedReason = selectedPoolProject ? null : hostUnavailableReason(selectedHostId);
+  const newSessionEnabled = Boolean(selectedCwd || selectedPoolProject) && newSessionBlockedReason === null;
 
   const handleNewSessionInProject = useCallback((project: ManagedProject) => {
     // A session starts where the workspace lives; an unreachable host cannot host it.
@@ -2339,7 +2435,7 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
   // The active repo's own cached Git state, selected by repository root — never
   // a single sidebar-wide variable, so it is always the state belonging to the
   // repo the user currently has active.
-  const activeGitState = selectedProject
+  const activeGitState = selectedProject && !selectedPoolKey
     ? worktreeStateByProject[hostProjectKey(selectedHostId, normalizeProjectKey(selectedProject))]
     : undefined;
 
@@ -2466,6 +2562,7 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
         <DirectoryPicker
           key={addProjectHostId}
           host={{ id: addProjectHostId, name: hostName(t, hostList.find((host) => host.id === addProjectHostId) ?? { id: addProjectHostId, label: addProjectHostId }) }}
+          pool={pools.find((pool) => `pool:${pool.id}` === addProjectHostId)}
           busy={addProjectBusy}
           error={addProjectError}
           onCancel={() => {
@@ -2477,7 +2574,7 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
       )}
       {launchConfigProject && (
         <ProjectLaunchConfigDialog
-          projectPath={launchConfigProject.path}
+          projectPath={launchConfigProject.poolId ? launchConfigProject.name ?? launchConfigProject.origin ?? "" : launchConfigProject.path}
           initialConfig={launchConfigProject.launchConfig}
           onClose={() => setLaunchConfigProject(null)}
           onSave={async (launchConfig) => {
@@ -2588,11 +2685,11 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
         <Tooltip content={newSessionBlockedReason ?? (selectedCwd ? t("sessionSidebar.newSessionIn", { cwd: selectedCwd }) : t("sessionSidebar.selectProjectFirst"))}>
           <button
           onClick={handleNewSession}
-          disabled={!selectedCwd}
+          disabled={!selectedCwd && !selectedPoolProject}
           aria-disabled={newSessionEnabled ? undefined : true}
           aria-describedby={newSessionBlockedReason ? "sidebar-new-session-reason" : undefined}
           className="sidebar-new-session"
-          title={newSessionBlockedReason ?? (selectedCwd ? t("sessionSidebar.newSessionIn", { cwd: selectedCwd }) : t("sessionSidebar.selectProjectFirst"))}
+          title={newSessionBlockedReason ?? (selectedPoolProject ? t("sessionSidebar.newSessionIn", { cwd: selectedPoolProject.alias ?? selectedPoolProject.name ?? selectedPoolProject.origin ?? "" }) : selectedCwd ? t("sessionSidebar.newSessionIn", { cwd: selectedCwd }) : t("sessionSidebar.selectProjectFirst"))}
           style={{
             width: "100%",
             height: 38,
@@ -2715,7 +2812,7 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
           label={t("projects.add")}
           title={t("projects.addTitle")}
           onClick={() => {
-            setAddProjectOpen(true, LOCAL_HOST_ID);
+            setAddProjectOpen(true, selectedPoolProject ? projectTargetId(selectedPoolProject) : LOCAL_HOST_ID);
             setAddProjectError(null);
           }}
         >
@@ -2791,6 +2888,11 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
               {t("sessionSidebar.loading")}
             </div>
           )}
+          {poolsFailed && (
+            <div role="alert" style={{ padding: "10px 4px", color: "var(--status-error)", fontSize: 12 }}>
+              {t("projects.poolConfigUnavailable")}
+            </div>
+          )}
           {projectsError && (
             <div style={{ padding: "10px 4px", color: "var(--accent)", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))" }}>{projectsError}</div>
           )}
@@ -2808,11 +2910,14 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
             </div>
           )}
 
-          {groupProjectsByHost(visibleProjectEntries, hostList).map(({ host, projects: entries }) => {
+          {groupProjectsByHost(visibleProjectEntries, hostList, pools).map(({ host, projects: entries }) => {
             // A search or running filter hides hosts that have no match.
             if (showHostGroups && filtersActive && entries.length === 0) return null;
             const rows = entries.map(({ project, sessions }) => {
-              const projectKey = hostProjectKey(project.hostId, project.path);
+              const projectKey = projectIdentity(project);
+              // A member's own project listed in the cluster group: name its node.
+              const node = project.poolId || host.id === hostOf(project) ? undefined : hosts?.find((candidate) => candidate.id === hostOf(project));
+              const unavailable = node ? hostUnavailableReason(node.id) : null;
               const tree = treesByProject.get(projectKey) ?? buildSessionTree(sessions);
               // Sessions group under a project through the case-folded comparable
               // form (see groupSessionsByProject), so the active highlight must
@@ -2820,7 +2925,7 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
               // the project folder with different casing (Windows/NTFS) lands in
               // this row — the row must light up for it too. The host must
               // match as well: the same path can be a workspace on two hosts.
-              const isActive = selectedProject !== null && selectedHostId === hostOf(project) && comparableProjectPath(selectedProject) === comparableProjectPath(project.path);
+              const isActive = selectedProject !== null && (project.poolId ? selectedProject === projectKey : !selectedPoolKey && selectedHostId === hostOf(project) && comparableProjectPath(selectedProject) === comparableProjectPath(project.path));
               // Each project's own branch comes from its own cached Git state —
               // a project never inherits another repo's branch. Only the active
               // repo's row owns the single switcher anchor so the dropdown opens
@@ -2831,13 +2936,15 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
                 <ProjectRow
                   key={projectKey}
                   project={project}
+                  node={node ? { label: hostName(t, node), statusText: unavailable ? hostStatusText(t, node) : null, unavailableReason: unavailable } : undefined}
                   isActive={isActive}
-                  activity={projectActivity.get(foldedHostProjectKey(project.hostId, project.path))}
+                  activity={projectActivity.get(foldedHostProjectKey(project.hostId, workspaceKeyOf(project)))}
                   tree={tree}
-                  isExpanded={expandedProjectKeys.has(foldedHostProjectKey(project.hostId, project.path))}
+                  isExpanded={expandedProjectKeys.has(foldedHostProjectKey(project.hostId, workspaceKeyOf(project)))}
                   hiddenCount={filtersActive ? 0 : Math.max(0, tree.length - MAX_PROJECT_SESSIONS)}
                   selectedSessionId={selectedSessionId}
                   runningSessionIds={runningSessionIds}
+                  awaitingInputIds={awaitingInputIds}
                   unreadSessionIds={unreadSessionIds}
                   exitedSessions={exitedSessions}
                   recentlyCompletedIds={effectiveRecentCompletedSet}
@@ -2852,7 +2959,7 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
                   onMoveProject={(target, delta) => void handleMoveProject(target, delta)}
                   pinnable={pinsActive}
                   onTogglePin={handleTogglePin}
-                  isDragTarget={draggedProject !== null && hostOf(draggedProject) === hostOf(project) && hostProjectKey(draggedProject.hostId, draggedProject.path) !== projectKey && (!pinsActive || project.pinOrder !== undefined)}
+                  isDragTarget={draggedProject !== null && projectTargetId(draggedProject, pools) === projectTargetId(project, pools) && projectIdentity(draggedProject) !== projectKey && (!pinsActive || project.pinOrder !== undefined)}
                   removeBusy={removeProjectKey === projectKey}
                   onSelectSession={handleSelectSessionFromList}
                   searchQuery={trimmedSearchQuery || undefined}
@@ -2877,6 +2984,9 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
             });
             if (!showHostGroups) return rows;
             const row = hosts?.find((candidate) => candidate.id === host.id);
+            const member = pools.some((pool) => pool.members.some((member) => member.hostId === host.id));
+            if (member && entries.length === 0) return null;
+            const canAdd = host.id.startsWith("pool:") || (!member && (host.id === LOCAL_HOST_ID || poolsLoaded));
             return (
               <HostGroup
                 key={host.id}
@@ -2886,10 +2996,10 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
                 unavailableReason={hostUnavailableReason(host.id)}
                 collapsed={collapsedHosts.has(host.id)}
                 onToggle={() => toggleHostCollapsed(host.id)}
-                onAdd={() => {
+                onAdd={canAdd ? () => {
                   setAddProjectOpen(true, host.id);
                   setAddProjectError(null);
-                }}
+                } : undefined}
                 empty={entries.length === 0 ? t("projects.noProjects") : null}
               >
                 {rows}
@@ -3188,7 +3298,7 @@ function HostGroup({ name, color, statusText, unavailableReason, collapsed, onTo
   unavailableReason: string | null;
   collapsed: boolean;
   onToggle: () => void;
-  onAdd: () => void;
+  onAdd?: () => void;
   /** Shown instead of the list when the host has no workspaces. */
   empty: string | null;
   children: ReactNode;
@@ -3214,9 +3324,9 @@ function HostGroup({ name, color, statusText, unavailableReason, collapsed, onTo
           <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 11, fontWeight: 600, letterSpacing: "0.04em", textTransform: "uppercase" }}>{name}</span>
           {statusText && <span style={{ flexShrink: 0, fontSize: 10.5, color: "var(--text-dim)", textTransform: "none", letterSpacing: 0 }}>{statusText}</span>}
         </button>
-        <SidebarIconButton label={t("hosts.addWorkspaceOn", { host: name })} onClick={onAdd} disabled={unavailableReason !== null}>
+        {onAdd && <SidebarIconButton label={t("hosts.addWorkspaceOn", { host: name })} onClick={onAdd} disabled={unavailableReason !== null}>
           <Plus size={14} strokeWidth={1.9} aria-hidden="true" />
-        </SidebarIconButton>
+        </SidebarIconButton>}
       </div>
       {!collapsed && (
         <div
@@ -3243,6 +3353,7 @@ interface ProjectRowProps {
   hiddenCount: number;
   selectedSessionId: string | null;
   runningSessionIds: Set<string>;
+  awaitingInputIds: Set<string>;
   unreadSessionIds: Set<string>;
   recentlyCompletedIds?: Set<string>;
   exitedSessions: Map<string, ExitedRpcSession>;
@@ -3267,6 +3378,8 @@ interface ProjectRowProps {
   /** The active search query; each session row can then list its hits. */
   searchQuery?: string;
   onOpenSearchMatch?: (session: SessionInfo, target: SearchMatchTarget) => void;
+  /** A pinned project of a cluster member: its node's name, status text and, while its link is down, why it cannot be used. */
+  node?: { label: string; statusText?: string | null; unavailableReason?: string | null };
   /** Bulk "Archive older than" finished; the ids were archived server-side. */
   onBulkArchived?: (ids: string[]) => void;
   activeWorktreeSwitcher?: ReactNode;
@@ -3301,6 +3414,7 @@ function ProjectRow({
   hiddenCount,
   selectedSessionId,
   runningSessionIds,
+  awaitingInputIds,
   unreadSessionIds,
   recentlyCompletedIds,
   exitedSessions,
@@ -3323,6 +3437,7 @@ function ProjectRow({
   onSessionDeleted,
   searchQuery,
   onOpenSearchMatch,
+  node,
   onBulkArchived,
   activeWorktreeSwitcher,
   worktreeBranch,
@@ -3336,6 +3451,8 @@ function ProjectRow({
   workspaceGitGraphButton,
 }: ProjectRowProps) {
   const { t, tn } = useI18n();
+  // The title is invisible to keyboards and screen readers: say the reason in text too.
+  const reasonId = useId();
   const [hovered, setHovered] = useState(false);
   // Workspace-level git change summary shown in the header (moved here from
   // under session names).
@@ -3432,7 +3549,7 @@ function ProjectRow({
       setArchiveBusy(false);
     }
   }, [project.path, t, tn, onBulkArchived]);
-  const label = project.alias ?? projectLabel(project.path);
+  const label = project.alias ?? project.name ?? projectLabel(project.path);
   const pinned = pinnable && project.pinOrder !== undefined;
   const canReorder = !pinnable || pinned;
   const hasActivity = Boolean(activity && (activity.running > 0 || activity.unread > 0 || (activity.exited ?? 0) > 0));
@@ -3461,7 +3578,8 @@ function ProjectRow({
   } as const;
 
   return (
-    <section className="sidebar-project" data-active={isActive ? "true" : "false"} style={{ marginBottom: 12 }}>
+    <section className="sidebar-project" data-active={isActive ? "true" : "false"} style={{ marginBottom: 12, opacity: node?.unavailableReason ? 0.55 : 1 }}>
+      {node?.unavailableReason && <span id={reasonId} className="sr-only">{node.unavailableReason}</span>}
       <div
         className="sidebar-project-header"
         draggable={!aliasEditing && canReorder}
@@ -3543,11 +3661,13 @@ function ProjectRow({
                 />
               </div>
             ) : (
-              <Tooltip content={t("sessionSidebar.newSessionIn", { cwd: project.path })}>
+              <Tooltip content={t("sessionSidebar.newSessionIn", { cwd: project.poolId ? project.alias ?? project.origin ?? project.name ?? "" : project.path })}>
                 <button
                 className="sidebar-project-identity"
                 onClick={() => { onActivate(project); onNewSession?.(project); }}
                 aria-current={isActive ? "true" : undefined}
+                title={node?.unavailableReason ? `${project.poolId ? project.origin : project.path}\n${node.unavailableReason}` : project.poolId ? project.origin : project.path}
+                aria-describedby={node?.unavailableReason ? reasonId : undefined}
                 style={{
                   flex: "0 1 auto",
                   minWidth: 0,
@@ -3593,6 +3713,18 @@ function ProjectRow({
                     {label}
                   </span>
                 </span>
+                {node && (
+                  <>
+                    <span className="sr-only">{t("hosts.onNode", { node: node.label })}</span>
+                    <span
+                      aria-hidden="true"
+                      title={t("hosts.onNode", { node: node.label })}
+                      style={{ flexShrink: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 10.5, color: "var(--text-dim)" }}
+                    >
+                      {node.statusText ? `${node.label} · ${node.statusText}` : node.label}
+                    </span>
+                  </>
+                )}
                 </button>
               </Tooltip>
             )}
@@ -3857,7 +3989,7 @@ function ProjectRow({
             }}
           />
         </div>
-        <Tooltip content={isExpanded ? t("projects.collapseProjectTitle", { path: project.path }) : t("projects.expandProjectTitle", { path: project.path })}>
+        <Tooltip content={isExpanded ? t("projects.collapseProjectTitle", { path: project.poolId ? label : project.path }) : t("projects.expandProjectTitle", { path: project.poolId ? label : project.path })}>
           <button
           className="sidebar-project-toggle"
           onClick={() => onToggleExpand(project)}
@@ -3898,6 +4030,7 @@ function ProjectRow({
                   node={node}
                   selectedSessionId={selectedSessionId}
                   runningSessionIds={runningSessionIds}
+                  awaitingInputIds={awaitingInputIds}
                   unreadSessionIds={unreadSessionIds}
                   exitedSessions={exitedSessions}
                   recentlyCompletedIds={recentlyCompletedIds}
@@ -4236,6 +4369,7 @@ const SessionTreeItem = memo(function SessionTreeItem({
   node,
   selectedSessionId,
   runningSessionIds,
+  awaitingInputIds,
   unreadSessionIds,
   exitedSessions,
   recentlyCompletedIds,
@@ -4251,6 +4385,7 @@ const SessionTreeItem = memo(function SessionTreeItem({
   node: SessionTreeNode;
   selectedSessionId: string | null;
   runningSessionIds: Set<string>;
+  awaitingInputIds: Set<string>;
   unreadSessionIds: Set<string>;
   exitedSessions: Map<string, ExitedRpcSession>;
   recentlyCompletedIds?: Set<string>;
@@ -4273,6 +4408,7 @@ const SessionTreeItem = memo(function SessionTreeItem({
   // check then never re-renders unless this row's flags actually changed.
   const isSelected = sessionId === selectedSessionId;
   const isRunning = runningSessionIds.has(sessionId);
+  const isAwaitingInput = awaitingInputIds.has(sessionId);
   const isUnread = unreadSessionIds.has(sessionId);
   const isRecentlyCompleted = !isRunning && (recentlyCompletedIds?.has(sessionId) ?? false);
   const exited = exitedSessions.get(sessionId);
@@ -4312,6 +4448,7 @@ const SessionTreeItem = memo(function SessionTreeItem({
           session={node.session}
           isSelected={isSelected}
           isRunning={isRunning}
+          isAwaitingInput={isAwaitingInput}
           isUnread={isUnread}
           exited={exited}
           isRecentlyCompleted={isRecentlyCompleted}
@@ -4339,6 +4476,7 @@ const SessionTreeItem = memo(function SessionTreeItem({
               node={child}
               selectedSessionId={selectedSessionId}
               runningSessionIds={runningSessionIds}
+              awaitingInputIds={awaitingInputIds}
               unreadSessionIds={unreadSessionIds}
               exitedSessions={exitedSessions}
               recentlyCompletedIds={recentlyCompletedIds}
@@ -4367,6 +4505,10 @@ const SessionTreeItem = memo(function SessionTreeItem({
   if (prev.runningSessionIds !== next.runningSessionIds) {
     const id = prev.node.session.id;
     if (prev.runningSessionIds.has(id) !== next.runningSessionIds.has(id)) return false;
+  }
+  if (prev.awaitingInputIds !== next.awaitingInputIds) {
+    const id = prev.node.session.id;
+    if (prev.awaitingInputIds.has(id) !== next.awaitingInputIds.has(id)) return false;
   }
   if (prev.recentlyCompletedIds !== next.recentlyCompletedIds) {
     const id = prev.node.session.id;
@@ -4494,6 +4636,7 @@ export const SessionItem = memo(function SessionItem({
   session,
   isSelected,
   isRunning,
+  isAwaitingInput,
   isUnread,
   exited,
   isRecentlyCompleted,
@@ -4512,6 +4655,7 @@ export const SessionItem = memo(function SessionItem({
   session: SessionInfo;
   isSelected: boolean;
   isRunning?: boolean;
+  isAwaitingInput?: boolean;
   isUnread?: boolean;
   exited?: ExitedRpcSession;
   isRecentlyCompleted?: boolean;
@@ -4537,6 +4681,7 @@ export const SessionItem = memo(function SessionItem({
  const [confirmArchive, setConfirmArchive] = useState(false);
  const [confirmDelete, setConfirmDelete] = useState(false);
   const [actionMenuOpen, setActionMenuOpen] = useState(false);
+  const [menuPoint, setMenuPoint] = useState<{ x: number; y: number } | null>(null);
   const [deleting, setDeleting] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const contentButtonRef = useRef<HTMLButtonElement>(null);
@@ -4662,6 +4807,13 @@ export const SessionItem = memo(function SessionItem({
   return (
     <div
  onClick={confirmArchive || confirmDelete || renaming || deleting ? undefined : onClick}
+      onContextMenu={(event) => {
+        if (renaming || confirmArchive || confirmDelete || deleting) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setMenuPoint({ x: event.clientX, y: event.clientY });
+        setActionMenuOpen(true);
+      }}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
       onFocus={() => setFocusWithin(true)}
@@ -4669,6 +4821,13 @@ export const SessionItem = memo(function SessionItem({
         if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFocusWithin(false);
       }}
       onKeyDown={(event) => {
+        if (!renaming && !confirmArchive && !confirmDelete && !deleting
+          && (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10"))) {
+          event.preventDefault();
+          event.stopPropagation();
+          setMenuPoint(null);
+          setActionMenuOpen(true);
+        }
         if ((confirmArchive || confirmDelete || actionMenuOpen) && event.key === "Escape") {
           event.stopPropagation();
           closeConfirmation();
@@ -4750,6 +4909,11 @@ export const SessionItem = memo(function SessionItem({
               {titleCard ? titleCard.title : title}
             </span>
             </Tooltip>
+            {isAwaitingInput && (
+              <span role="img" title={t("sessionSidebar.awaitingInput")} aria-label={t("sessionSidebar.awaitingInput")} style={{ display: "inline-flex", flexShrink: 0, marginLeft: 5, color: "var(--accent)" }}>
+                <MessageCircleQuestion size={11} strokeWidth={2.2} aria-hidden="true" />
+              </span>
+            )}
             {hasUnsentDraft && (
               <span role="img" title={t("sessionSidebar.unsentDraft")} aria-label={t("sessionSidebar.unsentDraft")} style={{ display: "inline-flex", flexShrink: 0, marginLeft: 5, color: "var(--accent)" }}>
                 <Pencil size={11} strokeWidth={2.2} aria-hidden="true" />
@@ -4775,18 +4939,18 @@ export const SessionItem = memo(function SessionItem({
               </div>
               <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "flex-end", opacity: showActions ? 1 : 0, pointerEvents: showActions ? "auto" : "none", transition: "opacity var(--dur-fast) var(--ease-out-warm)" }}>
                 <Tooltip content={t("projects.actions")}>
-                  <button type="button" ref={menuButtonRef} className="session-item-icon-button" onClick={(event) => { event.stopPropagation(); setActionMenuOpen((open) => !open); }} aria-label={t("projects.actions")} aria-expanded={actionMenuOpen} style={{ display: "flex", alignItems: "center", justifyContent: "center", width: 24, height: 24, padding: 0, lineHeight: 0, border: "none", borderRadius: "var(--radius-control)", background: actionMenuOpen ? "var(--bg-selected)" : "transparent", color: actionMenuOpen ? "var(--text)" : "var(--text-dim)", cursor: "pointer" }}>
+                  <button type="button" ref={menuButtonRef} className="session-item-icon-button" onClick={(event) => { event.stopPropagation(); setMenuPoint(null); setActionMenuOpen((open) => !open); }} aria-label={t("projects.actions")} aria-expanded={actionMenuOpen} style={{ display: "flex", alignItems: "center", justifyContent: "center", width: 24, height: 24, padding: 0, lineHeight: 0, border: "none", borderRadius: "var(--radius-control)", background: actionMenuOpen ? "var(--bg-selected)" : "transparent", color: actionMenuOpen ? "var(--text)" : "var(--text-dim)", cursor: "pointer" }}>
                   <MoreHorizontal size={14} strokeWidth={2} aria-hidden="true" />
                 </button>
                 </Tooltip>
-                <SidebarPortalMenu anchor={menuButtonRef} open={actionMenuOpen} onClose={() => setActionMenuOpen(false)} placement="above" minWidth={128}>
+                <SidebarPortalMenu anchor={menuButtonRef} open={actionMenuOpen} onClose={() => setActionMenuOpen(false)} placement="above" point={menuPoint} minWidth={150}>
                   {canOpenInNewWindow && <button type="button" role="menuitem" className="sidebar-menu-item" onClick={(event) => { void handleOpenInNewWindow(event); }} style={{ display: "flex", alignItems: "center", gap: 6, width: "100%", padding: "6px 9px", border: "none", borderRadius: 6, background: "transparent", color: "var(--text-muted)", cursor: "pointer", textAlign: "left", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))" }}><PanelsTopLeft size={12} strokeWidth={1.9} aria-hidden="true" />{t("sessionSidebar.openInNewWindow")}</button>}
  <Tooltip content={archiveTitle}>
-   <button type="button" role="menuitem" className="sidebar-menu-item" onClick={(event) => { event.stopPropagation(); setActionMenuOpen(false); setConfirmArchive(true); }} disabled={archiveBlocked} style={{ display: "block", width: "100%", padding: "6px 9px", border: "none", borderRadius: 6, background: "transparent", color: archiveBlocked ? "var(--text-dim)" : "var(--text-muted)", cursor: archiveBlocked ? "not-allowed" : "pointer", textAlign: "left", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))", opacity: archiveBlocked ? 0.55 : 1 }}>{t("sessionSidebar.archive")}</button>
+   <button type="button" role="menuitem" data-menu-shortcut="a" aria-keyshortcuts="A" className="sidebar-menu-item" onClick={(event) => { event.stopPropagation(); setActionMenuOpen(false); setConfirmArchive(true); }} disabled={archiveBlocked} style={{ display: "block", width: "100%", padding: "6px 9px", border: "none", borderRadius: 6, background: "transparent", color: archiveBlocked ? "var(--text-dim)" : "var(--text-muted)", cursor: archiveBlocked ? "not-allowed" : "pointer", textAlign: "left", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))", opacity: archiveBlocked ? 0.55 : 1 }}><span>{t("sessionSidebar.archive")}</span><kbd style={{ float: "right", marginLeft: 16, color: "var(--text-dim)", fontFamily: "inherit" }}>A</kbd></button>
  </Tooltip>
-                  <button type="button" role="menuitem" className="sidebar-menu-item" onClick={(event) => { startRename(event); setActionMenuOpen(false); }} style={{ display: "block", width: "100%", padding: "6px 9px", border: "none", borderRadius: 6, background: "transparent", color: "var(--text-muted)", cursor: "pointer", textAlign: "left", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))" }}>{t("sessionSidebar.rename")}</button>
-                  <button type="button" role="menuitem" className="sidebar-menu-item" onClick={(event) => { event.stopPropagation(); setActionMenuOpen(false); void handleCopyTranscript(); }} disabled={copyingTranscript} style={{ display: "block", width: "100%", padding: "6px 9px", border: "none", borderRadius: 6, background: "transparent", color: "var(--text-muted)", cursor: copyingTranscript ? "default" : "pointer", textAlign: "left", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))", opacity: copyingTranscript ? 0.55 : 1 }}>{t("sessionSidebar.copyTranscript")}</button>
-                  <button type="button" role="menuitem" className="sidebar-menu-item" onClick={(event) => { event.stopPropagation(); setActionMenuOpen(false); setConfirmDelete(true); }} style={{ display: "block", width: "100%", padding: "6px 9px", border: "none", borderRadius: 6, background: "transparent", color: "var(--status-error)", cursor: "pointer", textAlign: "left", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))" }}>{t("sessionSidebar.delete")}</button>
+                  <button type="button" role="menuitem" data-menu-shortcut="r" aria-keyshortcuts="R" className="sidebar-menu-item" onClick={(event) => { startRename(event); setActionMenuOpen(false); }} style={{ display: "block", width: "100%", padding: "6px 9px", border: "none", borderRadius: 6, background: "transparent", color: "var(--text-muted)", cursor: "pointer", textAlign: "left", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))" }}><span>{t("sessionSidebar.rename")}</span><kbd style={{ float: "right", marginLeft: 16, color: "var(--text-dim)", fontFamily: "inherit" }}>R</kbd></button>
+                  <button type="button" role="menuitem" data-menu-shortcut="c" aria-keyshortcuts="C" className="sidebar-menu-item" onClick={(event) => { event.stopPropagation(); setActionMenuOpen(false); void handleCopyTranscript(); }} disabled={copyingTranscript} style={{ display: "block", width: "100%", padding: "6px 9px", border: "none", borderRadius: 6, background: "transparent", color: "var(--text-muted)", cursor: copyingTranscript ? "default" : "pointer", textAlign: "left", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))", opacity: copyingTranscript ? 0.55 : 1 }}><span>{t("sessionSidebar.copyTranscript")}</span><kbd style={{ float: "right", marginLeft: 16, color: "var(--text-dim)", fontFamily: "inherit" }}>C</kbd></button>
+                  <button type="button" role="menuitem" data-menu-shortcut="d" aria-keyshortcuts="D" className="sidebar-menu-item" onClick={(event) => { event.stopPropagation(); setActionMenuOpen(false); setConfirmDelete(true); }} style={{ display: "block", width: "100%", padding: "6px 9px", border: "none", borderRadius: 6, background: "transparent", color: "var(--status-error)", cursor: "pointer", textAlign: "left", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))" }}><span>{t("sessionSidebar.delete")}</span><kbd style={{ float: "right", marginLeft: 16, color: "var(--text-dim)", fontFamily: "inherit" }}>D</kbd></button>
                 </SidebarPortalMenu>
               </div>
             </div>

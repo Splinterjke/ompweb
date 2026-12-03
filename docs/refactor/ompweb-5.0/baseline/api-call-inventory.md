@@ -1,19 +1,19 @@
 # Direct client-API call inventory (W0 baseline)
 
-Generated: 2026-11-07T18:56:44.063Z · totals: 213 calls / 46 files · http 203 (read 101 / write 112) · sse 10
+Generated: 2026-12-03T11:41:50.455Z · totals: 218 calls / 47 files · http 208 (read 103 / write 115) · sse 10
 
 | domain | calls |
 |---|---|
-| sessions | 34 |
+| sessions | 35 |
 | agent | 18 |
-| web-settings | 12 |
+| web-settings | 16 |
 | pair | 9 |
 | omp-update | 9 |
 | projects | 9 |
 | files | 8 |
 | omp-settings | 7 |
 | dynamic | 7 |
-| skills | 7 |
+| skills | 6 |
 | mcp | 6 |
 | auth | 6 |
 | terminal | 6 |
@@ -28,14 +28,15 @@ Generated: 2026-11-07T18:56:44.063Z · totals: 213 calls / 46 files · http 203 
 | file-index | 3 |
 | model-roles | 3 |
 | models | 3 |
-| plugins | 3 |
 | worktrees | 3 |
 | usage | 3 |
 | app-update | 2 |
 | reveal | 2 |
 | usage-reset | 2 |
 | proxy | 2 |
+| plugins | 2 |
 | home | 2 |
+| hosts | 2 |
 | schedulers | 2 |
 | omp-version | 1 |
 | default-cwd | 1 |

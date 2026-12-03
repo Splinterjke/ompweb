@@ -23,9 +23,12 @@ export function useCopyFeedback(): { copied: boolean; copy: (text: string) => vo
     });
   }, []);
 
-  useEffect(() => () => {
-    mountedRef.current = false;
-    if (timerRef.current) clearTimeout(timerRef.current);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
   }, []);
 
   return { copied, copy };

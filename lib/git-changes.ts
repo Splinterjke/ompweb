@@ -18,7 +18,7 @@ import {
 } from "./git-status";
 import { readRefFile } from "./git-blob.ts";
 import { NotGitRepositoryError } from "./git-nonrepo";
-import { createChildProcessEnvironment } from "./project-command-env";
+import { createGitEnvironment } from "./project-command-env";
 
 const execFileAsync = promisify(execFile);
 // `git status --untracked-files=all` and `git diff HEAD --shortstat` on a
@@ -31,7 +31,7 @@ async function git(cwd: string, args: string[], maxBuffer = GIT_STATUS_MAX_BUFFE
   const pending = execFileAsync("git", ["-c", "safe.directory=*", "-C", cwd, ...args], {
     timeout: GIT_TIMEOUT_MS,
     maxBuffer,
-    env: createChildProcessEnvironment({ LC_ALL: "C" }),
+    env: createGitEnvironment({ LC_ALL: "C" }),
   });
   if (input !== undefined) {
     // git may exit before reading stdin (EPIPE); that failure surfaces through `pending`.
@@ -86,9 +86,12 @@ export async function checkoutGitBranch(cwd: string, branch: string): Promise<{ 
   return { branch: (await git(repositoryRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"])).trim() };
 }
 
+/** The worktree toplevel in `cwd`'s own spelling: Git's --show-toplevel can differ in separators, 8.3 names and symlinks.
+ * Null outside a worktree; a bare repository has a Git directory but no toplevel. */
 async function findRepositoryRoot(cwd: string): Promise<string | null> {
   try {
-    return (await git(cwd, ["rev-parse", "--show-toplevel"])).trim() || null;
+    const [insideWorkTree, cdup = ""] = (await git(cwd, ["rev-parse", "--is-inside-work-tree", "--show-cdup"])).split("\n");
+    return insideWorkTree === "true" ? path.resolve(cwd, cdup.trim()) : null;
   } catch {
     return null;
   }

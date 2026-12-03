@@ -8,6 +8,7 @@ import { attachUploads, forgetUploads, takeUploads, type OutboxUploadReceipt } f
 import { runOutboxCommand } from "@/lib/message-outbox";
 import { readClientMessageIds } from "@/lib/client-message-ids";
 import { reconcileOutboxHandoffs } from "@/lib/outbox-handoff";
+import type { MessageOrigin } from "@/lib/message-origin";
 
 // Commands that ride whatever child is alive and never spawn or replace one:
 // keystroke predictions, and the side-question reads/cancel omp-web sends in
@@ -69,7 +70,7 @@ function sendFences(): Map<string, Promise<void>> {
  * the browser socket. `owner`: the caller's web session (lib/web-auth.ts
  * `requestOwner`), whose uploads a prompt may attach. Never throws: failures
  * become `commandErrorResponse`. */
-export async function runAgentCommand(id: string, body: unknown, advisor: boolean, owner: string, trustedUploads?: OutboxUploadReceipt[]): Promise<Response> {
+export async function runAgentCommand(id: string, body: unknown, advisor: boolean, owner: string, trustedUploads?: OutboxUploadReceipt[], trustedOrigin?: MessageOrigin): Promise<Response> {
   let release = () => {}; // frees this command's send fence; idempotent
   try {
     const command = body as { type?: unknown; [key: string]: unknown } | null;
@@ -77,6 +78,9 @@ export async function runAgentCommand(id: string, body: unknown, advisor: boolea
       return Response.json({ error: "command type is required", code: "command_type_required" }, { status: 400 });
     }
     const type = command.type;
+    if (command.origin !== undefined) {
+      return Response.json({ error: "Message origin is server-owned.", code: "origin_not_allowed" }, { status: 400 });
+    }
     // Held messages: stored and answered here; the outbox's dispatcher sends them to omp (lib/message-outbox.ts).
     if (type === "outbox_add" || type === "outbox_remove" || type === "outbox_scope") return await runOutboxCommand(id, command, advisor, owner);
     // Optional spawn-time binding ({ modelOverride } rebinds an unrestorable
@@ -107,12 +111,13 @@ export async function runAgentCommand(id: string, body: unknown, advisor: boolea
     }
     if (prior) await prior;
     const send = async (session: AgentSessionWrapper) => {
-      if (!uploads) return session.send(command);
+      const options = trustedOrigin ? { origin: trustedOrigin } : undefined;
+      if (!uploads) return session.send(command, options);
       return session.withPendingCommand(async () => {
         let sending: Promise<unknown>;
         try {
           await attachUploads(uploads.ids, owner, session, command, uploads.receipts);
-          sending = session.send(command);
+          sending = session.send(command, options);
         } finally {
           release();
         }

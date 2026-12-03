@@ -26,10 +26,10 @@ export interface RpcTransport {
   readonly lost?: boolean;
   /** The daemon, rather than this web server, owns process-wide settings and stop timers. */
   readonly hostOwnedLifecycle?: boolean;
+  /** The child's hello advertised OMP >= 18.18.1 bash `excludeFromContext`; reported by the daemon's `open`, read by the adopted ready. */
+  readonly supportsBashExcludeFromContext?: boolean;
   /** The host stopped the child on purpose (lifecycle or a server's request): not a crash. */
   readonly stopReason?: string;
-  /** The child's ready advertised exclude-from-context (exact true only). Remote: as the host last reported it on open. */
-  readonly supportsBashExcludeFromContext?: boolean;
   setInterest?(on: boolean): void;
   setPreparing?(on: boolean, takeOver?: boolean): void;
   /** Acquire (rejects while another server edits) or release the host's history-edit lease. */

@@ -350,6 +350,23 @@
         "kind": "confirm",
         "title": "Run command?"
       }
+    },
+    {
+      "type": "ui_request",
+      "payload": {
+        "id": 12,
+        "expiresAt": 1780000000000,
+        "method": "confirm",
+        "args": ["Run command?", "The agent wants to run a command."]
+      }
+    },
+    {
+      "type": "ui_end",
+      "payload": { "id": 12 }
+    },
+    {
+      "type": "ui",
+      "payload": { "method": "notify", "message": "Done" }
     }
   ]
 }
