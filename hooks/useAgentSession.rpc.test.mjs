@@ -3310,6 +3310,64 @@ test("a run streamed as omp's delta updates renders exactly what its full update
   assert.deepEqual(deltas.toolArguments.input, { path: "note.txt" }, "and the arguments streamed so far");
 });
 
+// Raw delta pass-through (upstream e99dac06): a tab that joins mid-message
+// without the wrapper's whole-message replay (the replay was lost across a
+// transport gap) first sees a bare delta. It is held, and the state route's
+// `stream` snapshot re-bases the coalescer onto it.
+test("a delta without its base is completed from the live stream snapshot", async () => {
+  resetWorld();
+  primeSession("s1", [userMsg("u0", "q")]);
+  const { w, es } = await startRun("s1", "q");
+  world.agents.set("s1", {
+    running: true,
+    state: {
+      isStreaming: true,
+      stream: {
+        cursor: { streamId: "stream-s1", sequence: 1 },
+        streamingMessage: { role: "assistant", content: [{ type: "text", text: "Hello" }] },
+        streamingMessageId: "m1",
+      },
+    },
+  });
+  const getsBefore = callsTo("GET", "/api/agent/s1").length;
+  // The first frame this view sees for m1 is a delta: no base, so it is held
+  // and the coalescer asks for the snapshot.
+  await act(async () => {
+    es.emit({ type: "message_update", messageId: "m1", message: { role: "assistant" }, assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: " world" } });
+  });
+  assert.ok(callsTo("GET", "/api/agent/s1").length > getsBefore, "a delta without its base asks the state route for the live snapshot");
+  await settle(90);
+  assert.equal(
+    (w.latest.streamState.streamingMessage?.content ?? []).map((block) => block.text).join(""),
+    "Hello world",
+    "the snapshot re-bases the held delta instead of dropping it",
+  );
+});
+
+test("a stream snapshot of another wrapper generation cannot re-base held deltas", async () => {
+  resetWorld();
+  primeSession("s1", [userMsg("u0", "q")]);
+  const { w, es } = await startRun("s1", "q");
+  // A respawned wrapper numbers its stream from zero; answering the catch-up
+  // with that other generation's sequences must not splice text onto this one.
+  world.agents.set("s1", {
+    running: true,
+    state: {
+      isStreaming: true,
+      stream: {
+        cursor: { streamId: "a-different-stream", sequence: 1 },
+        streamingMessage: { role: "assistant", content: [{ type: "text", text: "Hello" }] },
+        streamingMessageId: "m1",
+      },
+    },
+  });
+  await act(async () => {
+    es.emit({ type: "message_update", messageId: "m1", message: { role: "assistant" }, assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: " world" } });
+  });
+  await settle(90);
+  assert.equal(w.latest.streamState.streamingMessage, null, "the held delta waits for a snapshot of its own stream");
+});
+
 test("the harness and the hook share the toast, i18n and draft-store instances", async () => {
   const hookMod = await import("./useAgentSession.ts");
   const { toast } = await import("@/components/ui/toast");

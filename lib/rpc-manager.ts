@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "crypto";
 import { clearBackendErrors, recordBackendError, recentBackendErrors } from "./backend-errors";
 import { validateAgentImages } from "./image-attachments";
 import { applyMessageDelta, isDeltaUpdate, withStreamedArguments } from "./message-delta";
+import { hasVisibleAssistantContent } from "./assistant-response";
 import { invalidateModelsCache } from "./models-cache";
 import { RpcCommandError, RpcCommandTimeoutError, RpcProcess, type RpcFrame } from "./omp/rpc-process";
 import type { RpcTransport } from "./omp/rpc-transport";
@@ -28,7 +29,6 @@ import { RESUME_PROMPT } from "./hosts/host-resume";
 import { clearChatActionRunState, dispatchChatEvent, type ChatEventPayload } from "./chat-event-actions-dispatcher";
 import { taskCompletedDiff } from "./todo-completion";
 import { normalizeTodoPhases } from "./todo-phases";
-import { createMessageUpdateCoalescer } from "./message-update-coalescer";
 import { samePath } from "./paths";
 import { isRecord } from "./type-guards";
 import type { MessageOrigin } from "./message-origin";
@@ -96,18 +96,6 @@ export interface SessionLiveSnapshot {
   toolEvents: SessionLiveToolEvent[];
   /** Positive run-scoped evidence survives message_end's delayed file write. */
   responseObserved?: boolean;
-}
-
-/** Tool calls and empty assistant envelopes are not a response. */
-function hasVisibleAssistantContent(value: unknown): boolean {
-  if (!isRecord(value) || value.role !== "assistant") return false;
-  if (!Array.isArray(value.content)) return typeof value.content === "string" && value.content.trim().length > 0;
-  return value.content.some((block) => {
-    if (!isRecord(block)) return false;
-    if (block.type === "text") return typeof block.text === "string" && block.text.trim().length > 0;
-    if (block.type === "image") return true;
-    return false;
-  });
 }
 
 type EventListener = (event: AgentEvent) => void;
@@ -2264,17 +2252,6 @@ export class AgentSessionWrapper {
     this.pendingHostUris.clear();
   }
 
-  /**
-   * Forward frames to subscribers through the same display-rate coalescer
-   * the browser uses, applied one hop earlier: omp emits message_update /
-   * tool_execution_update at network rate (30-100+/s) each carrying the
-   * FULL accumulated partial, so a long reply would otherwise push every
-   * intermediate snapshot over the SSE connection. Folding here sends the
-   * latest frame per display window (~20/s) and flushes the fold before
-   * any other frame, so the client-visible order is unchanged.
-   */
-  private readonly frameCoalescer = createMessageUpdateCoalescer((event) => this.dispatchToListeners(event));
-
   private emit(nativeEvent: AgentEvent): void {
     // Tool-result images go out (and into the replay snapshot) as media URLs:
     // big screenshots must never sit in the browser's chat state as base64.
@@ -2364,7 +2341,7 @@ export class AgentSessionWrapper {
         break;
     }
     event.web = { streamId: this.streamId, sequence: ++this.streamSequence };
-    this.frameCoalescer.push(event);
+    this.dispatchToListeners(event);
   }
 
   private dispatchToListeners(event: AgentEvent): void {
@@ -3067,6 +3044,14 @@ export class AgentSessionWrapper {
       todoPhases: normalizeTodoPhases(state.todoPhases) ?? [],
       extensionStatuses: Array.from(this.extensionStatuses, ([key, text]) => ({ key, text })),
       extensionWidgets: Array.from(this.extensionWidgets.values()),
+      // The browser coalescer re-bases held deltas on this (seed): the message
+      // omp is streaming and the cursor its `web` stamps reached exactly here.
+      // Tool partials stay off this path — every reconcile poll pays for it.
+      stream: {
+        cursor: { streamId: this.streamId, sequence: this.streamSequence },
+        streamingMessage: this.streamingMessage ? { ...withStreamedArguments(this.streamingMessage) } : null,
+        streamingMessageId: this.streamingMessageId,
+      },
     };
   }
 
@@ -3250,7 +3235,6 @@ export class AgentSessionWrapper {
       this.awaitingAgentStartDeadline = 0;
       this.continuationPending = false;
       this.bashRunning = false;
-      this.frameCoalescer.reset();
       this.streaming = false;
       this.compacting = false;
       this._interruptEndPending = false;
@@ -4055,7 +4039,6 @@ export class AgentSessionWrapper {
     this.clearLiveSnapshots();
     this.registeredHostUriSchemes = null;
     this.emit({ type: "session_destroyed" });
-    this.frameCoalescer.reset();
     if (this.idleTimer) clearTimeout(this.idleTimer);
     if (this.reapTimer) {
       clearTimeout(this.reapTimer);
@@ -4093,7 +4076,6 @@ export class AgentSessionWrapper {
     this.hostUriSchemes.clear();
     this.registeredHostUriSchemes = null;
     this.emit({ type: "session_destroyed" });
-    this.frameCoalescer.reset();
     notifyRunningChange();
     // Keep this registry entry discoverable until the underlying child has
     // stopped (a child behind a dropped link exits only when the link returns,

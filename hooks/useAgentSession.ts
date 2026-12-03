@@ -1248,14 +1248,55 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // on it erased the bubble and the running state until the spawn landed).
   const promptDispatchPendingRef = useRef(false);
   const lastShownExitRef = useRef<string | null>(null);
+  const streamCursorRef = useRef<{ streamId: string; sequence: number } | null>(null);
   const eventCoalescerRef = useRef<MessageUpdateCoalescer | null>(null);
   if (eventCoalescerRef.current === null) {
-    // No onMissingBase: the wrapper rebuilds omp's deltas before forwarding
-    // (lib/rpc-manager.ts emit), so a tab only ever sees whole messages and a
-    // delta without its base cannot arrive here.
-    eventCoalescerRef.current = createMessageUpdateCoalescer((event) => {
-      handleAgentEventRef.current?.(event as AgentEvent);
-    });
+    // The wrapper forwards omp's raw delta frames (lib/rpc-manager.ts emit);
+    // this coalescer folds them at display rate. A delta without its base
+    // (a backpressure merge that swallowed the base, a replay lost on
+    // reconnect) is held, and onMissingBase fetches the live stream snapshot
+    // (GET /api/agent/[id] `stream`) whose cursor says exactly what the
+    // snapshot holds; `seed` re-bases the held deltas onto it.
+    let catchUpInFlight = false;
+    const requestCatchUp = async (): Promise<void> => {
+      const sid = sessionIdRef.current;
+      if (!sid || !hookAliveRef.current || catchUpInFlight) return;
+      catchUpInFlight = true;
+      try {
+        const res = await fetch(`/api/agent/${encodeURIComponent(sid)}`);
+        if (!res.ok) return;
+        const payload = (await res.json()) as {
+          state?: { stream?: { cursor: { streamId: string; sequence: number }; streamingMessage: Partial<AgentMessage> | null; streamingMessageId: string | null } };
+        };
+        if (!hookAliveRef.current || sessionIdRef.current !== sid) return;
+        const stream = payload.state?.stream;
+        if (!stream) return;
+        // A respawned wrapper numbers its stream from zero: a snapshot of a
+        // different generation must not re-base held foreign sequences — the
+        // next delta re-triggers the catch-up against the live wrapper instead.
+        const seen = streamCursorRef.current;
+        if (seen && seen.streamId !== stream.cursor.streamId) return;
+        eventCoalescerRef.current?.seed(
+          stream.streamingMessageId,
+          stream.streamingMessage,
+          stream.cursor.sequence,
+          false,
+        );
+      } catch {
+        // Offline or a transient failure: the next held delta asks again.
+      } finally {
+        catchUpInFlight = false;
+      }
+    };
+    eventCoalescerRef.current = createMessageUpdateCoalescer(
+      (event) => {
+        handleAgentEventRef.current?.(event as AgentEvent);
+      },
+      undefined,
+      () => {
+        void requestCatchUp();
+      },
+    );
   }
   const eventCoalescer = eventCoalescerRef.current;
 
@@ -2291,6 +2332,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       },
       onEvent: (frame) => {
         if (!hookAliveRef.current || eventSourceRef.current !== subscription || sessionIdRef.current !== sid) return;
+        // The `web` cursor identifies the wrapper's stream generation: a
+        // catch-up seed may only re-base held deltas of the same one (a
+        // respawned wrapper renumbers its sequence from zero).
+        const web = frame.web as { streamId?: unknown; sequence?: unknown } | undefined;
+        if (web && typeof web.streamId === "string") {
+          streamCursorRef.current = { streamId: web.streamId, sequence: typeof web.sequence === "number" ? web.sequence : 0 };
+        }
         // Side-question frames never touch the transcript and useBtw batches
         // them itself; through the coalescer each would flush the pending
         // message_update and defeat display-rate coalescing of the main run.

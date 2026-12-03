@@ -1264,16 +1264,13 @@ wait for that commit:
   updates").
   `message_end` drops the pending `message_update` (the committed message
   supersedes it) but must NOT drop buffered tool updates.
-- The same fold runs SERVER-SIDE in `rpc-manager.ts` (`frameCoalescer`, the
-  shared `lib/message-update-coalescer.ts`): `emit` pushes every frame
-  through it, so subscribers — SSE and internal alike — receive at most one
-  `message_update` / `tool_execution_update` per display window (~20/s
-  instead of 100+). The wrapper folds omp's deltas into whole messages
-  before the fold (see "Streaming message updates (omp deltas)"), and the
-  shared coalescer dispatches the rebuilt whole — every subscriber, server
-  or browser, only ever sees whole messages, which is what makes the
-  latest-wins fold legal with delta mode on. Order is unchanged (any other
-  frame flushes the fold first); `restart` and `destroyAndWait` reset it.
+- The fold is the BROWSER's alone (upstream e99dac06): `emit` forwards every
+  frame raw at omp's rate and order after stamping
+  `web = { streamId, sequence }`, and the hook's coalescer dispatches the
+  whole message at display rate. Do not re-add a server-side fold: forwarding
+  folded wholes robs the browser of the delta base its catch-up re-bases on,
+  and every subscriber (SSE, browser link, internal taps) sees the same raw
+  stream the wrapper got.
 - Live entries are cleared on `agent_start`, terminal `agent_end`, prompt
   send/settlement failure — a tool must never leak into the next run.
 
@@ -1327,10 +1324,15 @@ end to end:
   cannot place, and nobody renders a guess. `message_end` stays authoritative
   (omp adds `intent` there; block kinds with no start event arrive only there).
 - The wrapper (`rpc-manager.ts`) keeps each open assistant message by
-  `messageId` and rebuilds it. Only `message_start` and a rebuilt delta set that
-  base: a full update drops it (its tool calls have no streamed JSON, and its
-  snapshot can be ahead of the next delta). `getStreamSnapshot()` (HTTP catch-up) carries it
-  with `streamingMessageId`, and `onEvent` replays it as one whole
+  `messageId` and rebuilds it (for the snapshot and the replay, not to
+  forward — subscribers get the raw delta). Only `message_start` and a rebuilt
+  delta set that base: a full update drops it (its tool calls have no streamed
+  JSON, and its snapshot can be ahead of the next delta). Every frame it emits
+  is stamped `web = { streamId, sequence }` (a per-wrapper monotonic cursor;
+  `resetStream` gives a respawned wrapper a fresh `streamId` numbered from 0).
+  `getStreamSnapshot()` / the `stream` field of
+  `GET /api/agent/[id]` carry that cursor with `streamingMessage` and
+  `streamingMessageId`, and `onEvent` replays the whole current message as one
   `message_update` to a tab that attaches mid-message, before any later delta.
 - No base (adopted child after a server restart, frames lost on the host link —
   `reconcileAfterGap` drops every base): the delta is not forwarded and the
@@ -1345,16 +1347,21 @@ end to end:
   dropped or reordered. Merged frames keep the latest frame's sequence and emit
   time and carry `web.first`, their first piece's sequence. Deltas of different
   blocks never merge past each other: that would break the sequence order.
-- Browser (`lib/message-update-coalescer.ts`): applies each delta on arrival and
-  dispatches the whole message at display rate, so `useAgentSession` only ever
-  sees whole messages. A delta with no base is held and triggers a catch-up; the
-  HTTP live snapshot (`seed`) re-bases the coalescer whenever it is applied, and
-  otherwise completes held deltas newer than it when it is not older than them.
-  At most 1000 deltas are held; past that they are dropped, and only a snapshot
-  that covers them takes the deltas held afterwards.
-  A snapshot at S already holds delta S, so catch-up drops that frame as stale
-  (`useAgentSession-sync.ts`); a merged frame with `web.first <= S < sequence`
-  is held for the next snapshot instead of applied. Streamed tool arguments are
+- Browser (`lib/message-update-coalescer.ts`, mounted by `useAgentSession`):
+  applies each delta on arrival and dispatches the whole message at display
+  rate, so the hook only ever sees whole messages. A delta with no base is
+  held and triggers a catch-up: `useAgentSession` fetches
+  `GET /api/agent/[sid]` and `seed`s the coalescer from its `stream` — the
+  snapshot's `cursor.sequence` says exactly which held deltas it already
+  holds (older ones drop, newer ones replay onto it). A snapshot whose
+  `cursor.streamId` differs from the stream the tab is watching is discarded
+  (a respawned wrapper renumbers from zero; the next delta asks again).
+  `lib/message-update-coalescer.test.mjs` pins the seed semantics.
+  A snapshot at S already holds delta S: catch-up drops held frames at or
+  below it as stale, and a merged frame that straddles S (`web.first <= S <
+  sequence`) is held for the next snapshot instead of applied. At most 1000
+  deltas are held; past that they are dropped, and only a snapshot that
+  covers them takes the deltas held afterwards. Streamed tool arguments are
   re-parsed for display only after 2 KB more JSON or 100 ms.
 
 ### Run-error and quota surfacing (upstream e02a935a / #335)

@@ -62,6 +62,17 @@ export const SSE_FRAME_CLASSES: Readonly<Record<string, EventClass>> = Object.fr
   ui_end: "reliable",
   ui: "coalesced",
   message_update: "coalesced",
+  // Turn/turn-failure lifecycle signals (upstream e02a935a): each arrives once
+  // with no later frame replacing its payload, and losing one silently drops
+  // a run-end or a surfaced error from the chat — reliable, never coalesced.
+  turn_end: "reliable",
+  error: "reliable",
+  agent_error: "reliable",
+  turn_error: "reliable",
+  model_error: "reliable",
+  server_error: "reliable",
+  internal_error: "reliable",
+  rpc_frame_error: "reliable",
 });
 
 export interface NormalizeOptions {

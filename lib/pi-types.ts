@@ -163,6 +163,16 @@ export interface WebSessionState {
   tokensPerSecond?: number | null;
   /** Parsed public diagnostics DTO; absent means unsupported or malformed. */
   skillDiagnostics?: SkillDiagnosticsSnapshot;
+  /** Live-stream snapshot at the moment this state was built (the wrapper's
+   *  `getStreamSnapshot`): the message omp is streaming and the cursor its
+   *  deltas carry in `web`. The browser's message coalescer re-bases held
+   *  deltas on it (`seed`) after a gap, so a raw delta that lost its base is
+   *  completed instead of dropped. Absent on a wrapper-less answer. */
+  stream?: {
+    cursor: { streamId: string; sequence: number };
+    streamingMessage: Partial<AgentMessage> | null;
+    streamingMessageId: string | null;
+  };
   todoPhases: TodoPhase[];
   extensionStatuses: Array<{ key: string; text: string }>;
   extensionWidgets: Array<{ key: string; lines: string[]; placement: "aboveEditor" | "belowEditor" }>;
