@@ -71,7 +71,7 @@ function Fail([string] $m) { Log "FATAL: $m"; exit 1 }
 function Get-Supervisors {
     @(Get-CimInstance Win32_Process | Where-Object {
         $_.Name -eq 'powershell.exe' -and $_.ProcessId -ne $PID -and
-        $_.CommandLine -match 'ompweb\.ps1\s+supervise' })
+        $_.CommandLine -match 'ompweb\.ps1"?\s+supervise' })
 }
 function Get-Supervisor([string] $role) { @(Get-Supervisors | Where-Object { $_.CommandLine -match ('\s' + $role + '\s*$') }) }
 
@@ -98,7 +98,7 @@ function Get-Instance {
     foreach ($p in Get-CimInstance Win32_Process) {
         if (-not $p.CommandLine) { continue }
         if ($p.ProcessId -eq $PID -or $targets.ProcessId -contains $p.ProcessId) { continue }
-        if ($p.CommandLine -match 'ompweb\.ps1\s+supervise') { continue }
+        if ($p.CommandLine -match 'ompweb\.ps1"?\s+supervise') { continue }
         if ($p.CommandLine -match '\bhost\b' -and -not $All) { continue }
         if ($p.Name -ne 'ompweb.exe' -and $p.CommandLine -notmatch 'omp-web\.js|server[\\/]main\.ts') { continue }
         $related = $targets | Where-Object { $_.ParentProcessId -eq $p.ProcessId -or $p.ParentProcessId -eq $_.ParentProcessId }
@@ -159,9 +159,18 @@ function Stop-Supervisor([string] $role) {
     return $true
 }
 
+# The machine's host daemon processes, in either launch form: the `omp-web.js host` wrapper
+# (what the host supervisor keeps running) and the direct `bin\omp-web-host.js` (what the
+# web server's ensureLocalHostDaemon starts). Detection must see both or the scripts fight
+# the running daemon by starting a second one that loses the control-endpoint race.
+function Get-HostDaemon {
+    @(Get-CimInstance Win32_Process | Where-Object {
+        $_.CommandLine -match 'omp-web\.js\s+host|omp-web-host\.js' -and $_.Name -in @('node.exe', 'bun.exe', 'ompweb.exe') })
+}
+
 function Stop-Host {
     if (Stop-Supervisor 'host') { return }
-    foreach ($p in @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'omp-web\.js host' })) {
+    foreach ($p in @(Get-HostDaemon)) {
         Stop-Tree $p.ProcessId ('[' + $p.Name + '] ' + $p.CommandLine)
     }
 }
@@ -177,7 +186,7 @@ function Get-ServedAsset {
 
 # Which processes a supervisor is currently keeping alive, as pid:name pairs.
 function Get-Supervised([string] $role) {
-    $pattern = if ($role -eq 'host') { 'omp-web\.js host' } else { '-p\s*"?' + $Port + '\b' }
+    $pattern = if ($role -eq 'host') { 'omp-web\.js\s+host|omp-web-host\.js' } else { '-p\s*"?' + $Port + '\b' }
     $kids = @(Get-CimInstance Win32_Process | Where-Object {
         $_.CommandLine -match $pattern -and $_.Name -in @('node.exe', 'bun.exe', 'ompweb.exe') })
     if (-not $kids) { return 'no process yet' }
@@ -216,7 +225,7 @@ function Start-SupervisorDetached([string] $role) {
 # two daemons would run competing children on one agent dir.
 function Ensure-Supervisor([string] $role) {
     if (@(Get-Supervisor $role).Count -gt 0) { return $true }
-    if ($role -eq 'host' -and @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'omp-web\.js host' })) {
+    if ($role -eq 'host' -and @(Get-HostDaemon).Count -gt 0) {
         Log 'start: a host daemon is running without a supervisor -- left alone (never run two daemons)'
         return $false
     }
@@ -254,6 +263,7 @@ function Restart-Instance {
 function Start-Stack {
     foreach ($role in @('server', 'host')) {
         if (@(Get-Supervisor $role).Count -gt 0) { Log ('start: ' + $role + ' supervisor already running -- left alone') }
+        elseif ($role -eq 'host' -and @(Get-HostDaemon).Count -gt 0) { Log 'start: a host daemon is running without a supervisor -- left alone (never run two daemons)' }
         else { Start-Supervisor $role }
     }
     Log ('start: instance on http://127.0.0.1:' + $Port)
@@ -308,6 +318,8 @@ function Show-Status {
         $sup = @(Get-Supervisor $role)
         if ($sup) {
             Log ('  ' + $role + ': supervisor pid ' + (($sup | ForEach-Object { $_.ProcessId }) -join ',') + ' -> ' + (Get-Supervised $role))
+        } elseif ($role -eq 'host' -and @(Get-HostDaemon).Count -gt 0) {
+            Log ('  host: daemon pid ' + ((Get-HostDaemon | ForEach-Object { $_.ProcessId }) -join ',') + ' running without a supervisor (the web server started it at its boot; it is not relaunched if it dies)')
         } else {
             Log ('  ' + $role + ': not running')
         }
