@@ -1,82 +1,38 @@
-import { checkOmpUpdate, runOmpUpdateNow, runOmpUpdateStream } from "@/lib/omp/updates";
 import { pidOnPort, terminateInstanceProcess, waitForPortRelease } from "@/lib/instance-stop";
-import { invalidateOmpCliCache } from "@/lib/omp/omp-cli";
 import { clearRpcFailures, restartAllRpcSessions } from "@/lib/rpc-manager";
-import { isUpdateDisabled } from "@/lib/update-policy";
+import { isApiRequestOriginAllowed, shouldCheckApiRequestOrigin } from "@/lib/request-security";
+import { parseJsonWithinLimit, RequestBodyTooLargeError } from "@/lib/bounded-form-data";
 
-
-export async function POST(request: Request, { disableIdleTimeout }: { disableIdleTimeout: () => void }) {
+/** Restarts every running omp session, plus the fork's instance maintenance.
+ * omp itself updates with ompweb: the release ships the pinned runner, so this
+ * route no longer installs omp — a server-side update could only overwrite the
+ * runner every session spawns. Per-host software stays Settings → Hosts.
+ * `repair` (clear the backend error ring, never touch a session) and
+ * `stop-instance` (stop an extra local listener holding a session directory)
+ * serve the diagnostics panel; neither runs an installer. */
+export async function POST(request: Request) {
+  if (shouldCheckApiRequestOrigin(request) && !isApiRequestOriginAllowed(request)) {
+    return Response.json({ error: "Cross-origin API requests are not allowed", code: "cross_origin_forbidden" }, { status: 403 });
+  }
+  if (request.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() !== "application/json") {
+    return Response.json({ error: "Content-Type must be application/json", code: "unsupported_media_type" }, { status: 415 });
+  }
   try {
-    const body = await request.json() as { action?: unknown; stream?: unknown; port?: unknown };
-    if (body.action === "check") return Response.json(await checkOmpUpdate());
-    if (body.action === "update" && isUpdateDisabled()) {
-      return Response.json(
-        { error: "Updates are disabled (OMP_WEB_DISABLE_AUTOUPDATE)", code: "updates_disabled" },
-        { status: 403 },
-      );
-    }
-    if (body.action === "update") {
-      if (body.stream === true) {
-        // The handler returns while the update still runs: Bun's idle timeout
-        // would cut the stream through silent npm stretches.
-        disableIdleTimeout();
-        const stream = new ReadableStream<string>({
-          async start(controller) {
-            const done = () => { try { controller.close(); } catch { /* already closed */ } };
-            const fail = (error: unknown) => {
-              const message = error instanceof Error ? error.message : String(error);
-              try { controller.enqueue(JSON.stringify({ type: "error", message }) + "\n"); } catch { /* closed */ }
-              done();
-            };
-            try {
-              const result = await runOmpUpdateStream([], (line) => {
-                try { controller.enqueue(JSON.stringify({ type: "out", text: line }) + "\n"); } catch { /* closed */ }
-              });
-              await restartAllRpcSessions();
-              invalidateOmpCliCache();
-              // Terminate the stream with a done frame: the client's reader loop
-              // exits on stream close, which is what releases the "Updating"
-              // button (setUpdatingOmp(false) in the finally block). Without a
-              // close the stream stays open and the button spins forever.
-              try { controller.enqueue(JSON.stringify({ type: "done", exitCode: result.exitCode }) + "\n"); } catch { /* closed */ }
-              done();
-            } catch (error) {
-              fail(error);
-            }
-          },
-        });
-        return new Response(stream, {
-          headers: {
-            "Content-Type": "application/x-ndjson; charset=utf-8",
-            "Cache-Control": "no-cache, no-transform",
-          },
-        });
-      }
-      const output = await runOmpUpdateNow();
-      const sessionsRestarted = await restartAllRpcSessions();
-      invalidateOmpCliCache();
-      return Response.json({ success: true, output: output.slice(-2000), sessionsRestarted });
+    const body = await parseJsonWithinLimit<Record<string, unknown> | null>(request, 4_096);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return Response.json({ error: "Request body must be valid JSON", code: "invalid_json" }, { status: 400 });
     }
     if (body.action === "restart") {
       const stoppedInstances = await stopOtherOmpWebInstances();
       const sessionsRestarted = await restartAllRpcSessions();
       clearRpcFailures();
-      return Response.json({
-        success: true,
-        sessionsRestarted,
-        stoppedInstances,
-        reconnectRequired: true,
-      });
+      return Response.json({ success: true, sessionsRestarted, stoppedInstances, reconnectRequired: true });
     }
     if (body.action === "repair") {
-      // 无损恢复动作（供自动静默修复与诊断面板「修复」按钮使用）：只清错误
-      // 环，绝不重启用户 RPC 会话或 stop 其他实例，因此不会打断正在进行的
-      // 对话。
+      // Lossless repair for the auto-fix and the panel's Repair button: only the
+      // error ring is cleared, so an in-flight conversation is never interrupted.
       clearRpcFailures();
-      return Response.json({
-        success: true,
-        reconnectRequired: false,
-      });
+      return Response.json({ success: true, reconnectRequired: false });
     }
     if (body.action === "stop-instance") {
       // Close stale local ompweb instances (leftover dev servers / old app)
@@ -123,10 +79,12 @@ export async function POST(request: Request, { disableIdleTimeout }: { disableId
       return Response.json({ success: true, stopped: true, pid });
     }
     return Response.json(
-      { error: "action must be check, restart or stop-instance", code: "invalid_action" },
+      { error: "action must be restart, repair or stop-instance", code: "invalid_action" },
       { status: 400 },
     );
   } catch (error) {
+    if (error instanceof RequestBodyTooLargeError) return Response.json({ error: error.message, code: "body_too_large" }, { status: 413 });
+    if (error instanceof SyntaxError) return Response.json({ error: "Request body must be valid JSON", code: "invalid_json" }, { status: 400 });
     return Response.json({ error: error instanceof Error ? error.message : String(error) }, { status: 500 });
   }
 }
