@@ -15,8 +15,6 @@
   "agentSession.noSessionToCompact": "沒有可壓縮的進行中對話",
   "agentSession.noSessionToName": "沒有可命名的進行中對話",
   "agentSession.noSessionToReload": "沒有可重新載入的進行中對話",
-  "agentSession.openInBrowser": "在瀏覽器中開啟：{url}",
-  "agentSession.unsafeUrlBlocked": "已封鎖不安全網址 {url}",
   "agentSession.reloadedResources": "已重新載入對話資源",
   "agentSession.reconnected": "Session reconnected.",
   "agentSession.reconnectFailed": "Session reconnect failed: {detail}",

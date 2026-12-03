@@ -307,11 +307,6 @@ function toThinkingModelMeta(model: { provider?: string; id?: string; name?: str
   return { provider: model.provider, modelId: model.id, name: model.name, reasoning: model.reasoning, thinking: model.thinking };
 }
 
-// omp's rpc-ui frames add open_url (OAuth) and cancel on top of lib/types' dialog union.
-type IncomingExtensionUiRequest =
-  | UiDialogRequest
-  | { type: "extension_ui_request"; id: string; method: "open_url"; url: string; launchUrl?: string; instructions?: string }
-  | { type: "extension_ui_request"; id: string; method: "cancel"; targetId: string };
 export type NoticeType = "info" | "success" | "warning" | "error";
 
 export type NoticeItem = {
@@ -2769,52 +2764,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, [addNotice, opts.chatInputRef]);
 
-  // Legacy omp builds emit one `extension_ui_request` frame per presentation call and
-  // the fork's OAuth `open_url` / cross-tab `cancel` additions on top; route every
-  // shape onto the frame/dialog handlers the new `ui` / `ui_request` / `ui_end`
-  // protocol uses, so both wire generations drive the same views.
-  const handleExtensionUiRequest = useCallback((request: IncomingExtensionUiRequest) => {
-    switch (request.method) {
-      case "select":
-      case "confirm":
-      case "input":
-      case "editor":
-      case "askDialog":
-      case "formDialog":
-      case "approve":
-        openExtensionDialog(request as UiDialogRequest);
-        break;
-      case "cancel":
-        endExtensionDialog(request.targetId);
-        break;
-      case "open_url": {
-        // OAuth and similar flows: try to open a tab (often blocked outside a
-        // user gesture), and always surface the URL as a notice fallback.
-        // Reject unsafe schemes (javascript:/data:/file:/protocol-relative).
-        const url = request.launchUrl ?? request.url;
-        const safeUrl = isSafeOpenUrl(url) ? url : "";
-        if (safeUrl) {
-          try {
-            window.open(safeUrl, "_blank", "noopener,noreferrer");
-          } catch {
-            // Pop-up blocked — the notice below still carries the URL.
-          }
-        }
-        addNotice({
-          id: request.id,
-          type: "info",
-          message: safeUrl
-            ? (request.instructions ? `${request.instructions}\n${safeUrl}` : translate("agentSession.openInBrowser", { url: safeUrl }))
-            : translate("agentSession.unsafeUrlBlocked"),
-        });
-        break;
-      }
-      default:
-        handleExtensionUiFrame(request as unknown as UiPresentationFrame);
-        break;
-    }
-  }, [addNotice, openExtensionDialog, endExtensionDialog, handleExtensionUiFrame]);
-
+  // Legacy omp builds emitted one `extension_ui_request` frame per presentation
+  // call; the runner speaks `ui_request`/`ui_end`/`ui`, handled below.
   const finishPromptWithoutStream = useCallback(async (sid: string | null = sessionIdRef.current, runId?: number, reloadSession = true) => {
     // Bail out before loadSession too: a stale finish for a previous run
     // must not overwrite the messages of the run currently streaming.
@@ -3770,11 +3721,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         }
         break;
       }
-      // Legacy single-frame wire (older omp builds): one extension_ui_request
-      // per presentation call, routed onto the frame/dialog handlers below.
-      case "extension_ui_request":
-        handleExtensionUiRequest(event as unknown as IncomingExtensionUiRequest);
-        break;
       case "ui_request":
         openExtensionDialog(event as unknown as UiDialogRequest);
         break;
@@ -3785,7 +3731,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         handleExtensionUiFrame(event as unknown as UiPresentationFrame);
         break;
     }
-  }, [addNotice, applyGoal, applySkillDiagnosticsSnapshot, beginAuthoritativeModelSync, clearLiveToolResults, connectEvents, endExtensionDialog, finishPromptWithoutStream, handleExtensionUiFrame, handleExtensionUiRequest, handleHostToolCall, handleHostUriRequest, loadSession, reloadActiveSessionHistory, mergeSubagents, onAgentEnd, openExtensionDialog, reconcileAgentState, refreshGoal, refreshLiveModelState, resetSubagentActivityState, applyAuthoritativeModel, setLiveToolResult, setCompacting, updateQueuedMessages, applyQueueStateSnapshot]);
+  }, [addNotice, applyGoal, applySkillDiagnosticsSnapshot, beginAuthoritativeModelSync, clearLiveToolResults, connectEvents, endExtensionDialog, finishPromptWithoutStream, handleExtensionUiFrame, handleHostToolCall, handleHostUriRequest, loadSession, reloadActiveSessionHistory, mergeSubagents, onAgentEnd, openExtensionDialog, reconcileAgentState, refreshGoal, refreshLiveModelState, resetSubagentActivityState, applyAuthoritativeModel, setLiveToolResult, setCompacting, updateQueuedMessages, applyQueueStateSnapshot]);
   handleAgentEventRef.current = handleAgentEvent;
 
 

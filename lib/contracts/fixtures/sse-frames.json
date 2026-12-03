@@ -344,14 +344,6 @@
       }
     },
     {
-      "type": "extension_ui_request",
-      "payload": {
-        "requestId": "ui_1",
-        "kind": "confirm",
-        "title": "Run command?"
-      }
-    },
-    {
       "type": "ui_request",
       "payload": {
         "id": 12,

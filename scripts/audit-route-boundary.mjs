@@ -27,7 +27,7 @@ const ROUTE_AUTHORITY_MARKERS = [
 const ROUTE_ALLOWLIST = [
   {
     file: "app/api/auth/login/[provider]/route.ts",
-    reasons: ["auth login is an interactive stream (extension_ui_request two-way UI); it runs through the shared utility omp, the one deliberate direct-spawn exception (lib/omp/rpc-utility.ts)"],
+    reasons: ["auth login is an interactive stream (login_open_url + login_input_request two-way UI); it runs through the shared utility omp, the one deliberate direct-spawn exception (lib/omp/rpc-utility.ts)"],
   },
 ];
 

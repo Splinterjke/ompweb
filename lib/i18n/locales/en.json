@@ -15,8 +15,6 @@
   "agentSession.noSessionToCompact": "No active session to compact",
   "agentSession.noSessionToName": "No active session to name",
   "agentSession.noSessionToReload": "No active session to reload",
-  "agentSession.openInBrowser": "Open in your browser: {url}",
-  "agentSession.unsafeUrlBlocked": "Blocked an unsafe URL {url}",
   "agentSession.reloadedResources": "Reloaded session resources",
   "agentSession.reconnected": "Session reconnected.",
   "agentSession.reconnectFailed": "Session reconnect failed: {detail}",

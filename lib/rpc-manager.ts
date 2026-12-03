@@ -253,11 +253,6 @@ export class WebRpcError extends Error {
   }
 }
 
-/** Extension dialogs that wait on the user and stay pending until answered.
- *  omp-web answers auto-approved ones before they are emitted; Mirrors the
- *  method list of the child's `extension_ui_request` protocol. */
-const BLOCKING_UI_METHODS = new Set(["select", "confirm", "input", "editor", "ask", "open_url"]);
-
 /** Reads `.goal.status` from a goal_updated frame or a `goal` command reply,
  *  runtime-narrowing the wire shape (external data). */
 function readGoalStatus(source: unknown): string | null {
@@ -265,16 +260,6 @@ function readGoalStatus(source: unknown): string | null {
   const goal = source.goal;
   if (!goal || typeof goal !== "object" || !("status" in goal)) return null;
   return typeof goal.status === "string" ? goal.status : null;
-}
-
-/** Shape check for an ask-dialog `answers` payload; omp validates the content. */
-function isAskAnswers(value: unknown): boolean {
-  return Array.isArray(value) && value.every((answer: unknown) =>
-    isRecord(answer)
-    && typeof answer.id === "string"
-    && Array.isArray(answer.selectedOptions)
-    && answer.selectedOptions.every((option: unknown) => typeof option === "string")
-    && (answer.customInput === undefined || typeof answer.customInput === "string"));
 }
 
 // Commands forwarded to omp verbatim (request shape already matches rpc-types).
@@ -338,7 +323,6 @@ const IMAGE_BEARING_COMMANDS = new Set(["prompt", "steer", "follow_up", "abort_a
 const UNSUPPORTED_COMMANDS: Record<string, string> = {
   navigate_tree: "Branch navigation is not supported over the omp RPC protocol",
   clear_queue: "Recalling queued messages is not supported over the omp RPC protocol",
-  extension_ui_input: "Extension custom UI is not supported over the omp RPC protocol",
   get_tools: "Per-session tool listing is not supported over the omp RPC protocol",
   set_tools: "Changing tools on a running session is not supported over the omp RPC protocol; tool presets apply to new sessions",
 };
@@ -1555,16 +1539,7 @@ export class AgentSessionWrapper {
       sessionId: this._sessionId,
       sessionName: this._sessionName || this.cwd.split(/[\\/]/).filter(Boolean).pop() || null,
     };
-    // The merged notification detector reads runner `ui_request` frames; this
-    // child speaks `extension_ui_request`. Only blocking dialogs wait on the
-    // user (omp-web answers auto-approved ones before they are emitted), so
-    // non-blocking presentation frames keep their ignored type.
-    const frameForDetector = frame.type === "extension_ui_request"
-      ? typeof frame.method === "string" && BLOCKING_UI_METHODS.has(frame.method)
-        ? { ...frame, type: "ui_request", args: [frame.questions ?? frame.title ?? frame.message ?? frame.instructions ?? ""] }
-        : frame
-      : frame;
-    const notifications = this.detectNotification(frameForDetector, session);
+    const notifications = this.detectNotification(frame, session);
     if (this.hostOwnedLifecycle && !isNotifier(this.host.id)) return;
     for (const notification of notifications) {
       publishNotification(this.movedFromIds.length ? { ...notification, aliases: this.movedFromIds } : notification);
@@ -1942,13 +1917,6 @@ export class AgentSessionWrapper {
         }
         break;
       }
-      case "extension_ui_request": {
-        if (this.trackExtensionUiRequest(event)) {
-          notifyRunningChange();
-          return;
-        }
-        break;
-      }
       case "ui_request":
         if (this.trackUiRequest(event)) {
           notifyRunningChange();
@@ -2134,57 +2102,6 @@ export class AgentSessionWrapper {
     if (signal?.aborted) abort();
     else this.handleFrame({ type: "ui_request", id, method: "confirm", args: [title, ""], ...(payload ? { serverPayload: payload } : {}) });
     return promise;
-  }
-
-  private trackExtensionUiRequest(event: AgentEvent): boolean {
-    const method = event.method as string;
-    const id = event.id as string;
-    if (method === "cancel") {
-      this.forgetPendingUiRequest(event.targetId as string);
-      return false;
-    }
-    // Only the “Allow tool: <name>” confirmation is covered. Other extension
-    // prompts, including login/editor confirmations, remain interactive.
-    if (method === "confirm" && typeof event.title === "string" && /^allow tool\s*:/i.test(event.title) && this.host.autoApproveExtension()) {
-      this.forgetPendingUiRequest(id);
-      this.proc.sendFrame({ type: "extension_ui_response", id, confirmed: true });
-      return true;
-    }
-    // Blocking dialogs stay pending until the client answers (replayed to
-    // newly-attached SSE listeners so dialogs survive reconnects).
-    if (BLOCKING_UI_METHODS.has(method)) {
-      this.forgetPendingUiRequest(id);
-      const timeout = typeof event.timeout === "number" ? event.timeout : undefined;
-      if (timeout && timeout > 0) {
-        event.expiresAt = Date.now() + timeout;
-        const timer = setTimeout(() => this.forgetPendingUiRequest(id), timeout);
-        timer.unref?.();
-        this.uiExpiryTimers.set(id, timer);
-      }
-      this.pendingUiRequests.set(id, event);
-      return false;
-    }
-    if (method === "setStatus") {
-      const key = event.statusKey as string;
-      const text = event.statusText as string | undefined;
-      if (text === undefined) this.extensionStatuses.delete(key);
-      else this.extensionStatuses.set(key, text);
-      return false;
-    }
-    if (method === "setWidget") {
-      const key = event.widgetKey as string;
-      const lines = event.widgetLines as string[] | undefined;
-      if (lines === undefined) {
-        this.extensionWidgets.delete(key);
-      } else {
-        this.extensionWidgets.set(key, {
-          key,
-          lines,
-          placement: (event.widgetPlacement as "aboveEditor" | "belowEditor" | undefined) ?? "aboveEditor",
-        });
-      }
-    }
-    return false;
   }
 
   /** Records a runner dialog as pending; true when it was answered here (auto-approve) and must not reach the browser. */
@@ -3894,35 +3811,14 @@ export class AgentSessionWrapper {
         return { success: true };
       }
 
-      case "extension_ui_response": {
-        const { id, ...rest } = command as { id: string; [key: string]: unknown };
-        const pendingAsk = this.pendingUiRequests.get(id)?.method === "ask";
-        // A pending ask accepts only its answers or a cancel; anything else would
-        // drop it from reconnect replay while omp rejects the payload.
-        if (("answers" in rest || pendingAsk) && !isAskAnswers(rest.answers) && !(pendingAsk && rest.cancelled === true)) {
-          throw new WebRpcError("Invalid ask dialog answers", "invalid_ask_answers");
-        }
-        const wasPending = this.pendingUiRequests.has(id);
-        this.forgetPendingUiRequest(id);
-        const serverRequest = this.serverUiRequests.get(id);
-        if (serverRequest) {
-          this.serverUiRequests.delete(id);
-          serverRequest(rest.confirmed === true);
-        } else {
-          this.proc.sendFrame({ type: "extension_ui_response", id, ...rest });
-        }
-        // omp sends no cancel for an answered dialog; other tabs on this
-        // session would keep showing it, so settle it for them here.
-        if (wasPending) this.emit({ type: "extension_ui_request", id: `cancel:${id}`, method: "cancel", targetId: id });
-        return null;
-      }
-
-      // The runner numbers its dialogs and ignores any other id; only ompweb's own confirms keep string ids.
       case "ui_response": {
         const { id, value } = command;
         if (typeof id !== "number" && typeof id !== "string") throw new WebRpcError("Invalid dialog id", "invalid_ui_response");
         const key = String(id);
         const serverRequest = this.serverUiRequests.get(key);
+        // The runner numbers its dialogs and ignores any other id; only ompweb's own confirms keep string ids.
+        const runnerId = serverRequest ? undefined : /^\d+$/.test(key) ? Number(key) : NaN;
+        if (runnerId !== undefined && !Number.isSafeInteger(runnerId)) throw new WebRpcError("Invalid dialog id", "invalid_ui_response");
         const method = this.pendingUiRequests.get(key)?.method;
         // A malformed answer would drop the dialog from reconnect replay while omp rejects it.
         if (value !== undefined && (method === "askDialog" || method === "formDialog") && !isRecord(value)) {
@@ -3936,33 +3832,12 @@ export class AgentSessionWrapper {
         if (serverRequest) {
           this.serverUiRequests.delete(key);
           serverRequest(value === true);
-        } else if (typeof method === "string" && BLOCKING_UI_METHODS.has(method)) {
-          // A legacy `extension_ui_request` dialog: the child waits for the
-          // extension frame shape, not the runner's single `value`.
-          const answer: Record<string, unknown> = method === "confirm" ? { confirmed: value === true }
-            : method === "select" ? { value }
-            : method === "ask" ? (isRecord(value) && Array.isArray(value.results)
-              ? { answers: (value.results as Record<string, unknown>[]).map((result) => ({
-                id: result.id,
-                selectedOptions: Array.isArray(result.selectedOptions) ? result.selectedOptions : [],
-                ...(typeof result.customInput === "string" ? { customInput: result.customInput } : {}),
-              })) }
-              : { cancelled: true })
-            : method === "open_url" ? { cancelled: value !== true }
-              : { text: value }; // input, editor
-          this.proc.sendFrame({ type: "extension_ui_response", id, ...answer });
         } else {
-          const runnerId = /^\d+$/.test(key) ? Number(key) : NaN;
-          if (!Number.isSafeInteger(runnerId)) throw new WebRpcError("Invalid dialog id", "invalid_ui_response");
           this.proc.sendFrame({ type: "ui_response", id: runnerId, value });
         }
         // omp sends no ui_end for a dialog the host answered; other tabs on this
-        // session would keep showing it, so settle it for them here — in both
-        // wire shapes, since either generation may watch this session.
-        if (wasPending) {
-          this.emit({ type: "extension_ui_request", id: `cancel:${id}`, method: "cancel", targetId: id });
-          this.emit({ type: "ui_end", id });
-        }
+        // session would keep showing it, so settle it for them here.
+        if (wasPending) this.emit({ type: "ui_end", id });
         return null;
       }
 
@@ -4432,7 +4307,7 @@ export function tapSessionFrames(tap: (wrapper: AgentSessionWrapper, event: Agen
   return () => { taps.delete(tap); };
 }
 
-const isAskRequest = (event: UnsequencedAgentEvent | undefined): boolean => event?.method === "ask" || event?.method === "askDialog" || event?.method === "formDialog";
+const isAskRequest = (event: UnsequencedAgentEvent | undefined): boolean => event?.method === "askDialog" || event?.method === "formDialog";
 
 /** A session's last open ask closed (answered, cancelled, expired or its child gone): the outbox's held steers may go. */
 export function onAskClosed(listener: (sessionId: string) => void): () => void {

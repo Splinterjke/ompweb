@@ -55,10 +55,9 @@ export const SSE_FRAME_CLASSES: Readonly<Record<string, EventClass>> = Object.fr
   host_uri_request: "reliable",
   subagent_progress: "coalesced",
   subagent_event: "coalesced",
-  extension_ui_request: "reliable",
-  // The dual UI protocol: `ui_request` opens a dialog (the extension frame's
-  // peer), `ui_end` closes it, `ui` streams a presentation's content — the
-  // latest frame per id wins, so presentation deltas coalesce.
+  // The dialog protocol: `ui_request` opens a dialog, `ui_end` closes it, `ui`
+  // streams a presentation's content — the latest frame per id wins, so
+  // presentation deltas coalesce.
   ui_request: "reliable",
   ui_end: "reliable",
   ui: "coalesced",
