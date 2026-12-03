@@ -47,6 +47,15 @@ import { validateOutgoingPrompt } from "@/lib/image-attachments";
 import { createActiveGoal, parseActiveGoal, type ActiveGoal, type ActivePlan } from "@/lib/web-mode-state";
 import type { HostToolDefinition, HostUriSchemeDefinition, QueuedMessages, RpcAvailableSlashCommand, SessionStatsInfo, SlowModeScope, TodoPhase, UsageLimitState } from "@/lib/pi-types";
 import { isRecord } from "@/lib/type-guards";
+import { hasVisibleAssistantContent } from "@/lib/assistant-response";
+import {
+  createNoticeId,
+  noticeReducer,
+  NOTICE_ERROR_VISIBLE_MS,
+  NOTICE_EXIT_ANIMATION_MS,
+  NOTICE_VISIBLE_MS,
+} from "./useAgentSession-notices";
+import type { NoticeType } from "./useAgentSession-notices";
 import { reconcileOutbox } from "@/lib/event-stream";
 import { parseSkillDiagnosticsSnapshot, type SkillDiagnosticsSnapshot } from "@/lib/skill-diagnostics";
 
@@ -272,21 +281,6 @@ function normalizeThinkingLevel(level: string | undefined): ThinkingLevelOption 
   return level as ThinkingLevelOption;
 }
 
-function parseErrorStatus(message: string): number | undefined {
-  const match = message.match(/\b(?:HTTP\s*)?([45]\d{2})\b/i);
-  return match ? Number(match[1]) : undefined;
-}
-
-function createAssistantErrorMessage(message: string, fields: { status?: number | string; code?: string } = {}): AssistantMessage {
-  const status = fields.status ?? parseErrorStatus(message);
-  return {
-    role: "assistant", content: [], provider: "", model: "", stopReason: "error",
-    ...(status !== undefined ? { errorStatus: status } : {}),
-    ...(fields.code ? { errorCode: fields.code } : {}),
-    errorMessage: message, timestamp: Date.now(),
-  };
-}
-
 /** OMP handles many slash commands entirely inside its RPC runtime. Their
  * output is not written to the conversation JSONL, so retain a proper visible
  * transcript row rather than downgrading it to an ephemeral toast. */
@@ -307,24 +301,7 @@ function toThinkingModelMeta(model: { provider?: string; id?: string; name?: str
   return { provider: model.provider, modelId: model.id, name: model.name, reasoning: model.reasoning, thinking: model.thinking };
 }
 
-export type NoticeType = "info" | "success" | "warning" | "error";
-
-export type NoticeItem = {
-  id: string;
-  message: string;
-  type: NoticeType;
-  exiting?: boolean;
-};
-
-type NoticeState = {
-  visible: NoticeItem[];
-  pending: NoticeItem[];
-};
-
-type NoticeAction =
-  | { type: "add"; notice: NoticeItem }
-  | { type: "mark_oldest_exiting" }
-  | { type: "remove"; id: string };
+export type { NoticeItem, NoticeType } from "./useAgentSession-notices";
 
 export type AgentPhase =
   | { kind: "waiting_model" }
@@ -409,9 +386,6 @@ const BASH_STATE_RECONCILE_MS = 1_000;
 const EVENT_STREAM_CONNECT_TIMEOUT_MS = 60_000;
 // Tell the user something is happening if the stream is still connecting.
 const EVENT_STREAM_SLOW_CONNECT_MS = 4_000;
-const MAX_NOTICES = 5;
-const NOTICE_VISIBLE_MS = 5000;
-const NOTICE_EXIT_ANIMATION_MS = 180;
 // Server-side file-activity window for externally-written sessions (mirrors
 // EXTERNAL_ACTIVITY_WINDOW_MS in lib/session-watcher.ts; that module is
 // Node-only, so it cannot be imported into the client bundle). A state route
@@ -441,11 +415,65 @@ class EventStreamConnectionError extends Error {
   }
 }
 
-function createNoticeId(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
+function isQuotaLikeError(text: string): boolean {
+  return /429|quota|RESOURCE_EXHAUSTED|Cloud Code Assist/i.test(text);
+}
+
+/** Read the error carried by OMP's assistant/error frames without rendering
+ * arbitrary payloads as [object Object]. OMP normally puts provider failures
+ * on the assistant message (`stopReason: "error"`, `errorMessage`) and then
+ * emits a plain `agent_end`, so this must be collected before that terminal
+ * frame arrives. */
+function readAgentError(value: unknown): string | null {
+  if (typeof value === "string") {
+    const text = value.trim();
+    return text || null;
   }
-  return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  if (!isRecord(value)) return null;
+  for (const key of ["errorMessage", "error", "message", "detail"]) {
+    const text = readAgentError(value[key]);
+    if (text) return text;
+  }
+  return value.stopReason === "error" ? translate("agentSession.responseFailed") : null;
+}
+
+function readTerminalAgentError(event: AgentEvent): string | null {
+  for (const value of [event.errorMessage, event.error, event.message]) {
+    const text = readAgentError(value);
+    if (text) return text;
+  }
+  if (Array.isArray(event.messages)) {
+    for (let i = event.messages.length - 1; i >= 0; i -= 1) {
+      const text = readAgentError(event.messages[i]);
+      if (text) return text;
+    }
+  }
+  return null;
+}
+
+// The failed run's error is represented in the transcript once an assistant
+// entry saved after the newest user message carries the same text — the shelf
+// notice would only repeat what the transcript already shows.
+function transcriptRepresentsRunError(messages: readonly AgentMessage[], error: string): boolean {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i];
+    if (message.role === "user") return false;
+    if (message.role === "assistant"
+      && typeof (message as AssistantMessage).errorMessage === "string"
+      && (message as AssistantMessage).errorMessage?.trim() === error) return true;
+  }
+  return false;
+}
+
+// A row of the newest turn that proves the run produced an answer: visible
+// text/image, a tool call, or a saved error message.
+function isRunTailRow(message: AgentMessage): boolean {
+  if (message.role !== "assistant") return false;
+  if (hasVisibleAssistantContent(message)) return true;
+  const assistant = message as AssistantMessage;
+  if (typeof assistant.errorMessage === "string" && assistant.errorMessage.trim()) return true;
+  return Array.isArray(assistant.content)
+    && assistant.content.some((block) => (block as { type?: string } | null)?.type === "toolCall");
 }
 
 /**
@@ -576,56 +604,6 @@ export async function runHostTool(
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function markOldestNoticeExiting(notices: NoticeItem[]): NoticeItem[] {
-  const index = notices.findIndex((notice) => !notice.exiting);
-  if (index === -1) return notices;
-  return notices.map((notice, i) => (
-    i === index ? { ...notice, exiting: true } : notice
-  ));
-}
-
-function fillPendingNotices(visible: NoticeItem[], pending: NoticeItem[]): NoticeState {
-  let nextVisible = visible;
-  let nextPending = pending;
-  while (nextPending.length > 0 && nextVisible.length < MAX_NOTICES) {
-    const [next, ...rest] = nextPending;
-    nextVisible = [...nextVisible, next];
-    nextPending = rest;
-  }
-  if (nextPending.length > 0 && !nextVisible.some((notice) => notice.exiting)) {
-    nextVisible = markOldestNoticeExiting(nextVisible);
-  }
-  return { visible: nextVisible, pending: nextPending };
-}
-
-/** Exported for the reducer-contract test (`useAgentSession-notices.test.mjs`);
- *  mirrors the reducer upstream extracts into `useAgentSession-notices.ts`. */
-export function noticeReducer(state: NoticeState, action: NoticeAction): NoticeState {
-  switch (action.type) {
-    case "add": {
-      if (state.visible.some((notice) => notice.exiting) || state.visible.length >= MAX_NOTICES) {
-        return {
-          visible: state.visible.some((notice) => notice.exiting)
-            ? state.visible
-            : markOldestNoticeExiting(state.visible),
-          pending: [...state.pending, action.notice],
-        };
-      }
-      return { ...state, visible: [...state.visible, action.notice] };
-    }
-    case "mark_oldest_exiting":
-      return { ...state, visible: markOldestNoticeExiting(state.visible) };
-    case "remove": {
-      const visible = state.visible.filter((notice) => notice.id !== action.id);
-      // Drop the id from the queue too: a dismissed notice must never
-      // resurface from `pending` when another one is removed.
-      return fillPendingNotices(visible, state.pending.filter((notice) => notice.id !== action.id));
-    }
-    default:
-      return state;
-  }
 }
 
 function extractMessageText(message: Partial<AgentMessage>): string {
@@ -813,6 +791,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [showPreCompactionHistory, setShowPreCompactionHistory] = useState(false);
   const [historyToggling, setHistoryToggling] = useState(false);
   const [streamState, dispatch] = useReducer(streamReducer, { isStreaming: false, streamingMessage: null });
+  // Read the live bubble from event handlers without re-subscribing: a quota
+  // error stamps itself onto the streaming assistant message (upstream e02a935a).
+  const streamStateRef = useRef(streamState);
+  streamStateRef.current = streamState;
   const [agentRunning, setAgentRunning] = useState(false);
   /** True from prompt dispatch until the turn visibly starts (agent_start / first stream frame). */
   const [turnStarting, setTurnStarting] = useState(false);
@@ -973,6 +955,22 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         message,
         type: notice.type ?? "info",
       },
+    });
+  }, []);
+  const dismissNotice = useCallback((id: string) => {
+    dispatchNotice({ type: "remove", id });
+  }, []);
+  // Quota errors are actionable (wait / upgrade): stamp the live assistant
+  // bubble so the message reads as failed where the reader is looking.
+  const surfaceQuotaOnStream = useCallback((errorMessage: string) => {
+    const { isStreaming, streamingMessage: current } = streamStateRef.current;
+    // A held (finished) reply is no live bubble: stamping it would start a
+    // stream again and keep it on screen beside its saved copy.
+    if (!isStreaming || !current || current.role !== "assistant") return;
+    if (typeof current.errorMessage === "string" && current.errorMessage.trim()) return;
+    dispatch({
+      type: "update",
+      message: { ...current, errorMessage, stopReason: "error" },
     });
   }, []);
   const [sessionStatsOverride, setSessionStatsOverride] = useState<SessionStatsInfo | null>(null);
@@ -1223,6 +1221,21 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const messagesRef = useRef<AgentMessage[]>([]);
   messagesRef.current = messages;
   const promptRunIdRef = useRef(0);
+  // Last quota-like error seen during the current run, and whether the run
+  // produced any assistant content. Used to surface a persistent error when the
+  // agent stops without a visible failure (upstream e02a935a).
+  const lastQuotaErrorRef = useRef<string | null>(null);
+  const runHadContentRef = useRef(false);
+  // Last error carried by OMP's message/error frames before the terminal
+  // agent_end; agent_end itself is often payload-free (upstream #335).
+  const lastRunErrorRef = useRef<string | null>(null);
+  // A surfaced terminal error whose saved assistant row may still be waiting
+  // for the terminal reload: the notice is removed once the transcript shows
+  // the row, so one failed run's error is displayed exactly once (#335).
+  const unconfirmedRunErrorRef = useRef<{ id: string; error: string; sessionId: string | null; runId: number } | null>(null);
+  // Terminal of a run that ended with no visible content and no error at all:
+  // re-checked against the reloaded transcript before declaring a failed stop.
+  const silentStopCheckRef = useRef<{ sessionId: string | null; runId: number } | null>(null);
   // Bumped on every roster clear (run end): in-flight get_subagents/history
   // responses from the finished run must not merge into the cleared (or next
   // run's) roster. The prompt runId alone is not enough — it is not
@@ -1234,10 +1247,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // expected cold-start state, NOT proof that the run was lost (finishing
   // on it erased the bubble and the running state until the spawn landed).
   const promptDispatchPendingRef = useRef(false);
-  // A provider can acknowledge `prompt` and then reject it asynchronously.
-  // Keep that failure until the authoritative session reload completes; some
-  // omp versions persist the failed assistant turn, while older ones do not.
-  const pendingPromptErrorRef = useRef<{ sid: string | null; runId: number; message: string } | null>(null);
   const lastShownExitRef = useRef<string | null>(null);
   const eventCoalescerRef = useRef<MessageUpdateCoalescer | null>(null);
   if (eventCoalescerRef.current === null) {
@@ -2764,13 +2773,22 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, [addNotice, opts.chatInputRef]);
 
-  // Legacy omp builds emitted one `extension_ui_request` frame per presentation
-  // call; the runner speaks `ui_request`/`ui_end`/`ui`, handled below.
-  const finishPromptWithoutStream = useCallback(async (sid: string | null = sessionIdRef.current, runId?: number, reloadSession = true) => {
+  const finishPromptWithoutStream = useCallback(async (sid: string | null = sessionIdRef.current, runId?: number, reloadSession = true, allowEmptyResponse = false) => {
     // Bail out before loadSession too: a stale finish for a previous run
     // must not overwrite the messages of the run currently streaming.
     if (runId !== undefined && promptRunIdRef.current !== runId) return;
+    // Read the run's error bookkeeping BEFORE the reload; the surfacing below
+    // compares it against the reloaded transcript (upstream e02a935a / #335).
+    const hadContent = runHadContentRef.current;
+    const quotaMessage = lastQuotaErrorRef.current;
+    const runError = lastRunErrorRef.current;
     try {
+      // An apparently empty completion may be a resume whose answer frames
+      // died with the stream: arm the check BEFORE the reload so the
+      // confirmation effect declares it against the reloaded rows.
+      if (sid && reloadSession && !hadContent && !runError && !quotaMessage && !allowEmptyResponse) {
+        silentStopCheckRef.current = { sessionId: sid, runId: runId ?? promptRunIdRef.current };
+      }
       // Pass the fence into loadSession: the pre-check above only guards the
       // start — a next prompt that begins while the reload is in flight must
       // not be overwritten by the finished run's snapshot.
@@ -2778,16 +2796,30 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // assistant response to the JSONL. Reloading here would erase the
       // visible command result that just arrived over SSE.
       if (sid && reloadSession) await loadSession(sid, false, true, runId);
-      const pending = pendingPromptErrorRef.current;
-      if (pending && pending.sid === sid && (runId === undefined || pending.runId === runId)) {
-        setMessages((prev) => {
-          const hasError = prev.some((message) => message.role === "assistant"
-            && (message as AssistantMessage).stopReason === "error"
-            && (message as AssistantMessage).errorMessage === pending.message);
-          return hasError ? prev : [...prev, createAssistantErrorMessage(pending.message)];
-        });
-        pendingPromptErrorRef.current = null;
+      if (runId !== undefined && promptRunIdRef.current !== runId) return;
+      if (runError) {
+        if (!transcriptRepresentsRunError(messagesRef.current, runError)) {
+          if (isQuotaLikeError(runError)) {
+            addNotice({ type: "error", message: runError });
+            surfaceQuotaOnStream(runError);
+          } else {
+            // Provisional shelf entry: the confirmation effect removes it
+            // once the reloaded transcript shows the saved error row.
+            const id = createNoticeId();
+            unconfirmedRunErrorRef.current = { id, error: runError, sessionId: sid, runId: runId ?? promptRunIdRef.current };
+            addNotice({ id, type: "error", message: runError });
+          }
+        }
+      } else if (!hadContent && quotaMessage && isQuotaLikeError(quotaMessage)) {
+        // Silent stop after a mid-run quota error: the shelf entry is the
+        // in-chat message.
+        if (!transcriptRepresentsRunError(messagesRef.current, quotaMessage)) addNotice({ type: "error", message: quotaMessage });
       }
+      // The empty-stop case (no content, no error, no quota) was armed before
+      // the reload; the confirmation effect judges it against fresh rows.
+      runHadContentRef.current = false;
+      lastQuotaErrorRef.current = null;
+      lastRunErrorRef.current = null;
     } finally {
       if (runId !== undefined && promptRunIdRef.current !== runId) return;
       optimisticUserMessageKeyRef.current = null;
@@ -2811,7 +2843,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       dispatch({ type: "end" });
       onAgentEnd?.();
     }
-  }, [clearLiveToolResults, loadSession, onAgentEnd, refreshSubagentHistory, resetSubagentActivityState]);
+  }, [addNotice, clearLiveToolResults, loadSession, onAgentEnd, refreshSubagentHistory, resetSubagentActivityState, surfaceQuotaOnStream]);
 
   const waitForPromptSettlement = useCallback(async (sid: string, runId?: number) => {
     await delay(PROMPT_SETTLE_INITIAL_DELAY_MS);
@@ -3189,6 +3221,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       case "agent_start":
 
         interruptReplyPendingRef.current = false;
+        // Per-run error bookkeeping (upstream e02a935a / #335): the terminal
+        // path below reads these, so every fresh run starts clean.
+        runHadContentRef.current = false;
+        lastQuotaErrorRef.current = null;
+        lastRunErrorRef.current = null;
         agentRunningRef.current = true;
         setAgentRunning(true);
         setTurnStarting(false);
@@ -3219,6 +3256,41 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // in flight must not be overwritten by this finished run's snapshot.
         const endedSid = sessionIdRef.current;
         const endedRunId = promptRunIdRef.current;
+        // Run-error surfacing (upstream #335 + e02a935a): a failed run must
+        // end with exactly one visible explanation — the saved assistant row,
+        // one shelf notice, or the stamped live bubble for a quota error.
+        const hadContent = runHadContentRef.current;
+        const quotaMessage = lastQuotaErrorRef.current;
+        const terminalError = readTerminalAgentError(event) ?? lastRunErrorRef.current;
+        if (terminalError && isQuotaLikeError(terminalError)) lastQuotaErrorRef.current = terminalError;
+        if (terminalError) {
+          if (!transcriptRepresentsRunError(messagesRef.current, terminalError)) {
+            if (isQuotaLikeError(terminalError)) {
+              addNotice({ type: "error", message: terminalError });
+            } else {
+              // Provisional shelf entry: the confirmation effect below removes
+              // it once the reloaded transcript shows the row carrying the
+              // same error, so the reload cannot double-display it.
+              const id = createNoticeId();
+              unconfirmedRunErrorRef.current = { id, error: terminalError, sessionId: endedSid, runId: endedRunId };
+              addNotice({ id, type: "error", message: terminalError });
+            }
+          }
+          if (isQuotaLikeError(terminalError)) surfaceQuotaOnStream(terminalError);
+        } else if (!hadContent && quotaMessage) {
+          // Silent stop after a mid-run quota error: the shelf entry is the
+          // in-chat message (mid-run notices already stamped the bubble).
+          if (!transcriptRepresentsRunError(messagesRef.current, quotaMessage)) addNotice({ type: "error", message: quotaMessage });
+        } else if (!hadContent) {
+          // An apparently empty completion can be a resume whose answer
+          // frames died with the stream: the terminal reload re-checks the
+          // transcript before anything is declared (effect below).
+          silentStopCheckRef.current = { sessionId: endedSid, runId: endedRunId };
+        }
+        // The run's error bookkeeping is consumed; agent_start re-arms it.
+        runHadContentRef.current = false;
+        lastQuotaErrorRef.current = null;
+        lastRunErrorRef.current = null;
         agentRunningRef.current = false;
         setAgentRunning(false);
         setTurnStarting(false);
@@ -3318,39 +3390,70 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // Fence with the current run id like agent_end does: the reload below
         // is async, and a prompt that starts while it is in flight must not be
         // overwritten by this finished run's snapshot.
-        void finishPromptWithoutStream(sessionIdRef.current, promptRunIdRef.current, false);
+        void finishPromptWithoutStream(sessionIdRef.current, promptRunIdRef.current, false, true);
         break;
-      case "prompt_error":
-        {
-          const errorMessage = (event.errorMessage as string | undefined)?.trim() || translate("agentSession.commandFailed");
-          pendingPromptErrorRef.current = { sid: sessionIdRef.current, runId: promptRunIdRef.current, message: errorMessage };
-          const errorEntry = createAssistantErrorMessage(errorMessage, {
-            status: typeof event.errorStatus === "number" || typeof event.errorStatus === "string" ? event.errorStatus : undefined,
-            code: typeof event.errorCode === "string" ? event.errorCode : undefined,
-          });
-          setMessages((prev) => {
-            const last = prev[prev.length - 1];
-            if (last?.role === "assistant" && (last as AssistantMessage).stopReason === "error" && (last as AssistantMessage).errorMessage === errorMessage) return prev;
-            return [...prev, errorEntry];
-          });
-          addNotice({ type: "error", message: errorMessage });
-        }
+      case "prompt_error": {
+        const promptMsg = readAgentError(event.errorMessage)
+          ?? readAgentError(event.error)
+          ?? readAgentError(event.message)
+          ?? translate("agentSession.commandFailed");
+        lastRunErrorRef.current = promptMsg;
         // A failed prompt is terminal: no agent_end follows it. Without this the
         // spinner and the locked input wait for the 15s reconcile poll. Fenced
         // with the run id for the same reason as prompt_result above.
         if (agentRunningRef.current) void finishPromptWithoutStream(sessionIdRef.current, promptRunIdRef.current);
+        else {
+          addNotice({ type: "error", message: promptMsg });
+          if (isQuotaLikeError(promptMsg)) surfaceQuotaOnStream(promptMsg);
+        }
         break;
+      }
       case "notice": {
         const level = event.level as string | undefined;
-        const message = (event.message as string | undefined)?.trim() ?? "";
+        // Error payloads arrive structured, like the other terminal frames.
+        const message = readAgentError(event.message)
+          ?? readAgentError(event.errorMessage)
+          ?? readAgentError(event.error)
+          ?? "";
         if (/^xd:\/\/:\s*mounted\s+mcp__/i.test(message)) {
           toast.info("MCP tools updated", message, { clamp: true });
-        } else {
+        } else if (message) {
+          const noticeType: NoticeType = level === "error" ? "error" : level === "warning" ? "warning" : "info";
           addNotice({
-            type: level === "error" ? "error" : level === "warning" ? "warning" : "info",
+            type: noticeType,
             message,
           });
+          if (isQuotaLikeError(message)) {
+            lastQuotaErrorRef.current = message;
+            // Quota errors are actionable (wait 4h / upgrade) — show them as
+            // an inline chat error on the live assistant bubble, plus a shelf
+            // entry. Toast is omitted: the in-chat banner is the message.
+            if (noticeType !== "error") addNotice({ type: "error", message });
+            surfaceQuotaOnStream(message);
+          }
         }
+        break;
+      }
+      case "error":
+      case "agent_error":
+      case "turn_error":
+      case "model_error":
+      case "server_error":
+      case "internal_error":
+      case "rpc_frame_error": {
+        // Error frames that are not `prompt_error`: record them so a following
+        // payload-free terminal frame can still surface the failure; show them
+        // right away when no run is live to attach them to.
+        const message = readTerminalAgentError(event) ?? translate("agentSession.responseFailed");
+        lastRunErrorRef.current = message;
+        if (!agentRunningRef.current) addNotice({ type: "error", message });
+        break;
+      }
+      case "turn_end": {
+        // OMP carries the run's failure on the turn_end frame while agent_end
+        // itself stays payload-free (#335).
+        const terminalError = readTerminalAgentError(event);
+        if (terminalError) lastRunErrorRef.current = terminalError;
         break;
       }
       case "command_output": {
@@ -3361,6 +3464,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           // users consequently saw no durable result for OMP `/model`,
           // `/force`, `/jobs`, etc. Keep it in the active transcript.
           setMessages((prev) => [...prev, createAssistantCommandMessage(text)]);
+          if (isQuotaLikeError(text)) {
+            lastQuotaErrorRef.current = text;
+            surfaceQuotaOnStream(text);
+          }
         }
         break;
       }
@@ -3428,6 +3535,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           setAdvisorActiveAt((prev) => (prev === 0 ? Date.now() : prev));
         }
         if (msg) {
+          if (hasVisibleAssistantContent(msg)) runHadContentRef.current = true;
+          const text = extractMessageText(msg);
+          if (text && isQuotaLikeError(text)) lastQuotaErrorRef.current = text.slice(0, 800);
           dispatch({ type: "update", message: normalizeToolCalls(msg as AgentMessage) });
         }
         setAgentPhase(null);
@@ -3439,6 +3549,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // appending it again would duplicate it.
         if (!agentRunningRef.current) break;
         const completed = event.message as AgentMessage | undefined;
+        // Provider failures ride the assistant message (`stopReason: "error"`,
+        // `errorMessage`) before a payload-free agent_end follows (#335).
+        const messageError = readAgentError(completed);
+        if (messageError) lastRunErrorRef.current = messageError;
+        if (completed) {
+          if (hasVisibleAssistantContent(completed)) runHadContentRef.current = true;
+          const completedText = extractMessageText(completed as Partial<AgentMessage>);
+          if (completedText && isQuotaLikeError(completedText)) lastQuotaErrorRef.current = completedText.slice(0, 800);
+        }
         if (completed && completed.role === "user") {
           // Delivered steering/follow-up messages surface here as user
           // messages. The run's initial prompt also emits one, but handleSend
@@ -3552,6 +3671,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           startedAt: delayMs !== undefined ? Date.now() : undefined,
           errorMessage: msg,
         });
+        if (msg && isQuotaLikeError(msg)) lastQuotaErrorRef.current = msg;
         break;
       }
       case "auto_retry_end":
@@ -3731,7 +3851,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         handleExtensionUiFrame(event as unknown as UiPresentationFrame);
         break;
     }
-  }, [addNotice, applyGoal, applySkillDiagnosticsSnapshot, beginAuthoritativeModelSync, clearLiveToolResults, connectEvents, endExtensionDialog, finishPromptWithoutStream, handleExtensionUiFrame, handleHostToolCall, handleHostUriRequest, loadSession, reloadActiveSessionHistory, mergeSubagents, onAgentEnd, openExtensionDialog, reconcileAgentState, refreshGoal, refreshLiveModelState, resetSubagentActivityState, applyAuthoritativeModel, setLiveToolResult, setCompacting, updateQueuedMessages, applyQueueStateSnapshot]);
+  }, [addNotice, applyGoal, applySkillDiagnosticsSnapshot, beginAuthoritativeModelSync, clearLiveToolResults, connectEvents, endExtensionDialog, finishPromptWithoutStream, handleExtensionUiFrame, handleHostToolCall, handleHostUriRequest, loadSession, reloadActiveSessionHistory, mergeSubagents, onAgentEnd, openExtensionDialog, reconcileAgentState, refreshGoal, refreshLiveModelState, resetSubagentActivityState, applyAuthoritativeModel, setLiveToolResult, setCompacting, surfaceQuotaOnStream, updateQueuedMessages, applyQueueStateSnapshot]);
   handleAgentEventRef.current = handleAgentEvent;
 
 
@@ -3973,22 +4093,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const alreadyReported = e instanceof Error && reportedCreationErrorsRef.current.has(e);
       const mayHaveRun = alreadyReported ? false : toastStoppedSend(e, promptIssued);
       if (!alreadyReported && mayHaveRun === null) {
-        // Keep the prompt and add an assistant error row, matching ompcli.
-        // Removing the optimistic user bubble made failed turns look as if the
-        // app had silently ignored them and left no retry context.
-        const errorMessage = e instanceof EventStreamConnectionError
-          ? e.message
-          : translate("agentSession.sendFailed", { detail: e instanceof Error ? e.message : String(e) });
-        setMessages((prev) => {
-          const last = prev[prev.length - 1];
-          if (last?.role === "assistant" && (last as AssistantMessage).stopReason === "error" && (last as AssistantMessage).errorMessage === errorMessage) return prev;
-          return [...prev, createAssistantErrorMessage(errorMessage)];
-        });
         addNotice({
           type: "error",
-          message: errorMessage,
+          message: e instanceof EventStreamConnectionError
+            ? e.message
+            : translate("agentSession.sendFailed", { detail: e instanceof Error ? e.message : String(e) }),
         });
       }
+      runHadContentRef.current = false;
+      lastQuotaErrorRef.current = null;
+      lastRunErrorRef.current = null;
       // The composer owns refused-send recovery (text, file contents and images)
       // using the draft key captured at submission, including after navigation.
       optimisticUserMessageKeyRef.current = null;
@@ -4126,6 +4240,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // since (this client's next prompt or another device's).
     const runId = promptRunIdRef.current;
     const runsEnded = runsEndedRef.current;
+    // A run the user stopped has no answer by design: the terminal path must
+    // not report it as a failed stop.
+    runHadContentRef.current = true;
     const sameRun = () => promptRunIdRef.current === runId && runsEndedRef.current === runsEnded;
     // Like the TUI's Esc, omp takes every pending user message back and then
     // aborts, in one step: it also catches a steer this client's queue
@@ -5570,11 +5687,44 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
     const oldest = noticeState.visible[0];
     if (!oldest) return;
+    const timeout = oldest.type === "error" ? NOTICE_ERROR_VISIBLE_MS : NOTICE_VISIBLE_MS;
     const t = setTimeout(() => {
       dispatchNotice({ type: "mark_oldest_exiting" });
-    }, NOTICE_VISIBLE_MS);
+    }, timeout);
     return () => clearTimeout(t);
   }, [noticeState.visible]);
+
+  // Run-error confirmation (upstream #335, adapted to the fork's monolithic
+  // hook): the provisional terminal-error notice retires itself once the
+  // reloaded transcript carries the saved error row, and an apparently empty
+  // completion only announces itself after the reload confirms the empty tail.
+  useEffect(() => {
+    const pending = unconfirmedRunErrorRef.current;
+    if (pending) {
+      if (sessionIdRef.current !== pending.sessionId || promptRunIdRef.current !== pending.runId) unconfirmedRunErrorRef.current = null;
+      else if (transcriptRepresentsRunError(messages, pending.error)) {
+        unconfirmedRunErrorRef.current = null;
+        dismissNotice(pending.id);
+      }
+    }
+    const silent = silentStopCheckRef.current;
+    if (silent) {
+      if (sessionIdRef.current !== silent.sessionId || promptRunIdRef.current !== silent.runId) silentStopCheckRef.current = null;
+      else {
+        let idx = messages.length;
+        let settled = false;
+        while (idx-- > 0) {
+          const message = messages[idx];
+          if (message.role === "user") break;
+          if (isRunTailRow(message)) { settled = true; break; }
+        }
+        silentStopCheckRef.current = null;
+        // No user prompt in the transcript proves nothing; a settled tail
+        // means the answer arrived after the terminal frame.
+        if (idx >= 0 && !settled) addNotice({ type: "error", message: translate("agentSession.responseFailed") });
+      }
+    }
+  }, [messages, dismissNotice, addNotice]);
 
   useEffect(() => {
     setSessionStatsOverride(null);
@@ -5596,7 +5746,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     isCompacting, compactError, compactResult, tokensPerSecond, currentModel, displayModel, isAutoModelSelection: !displayModel, sessionStats, agentPhase,
     slashCommands, slashCommandsLoading, queuedMessages, hostStatus,
     heldMessages, deleteHeldMessage, retryHeldMessage,
-    notices: noticeState.visible, extensionDialog, extensionCustomUi, extensionStatuses, extensionWidgets, respondToExtensionUi, sendExtensionCustomInput,
+    notices: noticeState.visible, dismissNotice, extensionDialog, extensionCustomUi, extensionStatuses, extensionWidgets, respondToExtensionUi, sendExtensionCustomInput,
     advisorActive: advisorActiveAt > 0, advisorEnabled, handleAdvisorChange,
     subagents, subagentEvents, subagentTranscriptVersions, activeSubagentCount, currentTodoPhase, todoPhases,
     goal, goalMode, sendGoalCommand, trackGoal,

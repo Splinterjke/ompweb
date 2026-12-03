@@ -1357,6 +1357,49 @@ end to end:
   is held for the next snapshot instead of applied. Streamed tool arguments are
   re-parsed for display only after 2 KB more JSON or 100 ms.
 
+### Run-error and quota surfacing (upstream e02a935a / #335)
+- A failed run must end with a visible explanation. The hook tracks per run
+  (`agent_start` arms, the terminal path consumes): `runHadContentRef` (a
+  visible assistant row arrived — `hasVisibleAssistantContent` from
+  `lib/assistant-response.ts`), `lastQuotaErrorRef` (quota-like text,
+  `isQuotaLikeError`: `429|quota|RESOURCE_EXHAUSTED|Cloud Code Assist`, seen
+  on `message_update`/`message_end`/`notice`/`command_output`/
+  `auto_retry_start` frames), and `lastRunErrorRef` (the last structured
+  error read via `readAgentError`/`readTerminalAgentError` from `message_end`,
+  `turn_end`, `prompt_error` and the
+  `error|agent_error|turn_error|model_error|server_error|internal_error|rpc_frame_error`
+  frames — omp carries the failure there while the following `agent_end` is
+  payload-free).
+- At the terminal (`agent_end`, or `finishPromptWithoutStream` when no
+  terminal frame arrives): a run error not represented by a saved assistant
+  row gets ONE shelf notice — non-quota errors go in provisionally
+  (`createNoticeId`) and the confirmation effect removes the notice once the
+  reloaded transcript carries the same `errorMessage` (#335: one run's error
+  never shows twice and never resurfaces from the queue after dismissal).
+  A quota error additionally stamps the LIVE bubble
+  (`surfaceQuotaOnStream` → `errorMessage` + `stopReason:"error"`; never
+  re-opens a finished held reply) and no toast is fired — the in-chat
+  notice/bubble is the message. An empty silent stop arms
+  `silentStopCheckRef` BEFORE the terminal reload and only declares
+  `agentSession.responseFailed` after the reloaded tail is still empty
+  (lost-stream resumes must not be declared as failures). A user Stop
+  (`withdrawAndAbort`) marks the run as content-bearing: an aborted run is
+  not a failed stop. Error notices stay 30 s (`NOTICE_ERROR_VISIBLE_MS`),
+  others 5 s.
+- The synthetic assistant error bubble is gone (upstream removed it):
+  `createAssistantErrorMessage`/`pendingPromptErrorRef` no longer exist —
+  failures do not persist into the transcript, the shelf carries them.
+  (The durable `command_output` transcript row for slash commands and the
+  retry-exhausted notice remain fork features.)
+- Notice-queue state is `hooks/useAgentSession-notices.ts` (verbatim upstream
+  port: types, `MAX_NOTICES`, timeouts, `createNoticeId`, `noticeReducer`;
+  pinned by `useAgentSession-notices.test.mjs`). `NoticeShelf` clamps error
+  text to 3 lines with an error-tinted card and an explicit dismiss button
+  (`dismissNotice` from the hook); the fork keeps its `--ui-font-scale-lg`
+  sizing there. The handled-frame golden
+  (`lib/contracts/fixtures/sse-frames.json`) lists the error/`turn_end` frame
+  types the client consumes.
+
 ### Event protocol differences vs pi
 omp emits no `prompt_done` / `prompt_error` events. Completion is `agent_end`
 (`isTerminal !== false`), errors surface as failed RPC responses plus `notice`

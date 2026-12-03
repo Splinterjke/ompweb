@@ -4,11 +4,10 @@ import test from "node:test";
 
 // Reducer contract for the notice shelf, port of upstream 9b4f8e1e (#335):
 // one failed run's error must never resurface from the queue after it was
-// dismissed. Upstream tests this through the hook's render harness (their
-// split `useAgentSession-notices.ts`); the fork's reducer lives inside the
-// monolithic hook, so its contract is pinned directly.
+// dismissed. The reducer now lives in the module upstream also ships
+// (`useAgentSession-notices.ts`), so its contract is pinned directly.
 
-const { noticeReducer } = await import("./useAgentSession.ts");
+const { noticeReducer } = await import("./useAgentSession-notices.ts");
 
 const MAX = 5;
 const notice = (id, type = "info", message = id) => ({ id, type, message });

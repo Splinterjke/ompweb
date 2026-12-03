@@ -3,6 +3,7 @@
   "agentSession.commandCompleted": "Command completed",
   "agentSession.commandRequiresArgs": "Usage: {command} {usage}",
   "agentSession.commandFailed": "Command failed",
+  "agentSession.responseFailed": "The agent stopped without returning a response. Please retry and check the provider configuration if this continues.",
   "agentSession.runEndedAfterRetries": "The run ended after {attempts} automatic retries.",
   "agentSession.compactedContext": "Compacted context",
   "agentSession.copiedLastMessage": "Copied last assistant message",

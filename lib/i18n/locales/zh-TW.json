@@ -3,6 +3,7 @@
   "agentSession.commandCompleted": "指令已完成",
   "agentSession.commandRequiresArgs": "用法：{command} {usage}",
   "agentSession.commandFailed": "指令執行失敗",
+  "agentSession.responseFailed": "代理未回傳任何回應便已停止。若持續發生，請重試並檢查供應商設定。",
   "agentSession.runEndedAfterRetries": "The run ended after {attempts} automatic retries.",
   "agentSession.compactedContext": "已壓縮上下文",
   "agentSession.copiedLastMessage": "已複製最後一則助理訊息",

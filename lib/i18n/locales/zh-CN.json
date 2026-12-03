@@ -3,6 +3,7 @@
   "agentSession.commandCompleted": "命令已完成",
   "agentSession.commandRequiresArgs": "用法：{command} {usage}",
   "agentSession.commandFailed": "命令失败",
+  "agentSession.responseFailed": "智能体在未返回响应的情况下停止了。请重试；如果问题持续，请检查提供商配置。",
   "agentSession.runEndedAfterRetries": "运行在 {attempts} 次自动重试后结束。",
   "agentSession.compactedContext": "已压缩上下文",
   "agentSession.copiedLastMessage": "已复制最后一条助手消息",

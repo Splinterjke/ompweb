@@ -34,6 +34,54 @@
       }
     },
     {
+      "type": "turn_end",
+      "payload": {
+        "errorMessage": "Provider returned 529"
+      }
+    },
+    {
+      "type": "error",
+      "payload": {
+        "errorMessage": "Provider request failed"
+      }
+    },
+    {
+      "type": "agent_error",
+      "payload": {
+        "message": "Agent run failed"
+      }
+    },
+    {
+      "type": "turn_error",
+      "payload": {
+        "message": "Turn failed"
+      }
+    },
+    {
+      "type": "model_error",
+      "payload": {
+        "message": "Model overloaded (429)"
+      }
+    },
+    {
+      "type": "server_error",
+      "payload": {
+        "message": "Provider server error"
+      }
+    },
+    {
+      "type": "internal_error",
+      "payload": {
+        "message": "Internal agent error"
+      }
+    },
+    {
+      "type": "rpc_frame_error",
+      "payload": {
+        "message": "Malformed RPC frame"
+      }
+    },
+    {
       "type": "queue_update",
       "payload": {
         "steering": [

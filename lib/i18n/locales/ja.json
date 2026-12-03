@@ -3,6 +3,7 @@
   "agentSession.commandCompleted": "コマンドが完了しました",
   "agentSession.commandRequiresArgs": "使用法: {command} {usage}",
   "agentSession.commandFailed": "コマンドが失敗しました",
+  "agentSession.responseFailed": "エージェントが応答を返さずに停止しました。もう一度お試しください。続く場合はプロバイダー設定を確認してください。",
   "agentSession.runEndedAfterRetries": "自動リトライ {attempts} 回後に実行が終了しました。",
   "agentSession.compactedContext": "コンテキストを圧縮しました",
   "agentSession.copiedLastMessage": "最後のアシスタントメッセージをコピーしました",
