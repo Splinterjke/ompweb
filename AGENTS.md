@@ -982,6 +982,11 @@ The table is static imports, not a runtime glob, so `bun build --compile` (`scri
   only `-All` and `-DryRun` exist). `start` is idempotent: a role already supervised is left
   alone, so double-clicking the launcher twice cannot produce two servers fighting for the port
   or a second daemon. A double-click launcher is a two-line `.cmd` that calls `ompweb.ps1 start`.
+  Supervisors start in a HIDDEN window (a closed minimized window used to orphan the instance
+  holding the port), and `start` reclaims such orphans: an unsupervised server of THIS checkout
+  on the port is killed before its supervisor launches (anything else on the port is reported
+  and left alone), and an unsupervised daemon is reclaimed only when it owns no live sessions —
+  a daemon with sessions is left alone and only reported by `status`.
 - **The checkout is the install dir.** `node bin\omp-web.js` (`bin/bun-runtime.js` resolves
   `node_modules\bun\bin\bun.exe`) runs `server/main.ts` against `dist/`, so a deploy is
   `rebuild` -- build the client bundle, record what must be served, stop the instance; the

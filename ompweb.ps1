@@ -194,7 +194,7 @@ function Get-Supervised([string] $role) {
 }
 
 function Start-Supervisor([string] $role) {
-    Start-Process powershell -WindowStyle Minimized -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, 'supervise', $role) | Out-Null
+    Start-Process powershell -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, 'supervise', $role) | Out-Null
     Log ('start: ' + $role + ' supervisor launched (log: ' + (Join-Path $StateDir ('run-' + $role + '.log')) + ')')
 }
 
@@ -262,9 +262,42 @@ function Restart-Instance {
 
 function Start-Stack {
     foreach ($role in @('server', 'host')) {
-        if (@(Get-Supervisor $role).Count -gt 0) { Log ('start: ' + $role + ' supervisor already running -- left alone') }
-        elseif ($role -eq 'host' -and @(Get-HostDaemon).Count -gt 0) { Log 'start: a host daemon is running without a supervisor -- left alone (never run two daemons)' }
-        else { Start-Supervisor $role }
+        if (@(Get-Supervisor $role).Count -gt 0) { Log ('start: ' + $role + ' supervisor already running -- left alone'); continue }
+        if ($role -eq 'host') {
+            $daemons = @(Get-HostDaemon)
+            if (@($daemons).Count -gt 0) {
+                # An unsupervised daemon is usually the one the web server cold-started at its boot.
+                # It owns live agent sessions, so reclaim it only when none are running.
+                $kids = @(Get-CimInstance Win32_Process | Where-Object {
+                    $_.Name -eq 'omp.exe' -and $daemons.ProcessId -contains $_.ParentProcessId })
+                if (@($kids).Count -gt 0) {
+                    Log 'start: a host daemon with live sessions runs without a supervisor -- left alone (never run two daemons, never kill sessions)'
+                    continue
+                }
+                foreach ($d in $daemons) { Stop-Tree $d.ProcessId ('[daemon, unsupervised] ' + $d.CommandLine) }
+                Log 'start: reclaimed the unsupervised host daemon; supervising a fresh one'
+            }
+            Start-Supervisor $role
+            continue
+        }
+        # A server of THIS checkout holding the port while no supervisor exists means its
+        # supervisor window was closed; every spawn would crash-loop on the taken port.
+        # Reclaim it. Another program (or another checkout) on the port is never touched.
+        if (@(Get-ListenerPids).Count -gt 0) {
+            $mine = @(Get-Instance | Where-Object { $_.CommandLine -match [regex]::Escape($Repo) })
+            if (@($mine).Count -eq 0) {
+                Log ('start: port ' + $Port + ' is held by another program (pid ' + ((Get-ListenerPids) -join ',') + ') -- not an instance of this checkout; nothing launched.')
+                continue
+            }
+            foreach ($p in $mine) { Stop-Tree $p.ProcessId ('[unsupervised instance] ' + $p.CommandLine) }
+            Start-Sleep -Seconds 1
+            if (@(Get-ListenerPids).Count -gt 0) {
+                Log ('start: FAILED, port ' + $Port + ' is still held by pid ' + ((Get-ListenerPids) -join ',') + ' (an elevated process?); no supervisor launched.')
+                continue
+            }
+            Log ('start: reclaimed the unsupervised instance of this checkout on port ' + $Port)
+        }
+        Start-Supervisor $role
     }
     Log ('start: instance on http://127.0.0.1:' + $Port)
 }
