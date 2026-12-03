@@ -77,7 +77,7 @@ ompweb 为你的本地 omp 运行时提供一个浏览器工作区：会话浏�
 
 ## 🐳 Docker 运行
 
-本项目主要适配 Docker（Linux）环境运行：仓库根目录的 `docker-compose.yaml` 会构建镜像、挂载代码仓库并映射启动器端口。一条命令即可启动：
+本项目也支持在 Docker（Linux）环境中运行：仓库根目录的 `docker-compose.yaml` 会构建镜像、挂载代码仓库并映射启动器端口。一条命令即可启动：
 
 ```bash
 docker compose up -d --build

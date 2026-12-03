@@ -1,122 +1,115 @@
 ---
 name: chrome-agent-default
-description: Default browser path for this machine. Use chrome-agent (bash CLI) for web navigation, inspection, scraping, forms, screenshots and downloads instead of the built-in browser tool. Reuses an existing Chrome on the box (e.g. OMP's) and downloads a standalone copy only if none is present. The built-in browser tool is only a last resort.
+description: Default browser path for this Windows 11 box. Use chrome-agent (bash CLI) for web navigation, inspection, scraping, forms, screenshots and downloads. It drives the user's installed ungoogled-chromium headlessly. The built-in browser tool is only a last resort.
 ---
 
-# chrome-agent — first-choice browser path
+# chrome-agent — first-choice browser path (Windows 11)
 
 For any web task on this box, drive `chrome-agent` via `bash` before reaching for the built-in
 `browser` device. Full command reference and verdict table: read `skill://chrome-agent`.
-Record extraction: read `skill://scrape-structured-data`.
 
-## Container conventions (this machine)
+## Machine layout (verified 2026-11-08)
 
-- Always pass BOTH `--chrome-arg --no-sandbox --chrome-arg --disable-dev-shm-usage`:
-  - `--no-sandbox`: we run as root; Chrome refuses root without it.
-  - `--disable-dev-shm-usage`: `/dev/shm` here is 64 MB; without this flag Chrome pages
-    render BLANK intermittently under repeated navigations (the web app never mounts, ~half the
-    JS modules are fetched, body length 0). Verified 30/30 loads with the flag, ~1-in-3 flakes
-    without it.
-- Chrome: a SINGLE Chrome-for-Testing 150 copy lives on the LOCAL volume at
-  `/root/.chrome-agent/chrome/chrome-linux64/chrome` (fast — a cold launch is ~1 s, vs ~6 s if the
-  ~380 MB binary had to be read off the slow `D:\` 9p/SMB bind where OMP keeps it). OMP's 9p Chrome
-  dir is a SYMLINK to this local copy, so the browser is never physically duplicated — both
-  chrome-agent and OMP's managed browser resolve to the same fast binary. It is exposed as
-  `google-chrome` on PATH; `entrypoint.sh` re-seeds/links it on every container start, so a rebuild
-  or a removed copy self-heals.
-- If `google-chrome --version` fails: re-run the container (entrypoint re-resolves the link), or
-  point it at any working Chrome manually, e.g.
-  `ln -sf /root/.chrome-agent/chrome/chrome-linux64/chrome /usr/local/bin/google-chrome`. If it
-  then fails on missing `.so` libs, install the headless-Chrome apt set
-  (`libglib2.0-0t64 libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 libdrm2
-  libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64
-  libpango-1.0-0 libcairo2`).
-- Parallel/subagent work: give each task `--browser <unique-name>`; sharing `default` corrupts
-  sessions. Close browsers when done: `--browser <name> close --purge`.
-- **Multi-step / repeated navigations:** use `pipe` mode (one persistent CDP connection, stable
-  uids, no per-command session churn):
-  `printf '{"cmd":"goto","url":"..."}\n{"cmd":"wait","what":"text","pattern":"...","timeout":30}\n{"cmd":"eval","expression":"..."}\n' | chrome-agent --json --chrome-arg --no-sandbox --chrome-arg --disable-dev-shm-usage --browser <name> pipe`
-- **Stray-process leaks:** leftover Chrome processes exhaust resources (`ERR_INSUFFICIENT_RESOURCES`)
-  and cause blank pages. Before benchmarking/long sessions: `pkill -f 'chrome-linux64/chrome'`.
+- CLI: `%USERPROFILE%\.chrome-agent\chrome-agent.exe` (v0.16.0, sha256-checked from the
+  sderosiaux/chrome-agent GitHub release). The dir is on the USER PATH — new processes pick it
+  up; a harness shell started before it was added does NOT see it (see Invocation).
+- Browser: **ungoogled-chromium 156.0.8078.47**, installed at
+  `%LOCALAPPDATA%\Chromium\Application\chrome.exe`. chrome-agent's `find_chromium`
+  has no env override, so it is reached through its managed-path candidate: a directory JUNCTION
+  `%USERPROFILE%\.chrome-agent\chromium\chrome-win64` → `%LOCALAPPDATA%\Chromium\Application`.
+  If that junction ever disappears, recreate it (env vars must be `$env:`-expanded, not `%…%`):
+  `powershell -NoProfile -Command "New-Item -ItemType Junction -Path ($env:USERPROFILE + '\.chrome-agent\chromium\chrome-win64') -Target ($env:LOCALAPPDATA + '\Chromium\Application')"`.
+  (`mklink /J` via `cmd //c` does NOT work from this bash — `//c` opens an interactive cmd.)
+- NEVER probe the browser with `chrome.exe --version` on Windows — it launches a real browser
+  window instead of printing a version (the version is the folder name under `Application\`).
+- No `--no-sandbox` / `--disable-dev-shm-usage` here — those were Linux-container conventions;
+  this is a normal desktop Windows session. Headless is chrome-agent's default; `--headed` opts
+  into a visible window.
+
+## Invocation (Windows harness quirk — matters)
+
+The bash-tool wrapper resolves the leading command name against its own startup PATH, so a bare
+`chrome-agent …` or a leading absolute `…\chrome-agent.exe …` can fail with
+`command not found` even though bash itself runs it fine. Wrap every call:
+
+```bash
+bash -c 'export PATH="$PATH:$HOME/.chrome-agent"; chrome-agent --browser dev goto https://example.com'
+```
+
+Multi-line scripts work as one `bash -c '…'` argument. Inside it, plain `chrome-agent` resolves.
 
 ## Core loop
 
 ```bash
-# (both --chrome-arg flags required here; see Container conventions)
-chrome-agent --json --chrome-arg --no-sandbox --chrome-arg --disable-dev-shm-usage goto <url> --inspect
-chrome-agent --json --chrome-arg --no-sandbox --chrome-arg --disable-dev-shm-usage fill --uid nN "text"
-chrome-agent --json --chrome-arg --no-sandbox --chrome-arg --disable-dev-shm-usage click nN
-chrome-agent --chrome-arg --no-sandbox --chrome-arg --disable-dev-shm-usage assert url --matches "..."
+bash -c 'export PATH="$PATH:$HOME/.chrome-agent"
+chrome-agent --browser dev goto <url> --inspect
+chrome-agent --browser dev fill --uid nN "text"
+chrome-agent --browser dev click nN
+chrome-agent --browser dev assert url --equals "<url>"'
 ```
 
 Rules that matter (full set in `skill://chrome-agent`):
 - `ok:true` means the command ran, not that the page complied. Branch on `next`; read `verdict`,
   `value.actual`, `delivery`.
 - Prove the end state with `assert` (exit 0) before reporting success; exit 2 = the page is not
-  in the claimed state.
+  in the claimed state. 0.16.0 syntax: `assert text --contains "…"`, `assert url
+  --equals|--matches`, `assert value --uid … --equals`, `assert exists/state`.
 - Re-`inspect` after `navigated` or any SPA route change — uids are reassigned.
 - Never repeat an action on `unknown` (the first one may have landed).
-- `serving: challenge|error` is a bot block or HTTP error — report it, don't retry blind.
-  Datacenter-IP Google bot checks (`/sorry/index`) are IP-based; `--stealth` does not clear them
-  and `--connect` to a real Chrome is unavailable here. For search prefer a non-Google engine
-  (e.g. DuckDuckGo HTML) or the `read` tool; when Google itself must be read, use **patchright**
-  (see the patchright section below) — its passes are intermittent (IP reputation), so a block
-  means back off and cooldown, not retry-loop.
-- **Blank page (`body.innerText` length 0, Vue app not mounted, ~half the JS modules fetched, no
-  console errors):** if you are NOT already passing `--disable-dev-shm-usage`, that is the cause —
-  add it and re-navigate. If you are, suspect stray Chrome processes
-  (`pkill -f 'chrome-linux64/chrome'`, then re-run) or the app itself resetting on rapid
-  re-navigation (single `pipe` session, `wait text` before acting).
+- `screenshot --filename x.png` writes under `%USERPROFILE%\.chrome-agent\tmp\` (the path it
+  used is echoed) — read the reported path, not the bare name.
+- HTTPS probes: some sites fail Windows schannel revocation checks from this box
+  (`CRYPT_E_REVOCATION_OFFLINE` with curl → use `--ssl-no-revoke`); Chrome is unaffected.
+- example.com renders a LOCALE MIRROR (Russian text on this box) — assert against strings the
+  page really shows (`assert text` quotes the actual text back), not against the English copy.
+
+## First launch of a named browser HANGS its command (verified 2026-11-08)
+
+The chrome-agent call that LAUNCHES a browser name starts Chrome, navigates successfully, then
+never prints/exits (the CLI waits on the child) — it looks like a hang but the browser is fine.
+So: run the first `goto` for a new `--browser` name as a background bash job (`async: true` or
+plain background; it is killed when its deadline comes) and wait until the NEXT call succeeds —
+`chrome-agent status` showing the browser, or an `eval "1+1"` round trip. Every command against
+the running browser returns in <0.5 s. Never put the cold launch mid-chain expecting output from
+it. (`Daemon is not supported on this platform`; the daemon does not change this.)
 
 ## Iterating against a local dev server (repeat test rounds)
 
-Reuse ONE named browser for the whole test session — never `pkill` it between probes:
+Reuse ONE named browser for the whole test session:
 
-- **One browser per session** (e.g. `--browser dev`): the profile persists across separate
-  `pipe` invocations, so log in once and set state once; every later probe reuses the cookie
-  and localStorage. A fresh browser per probe forces re-login and re-setup every time.
-- **After a server restart/rebuild, re-navigate with `{"cmd":"goto","url":...}`** — a fresh
-  document fetches fresh HTML + JS. A soft `location.reload()` inside an `eval` may serve a
-  cached document; if stale behavior persists after a fresh goto, bust the cache once with a
-  one-off `?v=<timestamp>` query param (cookies and SPA state are unaffected).
-- **`CDP error -32000: Inspected target navigated or closed`** right after a `location.reload()`
-  or `goto` inside an `eval` is expected and harmless — the page navigated, the browser is
-  alive. Just re-issue the next command; do not kill the browser over it.
-- **Reset state in place** instead of starting a fresh browser: `eval`
-  `localStorage.removeItem("key")` (or `localStorage.clear()`) + a fresh goto. Create a
-  brand-new browser only when a pristine first-run is required (first login, onboarding).
-- `pkill -9 -f chrome-agent/linux-x64` is for sweeping *stray leftover* browsers before starting
-  a session, never between tests within one.
-- When the session is done: `--browser dev close --purge`.
+- **One browser per session** (e.g. `--browser dev`): the profile
+  (`%USERPROFILE%\.chrome-agent\browsers\dev`) persists across separate `bash -c` invocations —
+  log in once, set localStorage once. Parallel/subagent work: unique `--browser <name>` each;
+  sharing `default` corrupts sessions.
+- **Prefer one `pipe` call per probe-batch** (persistent CDP, stable uids):
+  `printf '{"cmd":"goto","url":"…"}\n{"cmd":"eval","expression":"…"}\n' | chrome-agent --json --browser dev pipe`
+  inside the `bash -c` wrapper.
+- **After a server restart/rebuild, re-navigate with `goto`**, not a soft reload; stale document
+  persists → one-off `?v=<timestamp>` query param.
+- **`CDP error -32000: Inspected target navigated or closed`** after a reload-in-eval is
+  expected and harmless — re-issue the next command.
+- **Reset state in place**: `eval` `localStorage.clear()` + a fresh goto; a fresh `--browser`
+  name only for a pristine first run.
 
-## patchright — the stealth driver layer (when chrome-agent is not enough)
+## Cleanup (Windows quirk)
 
-`browser-tools/` is baked into the image at `/root/browser-tools` (see Dockerfile base stage):
-the patchright driver (stealth Playwright drop-in) + `google-read.mjs`. Use it when a site
-fingerprint-detects stock automation drivers and chrome-agent `--stealth` has already failed
-(Google-class walls; DataDome/Kasada-class). It drives the SAME Chrome-for-Testing binary —
-no extra browser, no daemon, no dashboard:
+`close --purge` cannot signal the browser pid from this environment (reports "could not be
+signalled … profile NOT purged"). Kill the automation browsers by their launch path instead —
+this spares the user's own Chromium windows (they run from `AppData\Local\Chromium`, ours from
+the junction):
 
-```bash
-node /root/browser-tools/google-read.mjs "<query>"   # prints google results as: title | url
+```powershell
+Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" |
+  Where-Object { $_.ExecutablePath -like '*\.chrome-agent\*' } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
 ```
 
-Custom scripts: put the `.mjs` in `/root/browser-tools` (or run with cwd there so
-`node_modules` resolves) and launch via
-`chromium.launch({ executablePath: '/usr/local/bin/google-chrome', headless: true, args: ['--no-sandbox','--disable-dev-shm-usage'] })`.
-If you ever reinstall: `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm i patchright` (version is pinned
-by the repo lockfile). Known caveats: patchright's own patch disables the Console API (console
-checks stay on chrome-agent), and Google passes are IP-based and intermittent — treat `/sorry`
-as a cooldown signal.
+Then delete the profile dir `%USERPROFILE%\.chrome-agent\browsers\<name>`. Dead browsers stay
+listed by `status` — records live in `%USERPROFILE%\.chrome-agent\sessions.json`; drop the dead
+entries (`node -e` filter or delete the file once all automation browsers are stopped).
 
 ## Fallback to the built-in browser device (last resort only)
 
-chrome-agent reuses an existing Chrome (OMP's, or a standalone fallback it downloaded if OMP's is
-absent), so it is self-sufficient for normal web work — you do NOT need the built-in `browser` tool.
-Reach for the built-in `browser` tool only when chrome-agent genuinely cannot:
-- raw driver APIs beyond `eval` (request interception, custom waits) — prefer
-  **patchright** in `/root/browser-tools` first (stealth Playwright API, same Chrome binary);
-  the built-in device only if you specifically need OMP's managed browser
-- driving the user's real logged-in Chrome via relay (not present on this box today)
-- `chrome-agent` errors on launch *after* you've confirmed a working Chrome is linked (see
-  Container conventions) and the `.so` libs are installed.
+chrome-agent is self-sufficient for normal web work. Reach for the built-in `browser` device
+only when chrome-agent genuinely cannot: raw driver APIs beyond `eval` (request interception,
+custom waits), or when the junction to the user's Chromium is gone and re-creating it failed.

@@ -77,7 +77,7 @@ ompweb provides a browser workspace for your local omp runtime: session browsing
 
 ## 🐳 Running in Docker
 
-The project is primarily adapted to run inside Docker (Linux): the `docker-compose.yaml` at the repository root builds the image, mounts the repository, and maps the launcher ports. Start it with a single command:
+It can also run inside Docker (Linux): the `docker-compose.yaml` at the repository root builds the image, mounts the repository, and maps the launcher ports. Start it with a single command:
 
 ```bash
 docker compose up -d --build
