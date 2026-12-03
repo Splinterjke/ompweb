@@ -123,6 +123,11 @@ export interface AgentToolDeliverInput {
   delivery: "prompt" | "steer" | "followUp";
   wait: boolean;
   waitTimeoutMs: number;
+  /**
+   * Called once the target accepted the message, before any wait for its turn: the hop is recorded
+   * then, so a person writing to the target during the wait ends the chain instead of being overwritten.
+   */
+  onAccepted?: () => void;
 }
 
 export interface AgentToolDeliverResult {
@@ -239,7 +244,7 @@ export class AgentToolGuard {
   /**
    * Depth a delivery from `source` would give its target.
    * Throws when that depth would exceed the cap (`limit` 0: no cap, the depth is still tracked). The depth is only
-   * recorded (recordDelivery) after a successful delivery, so a rejected or
+   * recorded (recordDelivery) once the target accepts the message, so a rejected or
    * failed call never advances the chain.
    */
   checkChainDepth(sourceSessionId: string, limit = DEFAULT_AGENT_TOOL_CHAIN_DEPTH): number {
@@ -539,6 +544,12 @@ export async function executeAgentTool(
     }
   }
   const origin = sessionOrigin(ctx, "send_to_session", delivery);
+  let recorded = false;
+  const recordHop = () => {
+    if (recorded) return;
+    recorded = true;
+    ctx.guard.recordDelivery(ctx.sourceSessionId, sessionId);
+  };
   const result = await ops.deliver({
     sessionId,
     message: `${formatSessionOriginHeader(origin)}\n\n${message}`,
@@ -547,7 +558,9 @@ export async function executeAgentTool(
     delivery,
     wait,
     waitTimeoutMs,
+    onAccepted: recordHop,
   });
-  ctx.guard.recordDelivery(ctx.sourceSessionId, sessionId);
+  // An implementation that never calls onAccepted still records the hop once the delivery returns.
+  recordHop();
   return { ...result, targetSessionName: targetSession?.name ?? null, targetSession: targetRef };
 }

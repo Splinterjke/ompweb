@@ -3800,6 +3800,7 @@ function createAgentToolOps(source: AgentToolContext, replaying: boolean): Agent
           message: input.message,
           clientMessageId: input.clientMessageId,
         }, { origin: input.origin });
+        input.onAccepted?.();
         return { waiter }; // Boxed: the lease ends at delivery, not at the turn's end.
       };
       const { waiter } = cold ? await wrapper.withPendingCommand(send, true) : await send();

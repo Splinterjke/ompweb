@@ -496,17 +496,28 @@ function AgentToolChainDepthSetting() {
   const [draft, setDraft] = useState("");
   // Blocks a second change until the save lands: two PUTs in flight could finish out of order.
   const [saving, setSaving] = useState(false);
+  const mounted = useRef(true);
   useEffect(() => {
-    let alive = true;
-    fetch("/api/web-settings")
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { agentToolChainDepth?: number } | null) => {
-        if (!alive || typeof data?.agentToolChainDepth !== "number") return;
-        setSaved(data.agentToolChainDepth);
-        setDraft(String(data.agentToolChainDepth));
-      })
-      .catch(() => {});
-    return () => { alive = false; };
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  // The server's value, or undefined (the field stays disabled) when it cannot be read.
+  const load = async (): Promise<number | undefined> => {
+    try {
+      const res = await fetch("/api/web-settings");
+      const data = res.ok ? (await res.json()) as { agentToolChainDepth?: number } : null;
+      return typeof data?.agentToolChainDepth === "number" ? data.agentToolChainDepth : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const show = (value: number | undefined) => {
+    if (!mounted.current) return;
+    setSaved(value);
+    setDraft(value === undefined ? "" : String(value));
+  };
+  useEffect(() => {
+    void load().then((value) => { if (value !== undefined) show(value); });
   }, []);
   const commit = async () => {
     if (saved === undefined || saving) return;
@@ -531,10 +542,11 @@ function AgentToolChainDepthSetting() {
       setSaved(next);
       setDraft(String(next));
     } catch (error) {
-      setDraft(String(saved));
       toast.error(t("settingsConfig.agentToolChainDepthSaveFailed"), error instanceof Error ? error.message : String(error));
+      // The PUT may have been saved before its answer was lost: show what the server holds, not the old value.
+      show(await load());
     } finally {
-      setSaving(false);
+      if (mounted.current) setSaving(false);
     }
   };
   return (
