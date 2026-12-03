@@ -1095,7 +1095,6 @@ export class AgentSessionWrapper {
       if (!this.hostOwnedLifecycle) {
         await this.proc.waitReady(READY_TIMEOUT_MS);
         await this.proc.sendCommand({ type: "set_subagent_subscription", level: "events" }).catch(() => {});
-        await this.proc.sendCommand({ type: "set_ask_dialog", enabled: true }, GET_STATE_TIMEOUT_MS).catch(() => {});
         await this.enableDeltaUpdates(this.proc);
       }
       const state = await this.getStateWithTimeout(STARTUP_COMMAND_TIMEOUT_MS);
@@ -1192,7 +1191,6 @@ export class AgentSessionWrapper {
       if (!this.hostOwnedLifecycle) {
         await proc.waitReady();
         await optional({ type: "set_subagent_subscription", level: "events" });
-        await optional({ type: "set_ask_dialog", enabled: true });
         await this.enableDeltaUpdates(this.proc);
       }
       // omp's state has no shell-command flag: a `!!` command the lost server started
@@ -3394,7 +3392,6 @@ export class AgentSessionWrapper {
         } else {
           await proc.waitReady(READY_TIMEOUT_MS);
           await proc.sendCommand({ type: "set_subagent_subscription", level: "events" }).catch(() => {});
-          await proc.sendCommand({ type: "set_ask_dialog", enabled: true }, GET_STATE_TIMEOUT_MS).catch(() => {});
           await this.enableDeltaUpdates(proc);
         }
         const state = await proc.sendCommand<RpcSessionState>({ type: "get_state" }, STARTUP_COMMAND_TIMEOUT_MS);
