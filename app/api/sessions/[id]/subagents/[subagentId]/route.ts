@@ -1,6 +1,6 @@
 import { apiErrorResponse, opErrorResponse, resolveSessionHostOr404 } from "@/lib/api-utils";
 import { HostOpError } from "@/lib/hosts/link-protocol";
-import { isValidSubagentId } from "@/lib/hosts/session-ops";
+import { isValidSubagentId } from "@/lib/subagent-types";
 
 /**
  * GET /api/sessions/[id]/subagents/[subagentId]?fromByte=N

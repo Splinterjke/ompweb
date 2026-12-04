@@ -1,5 +1,5 @@
 // Small number/telemetry formatters shared by subagent UI surfaces
-// (composer chips, transcript dialog, task-tool-result panel).
+// (composer chips, subagent view, task-tool-result panel).
 
 export function formatTokens(tokens: number | undefined): string | null {
   if (tokens == null || !Number.isFinite(tokens) || tokens <= 0) return null;

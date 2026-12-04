@@ -56,7 +56,7 @@ import {
   hostsCameOnline,
 } from "./SessionSidebar-helpers";
 import { OmpWebTitle, SIDEBAR_BUTTON_TRANSITION, SidebarIconButton, SidebarPortalMenu } from "./SessionSidebar-chrome";
-import { HostGroup, isSessionDrag, PinnedSessionsGroup, ProjectRow, type HostNodeLabel } from "./SessionSidebar-rows";
+import { HostGroup, isSessionDrag, PinnedSessionsGroup, ProjectRow, SubagentRowsContext, type HostNodeLabel, type SubagentRowsProps } from "./SessionSidebar-rows";
 
 /** Deadline for one /api/sessions fetch. A wedged-but-listening server never
  * answers; without this the initial spinner would pend forever. */
@@ -72,7 +72,7 @@ declare global {
   }
 }
 
-interface Props {
+interface Props extends SubagentRowsProps {
   selectedSessionId: string | null;
   /** The active session can exist in memory before its JSONL file is flushed. */
   optimisticSession?: SessionInfo | null;
@@ -147,9 +147,8 @@ function loadCollapsedHosts(): Set<string> {
   }
 }
 
-export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, optimisticSession, onSelectSession, onNewSession, initialSessionId, initialSessionHostId, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, selectedCwd: selectedCwdProp, selectedHostId: selectedHostIdProp, selectedLogicalProjectKey, onCwdChange, onWorkspaceOptionsChange, onWorktreeContextChange, addProjectOpen, addProjectHostId = LOCAL_HOST_ID, setAddProjectOpen, usageVisible = true, onOpenSettings, onOpenArchive, navigation, updateAvailable, settingsOpen = false, onClose, onSearchQueryChange, onOpenSearchMatch }: Props) {
-
-
+export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, subagents, selectedSubagentId, onSelectSubagent, optimisticSession, onSelectSession, onNewSession, initialSessionId, initialSessionHostId, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, selectedCwd: selectedCwdProp, selectedHostId: selectedHostIdProp, selectedLogicalProjectKey, onCwdChange, onWorkspaceOptionsChange, onWorktreeContextChange, addProjectOpen, addProjectHostId = LOCAL_HOST_ID, setAddProjectOpen, usageVisible = true, onOpenSettings, onOpenArchive, navigation, updateAvailable, settingsOpen = false, onClose, onSearchQueryChange, onOpenSearchMatch }: Props) {
+  const subagentRows = useMemo(() => ({ subagents, selectedSubagentId, onSelectSubagent }), [subagents, selectedSubagentId, onSelectSubagent]);
   const { t } = useI18n();
   const [allSessions, setAllSessions] = useState<SessionInfo[]>([]);
   // Pinned session ids in sidebar order (server-side, shared by every device).
@@ -1924,6 +1923,7 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
             </div>
           )}
 
+          <SubagentRowsContext.Provider value={subagentRows}>
           {!loading && (pinnedSessions.length > 0 || (sessionDragActive && !filtersActive)) && (
             <PinnedSessionsGroup
               sessions={pinnedSessions}
@@ -2025,6 +2025,7 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
               </HostGroup>
             );
           })}
+          </SubagentRowsContext.Provider>
         </div>
 
       {/* Provider usage bar — pinned above Settings */}

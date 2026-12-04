@@ -92,6 +92,58 @@ function serveList(sessions, pinnedSessionIds, onArchive) {
   };
 }
 
+for (const pinned of [false, true]) {
+  test(`subagents belong to the selected ${pinned ? "pinned" : "workspace"} session, including a fork`, async () => {
+    serveList([parent, pinnedFork, session], pinned ? [pinnedFork.id] : []);
+    const subagent = { id: "Review.Tests", agent: "worker", index: 0, status: "started" };
+    const selected = [];
+    const props = {
+      selectedCwd: parent.cwd, selectedSessionId: session.id,
+      onSelectSession: (entry) => selected.push(entry.id),
+      onSelectSubagent: (agent) => selected.push(agent.id),
+      addProjectOpen: false, setAddProjectOpen: noop, onOpenArchive: noop,
+    };
+    const { rerender } = render(React.createElement(SessionSidebar, props));
+    const fork = await screen.findByRole("button", { name: pinnedFork.name });
+    rerender(React.createElement(SessionSidebar, { ...props, selectedSessionId: pinnedFork.id, subagents: [subagent] }));
+    const child = screen.getByRole("button", { name: /Review\.Tests.*Running/ });
+    assert.ok(fork.parentElement.parentElement.parentElement.contains(child), "the child sits under its own session row");
+    const user = userEvent.setup();
+    child.focus();
+    await user.keyboard("{Enter}");
+    assert.equal(selected.at(-1), subagent.id);
+
+    rerender(React.createElement(SessionSidebar, {
+      ...props, selectedSessionId: pinnedFork.id, subagents: [{ ...subagent, status: "completed" }], selectedSubagentId: subagent.id,
+    }));
+    assert.ok(screen.getByRole("button", { name: /Review\.Tests.*Done/, current: true }));
+    assert.equal(fork.hasAttribute("aria-current"), false);
+    await user.click(fork);
+    assert.equal(selected.at(-1), pinnedFork.id);
+    rerender(React.createElement(SessionSidebar, { ...props, selectedSessionId: pinnedFork.id, subagents: [subagent] }));
+    assert.ok(screen.getByRole("button", { name: pinnedFork.name, current: true }));
+    rerender(React.createElement(SessionSidebar, props));
+    assert.equal(screen.queryByRole("group", { name: "Subagents" }), null);
+  });
+}
+
+test("a long roster keeps running and open subagents visible and folds the finished ones", async () => {
+  serveList([parent, pinnedFork, session], []);
+  const roster = Array.from({ length: 7 }, (_, index) => ({ id: `Child${index}`, agent: "task", index, status: index === 0 ? "started" : "completed" }));
+  const props = {
+    selectedCwd: parent.cwd, selectedSessionId: session.id, onSelectSession: noop, onSelectSubagent: noop,
+    addProjectOpen: false, setAddProjectOpen: noop, onOpenArchive: noop,
+  };
+  const { rerender } = render(React.createElement(SessionSidebar, props));
+  await screen.findByRole("button", { name: session.name });
+  rerender(React.createElement(SessionSidebar, { ...props, subagents: roster, selectedSubagentId: "Child3" }));
+  const group = screen.getByRole("group", { name: "Subagents" });
+  const names = () => [...group.querySelectorAll("button[aria-label]")].map((button) => button.getAttribute("aria-label").split(" ")[0]);
+  assert.deepEqual(names(), ["Child0", "Child3"]);
+  await userEvent.setup().click(screen.getByRole("button", { name: "Completed (5)", expanded: false }));
+  assert.equal(names().length, 7);
+});
+
 async function openWorkspaceRowMenu(name) {
   const row = await waitFor(() => {
     const found = [...document.querySelectorAll(".sidebar-project-sessions .session-item-row")].find((element) => element.textContent.includes(name));

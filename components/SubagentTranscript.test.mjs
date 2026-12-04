@@ -13,7 +13,9 @@ mock.module("@/lib/agent-client", () => ({
   },
 }));
 const { cleanup, fireEvent, render, waitFor } = await import("@testing-library/react/pure.js");
-const { TaskBlock, CompletionBlock, SubagentDetails, SubagentTranscriptDialog, SubagentTranscriptRow } = await import("./SubagentTranscriptDialog.tsx");
+const { TaskBlock, CompletionBlock, SubagentDetails, SubagentTranscript } = await import("./SubagentTranscript.tsx");
+const child = { id: "StrictRunnerD2Luna", agent: "task", index: 0, status: "started", source: "live" };
+const readerProps = (transcriptVersion = 0) => ({ subagent: child, sessionId: "session-1", parentTitle: "Release notes", transcriptVersion, onBack() {} });
 
 const originalFetch = globalThis.fetch;
 afterEach(() => {
@@ -128,14 +130,8 @@ test("loads a live subagent transcript from disk without waiting for its agent c
     });
   };
 
-  const view = render(React.createElement(SubagentTranscriptDialog, {
-    subagent: { id: "StrictRunnerD2Luna", source: "live" },
-    sessionId: "session-1",
-    transcriptVersion: 0,
-    onClose() {},
-  }));
+  render(React.createElement(SubagentTranscript, readerProps()));
   await waitFor(() => assert.match(document.body.textContent, /Finished\./));
-  fireEvent.click(view.getByRole("button", { name: "Show transcript" }));
 
   await waitFor(() => assert.ok(requests.some((href) => href.includes("fromByte=0"))));
   assert.match(document.body.textContent, /First transcript message/);
@@ -156,14 +152,7 @@ test("shows an artifact reader error instead of an empty transcript", async () =
     });
   };
 
-  const view = render(React.createElement(SubagentTranscriptDialog, {
-    subagent: { id: "StrictRunnerD2Luna", source: "live" },
-    sessionId: "session-1",
-    transcriptVersion: 0,
-    onClose() {},
-  }));
-  await waitFor(() => assert.match(document.body.textContent, /Finished\./));
-  fireEvent.click(view.getByRole("button", { name: "Show transcript" }));
+  render(React.createElement(SubagentTranscript, readerProps()));
 
   await waitFor(() => assert.match(document.body.textContent, /Subagent transcript exceeds the readable size limit/));
 });
@@ -176,14 +165,7 @@ test("shows the error body from an unsuccessful transcript response", async () =
     return Response.json({ error: "Transcript storage is unavailable" }, { status: 500 });
   };
 
-  const view = render(React.createElement(SubagentTranscriptDialog, {
-    subagent: { id: "StrictRunnerD2Luna", source: "live" },
-    sessionId: "session-1",
-    transcriptVersion: 0,
-    onClose() {},
-  }));
-  await waitFor(() => assert.match(document.body.textContent, /Finished\./));
-  fireEvent.click(view.getByRole("button", { name: "Show transcript" }));
+  render(React.createElement(SubagentTranscript, readerProps()));
 
   await waitFor(() => assert.match(document.body.textContent, /Transcript storage is unavailable/));
 });
@@ -201,27 +183,40 @@ test("refreshes an open transcript while completion metadata is stalled", async 
       messages: pageRequests === 1 ? [{ role: "user", content: "First transcript message" }] : [],
     });
   };
-  const props = (transcriptVersion) => ({
-    subagent: { id: "StrictRunnerD2Luna", source: "live" },
-    sessionId: "session-1",
-    transcriptVersion,
-    onClose() {},
-  });
-
-  const view = render(React.createElement(SubagentTranscriptDialog, props(0)));
-  fireEvent.click(await view.findByRole("button", { name: "Show transcript" }));
+  const view = render(React.createElement(SubagentTranscript, readerProps(0)));
   await waitFor(() => assert.equal(pageRequests, 1));
 
-  view.rerender(React.createElement(SubagentTranscriptDialog, props(1)));
+  view.rerender(React.createElement(SubagentTranscript, readerProps(1)));
   await waitFor(() => assert.equal(pageRequests, 2), { timeout: 2_000 });
 });
 
-test("transcript rows cap tool-call input at the same 400-char budget as text", () => {
-  const big = "x".repeat(5000);
-  const html = renderToStaticMarkup(React.createElement(SubagentTranscriptRow, {
-    message: { role: "assistant", content: [{ type: "toolCall", toolName: "edit", input: { patch: big } }] },
-  }));
-  assert.match(html, /edit/);
-  assert.ok(html.length < 1000, `tool-call row must not render unbounded input JSON (got ${html.length} chars)`);
-  assert.doesNotMatch(html, new RegExp(`x{1000}`));
+test("pairs each tool call with its result and goes back to the parent", async () => {
+  globalThis.fetch = async (url) => String(url).includes("mode=completion")
+    ? new Response(null, { status: 404 })
+    : Response.json({
+      sessionFile: "/sessions/StrictRunnerD2Luna.jsonl",
+      fromByte: 0,
+      nextByte: 42,
+      totalBytes: 42,
+      messages: [
+        { role: "assistant", content: [{ type: "toolCall", toolCallId: "c1", toolName: "read", input: { path: "cache.ts" } }] },
+        { role: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "text", text: "export const ttl = 5;" }] },
+        { role: "toolResult", toolCallId: "orphan", toolName: "bash", content: [{ type: "text", text: "orphan output" }] },
+      ],
+    });
+  let back = 0;
+  const view = render(React.createElement(SubagentTranscript, { ...readerProps(), onBack: () => { back += 1; } }));
+  await waitFor(() => assert.match(document.body.textContent, /orphan output/));
+  assert.ok(view.getAllByText(/cache\.ts/).length > 0);
+  assert.equal(document.activeElement, view.getByRole("heading", { name: child.id }));
+  fireEvent.click(view.getByRole("button", { name: "Back to Release notes" }));
+  assert.equal(back, 1);
+});
+
+test("a child that has not written its transcript yet reads as empty, not failed", async () => {
+  globalThis.fetch = async () => new Response(null, { status: 404 });
+  const view = render(React.createElement(SubagentTranscript, readerProps()));
+  await waitFor(() => assert.match(document.body.textContent, /No messages yet/));
+  assert.equal(view.queryByRole("alert"), null);
+  assert.doesNotMatch(document.body.textContent, /No output yet/);
 });

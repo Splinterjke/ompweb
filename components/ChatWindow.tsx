@@ -13,7 +13,7 @@ import { ChatLiveTail } from "./ChatWindow-live-tail";
 import { HeldMessageView, MessageView } from "./MessageView";
 import { ChatInput, type ChatInputHandle } from "./ChatInput";
 import { ExtensionDialog } from "./ExtensionDialog";
-import { SubagentTranscriptDialog } from "./SubagentTranscriptDialog";
+import { SubagentTranscript } from "./SubagentTranscript";
 import { ChatMinimap, useMessageRefs } from "./ChatMinimap";
 import { ComposerPanels } from "./ComposerPanels";
 import { BtwHistoryDialog, type BtwPanelProps } from "./BtwPanel";
@@ -50,6 +50,9 @@ import { getFileName } from "@/lib/file-paths";
 
 interface Props {
   session: SessionInfo | null;
+  selectedSubagentId?: string;
+  onSelectSubagent: (agent: SubagentInfo | null) => void;
+  onSubagentsChange?: (agents: SubagentInfo[]) => void;
   newSessionCwd: string | null;
   /** Host a fresh chat starts on (this machine when absent). */
   newSessionHostId?: string;
@@ -399,7 +402,7 @@ const CommittedTranscript = memo(function CommittedTranscript({
   );
 });
 
-export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessionCreationId, newSessionPoolId, newSessionProjectId, newSessionInitialization, onNewSessionInitialization, hostStatus: channelHostStatus, hostLabel, newSessionWorkspace, toolCallsDefaultCollapsed = true, hideToolActivity = true, neverFoldActivity = false, showToolCallsUnfolded = false, expandThinkingByDefault = false, hideThinkingBlock = false, advisorDefault = false, onAgentEnd, onSessionCreated, onSessionForked, onSessionMoved, modelsRefreshKey, chatInputRef, sessionInfoContainer, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange, onSessionStatsChange, onSessionStatsPanelOpen, onProviderUsageContextChange, onGenerationSpeedChange, onOpenFile: onOpenWorkspaceFile, onOpenUrl, onOpenProviders, searchQuery = "", searchTarget = null, onSearchTargetHandled }: Props) {
+export function ChatWindow({ session, selectedSubagentId, onSelectSubagent, onSubagentsChange, newSessionCwd, newSessionHostId, newSessionCreationId, newSessionPoolId, newSessionProjectId, newSessionInitialization, onNewSessionInitialization, hostStatus: channelHostStatus, hostLabel, newSessionWorkspace, toolCallsDefaultCollapsed = true, hideToolActivity = true, neverFoldActivity = false, showToolCallsUnfolded = false, expandThinkingByDefault = false, hideThinkingBlock = false, advisorDefault = false, onAgentEnd, onSessionCreated, onSessionForked, onSessionMoved, modelsRefreshKey, chatInputRef, sessionInfoContainer, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange, onSessionStatsChange, onSessionStatsPanelOpen, onProviderUsageContextChange, onGenerationSpeedChange, onOpenFile: onOpenWorkspaceFile, onOpenUrl, onOpenProviders, searchQuery = "", searchTarget = null, onSearchTargetHandled }: Props) {
   const { t, tn } = useI18n();
   const fileSource = useMemo<WorkspaceFileSource>(() => ({
     hostId: session?.hostId ?? newSessionHostId ?? "local",
@@ -576,15 +579,15 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
   // matters: unmounting mid-run must not leave the module-global handler
   // pointing at this (now unmounted) instance's handleAbort.
   useEffect(() => {
-    registerAbortHandler(sessionBusy ? handleAbort : null);
+    registerAbortHandler(sessionBusy && !selectedSubagentId ? handleAbort : null);
     return () => registerAbortHandler(null);
-  }, [sessionBusy, handleAbort]);
+  }, [sessionBusy, handleAbort, selectedSubagentId]);
 
   // Cycle model / thinking level via ⌘/Ctrl+Alt+M and ⌘/Ctrl+Alt+T (RPC
   // cycle_model / cycle_thinking_level). Meta/Alt combos avoid clashing with
   // ordinary typing in the composer.
   useEffect(() => {
-    if (!session) return;
+    if (!session || selectedSubagentId) return;
     const handler = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || !e.altKey) return;
       const key = e.key.toLowerCase();
@@ -598,7 +601,7 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [session, handleCycleModel, handleCycleThinkingLevel]);
+  }, [session, selectedSubagentId, handleCycleModel, handleCycleThinkingLevel]);
 
   // --- Lazy-load historical messages ---
   // Only render the last N messages initially. When the user scrolls to the
@@ -613,14 +616,39 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
       setVisibleCount(VISIBLE_PAGE_SIZE);
     }
   }, [sessionKeyForPaging]);
-  const [selectedSubagent, setSelectedSubagent] = useState<SubagentInfo | null>(null);
+  useEffect(() => onSubagentsChange?.(subagents), [onSubagentsChange, subagents]);
+  const selectedSubagent = useMemo(() => selectedSubagentId ? agentLinkTarget([selectedSubagentId], subagents) : null, [selectedSubagentId, subagents]);
+  const openerRef = useRef<HTMLElement | null>(null);
+  const childNavRef = useRef({ selectedSubagentId, onSelectSubagent, setBtwHistoryOpen: btw.setHistoryOpen });
+  childNavRef.current = { selectedSubagentId, onSelectSubagent, setBtwHistoryOpen: btw.setHistoryOpen };
+  const openSubagent = useCallback((child: SubagentInfo) => {
+    const nav = childNavRef.current;
+    if (!nav.selectedSubagentId && document.activeElement instanceof HTMLElement) openerRef.current = document.activeElement;
+    nav.setBtwHistoryOpen(false);
+    nav.onSelectSubagent(child);
+  }, []);
+  const shownChildRef = useRef(selectedSubagentId);
+  useEffect(() => {
+    const returned = shownChildRef.current && !selectedSubagentId;
+    shownChildRef.current = selectedSubagentId;
+    if (!returned) return;
+    const opener = openerRef.current;
+    openerRef.current = null;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    if (opener?.isConnected && opener.getClientRects().length) opener.focus();
+    else scrollContainerRef.current?.focus({ preventScroll: true });
+  }, [selectedSubagentId, scrollContainerRef]);
+  const dialogId = extensionDialog?.id;
+  useEffect(() => {
+    if (dialogId && childNavRef.current.selectedSubagentId) childNavRef.current.onSelectSubagent(null);
+  }, [dialogId]);
   // Ref keeps the link handler stable so roster updates do not re-render every
   // MarkdownBody through the context.
   const subagentsRef = useRef(subagents);
   subagentsRef.current = subagents;
   const openAgentLink = useCallback((candidateIds: string[]) => {
-    setSelectedSubagent(agentLinkTarget(candidateIds, subagentsRef.current));
-  }, []);
+    openSubagent(agentLinkTarget(candidateIds, subagentsRef.current));
+  }, [openSubagent]);
   const [composerMinimized, setComposerMinimized] = useState(false);
   const minimizedExpandRef = useRef<HTMLButtonElement | null>(null);
   // True while the viewport is at/near the conversation bottom. Drives the
@@ -1031,7 +1059,7 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
       onFollowUp={agentRunning ? handleFollowUp : undefined}
       outbox={!isNew}
       isStreaming={sessionBusy}
-      submissionBlocked={editingEntryId !== null}
+      submissionBlocked={editingEntryId !== null || Boolean(selectedSubagentId)}
       model={displayModelValue}
       isAutoModelSelection={isAutoModelSelection}
       modelNames={modelNames}
@@ -1101,12 +1129,36 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
   const aboveEditorWidgets = extensionWidgets.filter((widget) => widget.placement !== "belowEditor");
   const belowEditorWidgets = extensionWidgets.filter((widget) => widget.placement === "belowEditor");
 
+  const childView = session && selectedSubagent ? (
+    <SubagentTranscript
+      key={`${session.id}:${selectedSubagent.id}`}
+      sessionId={session.id}
+      subagent={selectedSubagent}
+      parentTitle={session.name || session.firstMessage || session.id}
+      transcriptVersion={subagentTranscriptVersions[selectedSubagent.id] ?? 0}
+      events={subagentEvents[selectedSubagent.id]}
+      onBack={() => onSelectSubagent(null)}
+    />
+  ) : null;
+  const shell = (body: ReactNode) => (
+    <SpeechSynthesisProvider value={tts}>
+    <GithubRepoContext.Provider value={githubRepo}>
+    <AgentLinkContext.Provider value={openAgentLink}>
+    <WorkspaceFileContext.Provider value={fileSource}>
+    {childView}
+    {body}
+    </WorkspaceFileContext.Provider>
+    </AgentLinkContext.Provider>
+    </GithubRepoContext.Provider>
+    </SpeechSynthesisProvider>
+  );
+
   if (loading) {
-    return <WorkspaceState kind="loading" title={t("chatWindow.loadingSession")} />;
+    return shell(childView ? null : <WorkspaceState kind="loading" title={t("chatWindow.loadingSession")} />);
   }
 
   if (error && heldMessages.length === 0 && !(currentHostStatus && !isLinkUp(currentHostStatus))) {
-    return (
+    return shell(childView ? null : (
       <WorkspaceState
         kind="error"
         title={error}
@@ -1121,15 +1173,13 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
           </button>
         )}
       />
-    );
+    ));
   }
-  return (
-    <SpeechSynthesisProvider value={tts}>
-    <GithubRepoContext.Provider value={githubRepo}>
-    <AgentLinkContext.Provider value={openAgentLink}>
-    <WorkspaceFileContext.Provider value={fileSource}>
+  return shell(
     <div
       className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
+      inert={childView ? true : undefined}
+      style={childView ? { visibility: "hidden", position: "absolute", inset: 0 } : undefined}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -1166,14 +1216,6 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
           </svg>
         </div>
       )}
-
-      <SubagentTranscriptDialog
-        subagent={selectedSubagent}
-        sessionId={session?.id ?? sessionIdRef.current ?? null}
-        transcriptVersion={selectedSubagent ? (subagentTranscriptVersions[selectedSubagent.id] ?? 0) : 0}
-        events={selectedSubagent ? (subagentEvents[selectedSubagent.id] ?? []) : undefined}
-        onClose={() => setSelectedSubagent(null)}
-      />
 
       <BtwHistoryDialog
         open={btw.historyOpen}
@@ -1226,7 +1268,7 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
             {newSessionWorkspace}
             {hostBanner}
             <NoticeShelf notices={notices} onDismiss={dismissNotice} align="right" />
-            <ComposerPanels todoPhases={[]} subagents={[]} onSelectSubagent={setSelectedSubagent} btw={btwPanel} />
+            <ComposerPanels todoPhases={[]} subagents={[]} onSelectSubagent={openSubagent} btw={btwPanel} />
             {/* ChatInput insets itself by CHAT_COLUMN_PADDING; cancel this column's
                 padding so the composer matches its in-session width. */}
             <div style={{ margin: `0 -${CHAT_COLUMN_PADDING}px` }}>{chatInputElement}</div>
@@ -1442,7 +1484,7 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
             <ComposerPanels
               todoPhases={todoPhases}
               subagents={subagents}
-              onSelectSubagent={setSelectedSubagent}
+              onSelectSubagent={openSubagent}
               btw={btwPanel}
               liveStatus={composerStatusText}
             />
@@ -1457,10 +1499,6 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
       </>
       )}
       </div>
-    </WorkspaceFileContext.Provider>
-    </AgentLinkContext.Provider>
-    </GithubRepoContext.Provider>
-    </SpeechSynthesisProvider>
   );
 }
 

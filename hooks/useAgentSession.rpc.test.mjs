@@ -420,7 +420,7 @@ const toastCalls = testToastCalls;
 const { MessageView } = await import("@/components/MessageView");
 const { translate } = await import("@/lib/i18n");
 const { ChatWindow } = await import("@/components/ChatWindow");
-const { SubagentTranscriptDialog } = await import("@/components/SubagentTranscriptDialog");
+const { SubagentTranscript } = await import("@/components/SubagentTranscript");
 const { SessionSidebar } = await import("@/components/SessionSidebar");
 const { AppShell } = await import("@/components/AppShell");
 const { FileExplorer } = await import("@/components/FileExplorer");
@@ -3367,15 +3367,15 @@ for (const [status, endRun] of [["completed", false], ["failed", false], ["abort
           : [{ role: "user", content: "Initial transcript message" }],
       });
     };
-    const dialog = () => React.createElement(SubagentTranscriptDialog, {
+    const reader = () => React.createElement(SubagentTranscript, {
       subagent: child,
       sessionId: "s1",
+      parentTitle: "Parent",
       transcriptVersion: w.latest.subagentTranscriptVersions[child.id] ?? 0,
-      onClose() {},
+      onBack() {},
     });
-    const view = ownRoot(render(dialog()));
+    const view = ownRoot(render(reader()));
     await until(() => document.body.textContent.includes("Partial child result"), "initial completion loads");
-    await act(async () => { fireEvent.click(view.getByRole("button", { name: "Show transcript" })); });
     await until(() => document.body.textContent.includes("Initial transcript message"), "initial transcript loads");
 
     // No subagent_event reaches the browser after its last partial read.
@@ -3384,7 +3384,7 @@ for (const [status, endRun] of [["completed", false], ["failed", false], ["abort
       es.emit({ type: "subagent_lifecycle", payload: { id: child.id, status } });
       if (endRun) es.emit({ type: "agent_end", isTerminal: true });
     });
-    view.rerender(dialog());
+    view.rerender(reader());
     await until(() => document.body.textContent.includes("Final transcript message"), "lifecycle completion must refresh the still-open transcript");
     await until(() => document.body.textContent.includes("Final child result"), "lifecycle completion must refresh the result too");
     assert.match(document.body.textContent, /Initial transcript message/, "the refresh appends without losing earlier messages");
