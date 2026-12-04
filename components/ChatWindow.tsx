@@ -1238,6 +1238,7 @@ export function ChatWindow({ session, selectedSubagentId, onSelectSubagent, onSu
         <ExtensionCustomPanel
           request={extensionCustomUi}
           onInput={sendExtensionCustomInput}
+          shown={!childView}
         />
       )}
 
@@ -1697,9 +1698,11 @@ function renderAnsiLine(line: string, keyPrefix: string): ReactNode[] {
 function ExtensionCustomPanel({
   request,
   onInput,
+  shown,
 }: {
   request: UiCustomFrame;
   onInput: (request: UiCustomFrame, data: string) => void;
+  shown: boolean;
 }) {
   const { t } = useI18n();
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -1710,8 +1713,8 @@ function ExtensionCustomPanel({
   });
 
   useEffect(() => {
-    inputRef.current?.focus();
-  }, [request.id]);
+    if (shown) inputRef.current?.focus();
+  }, [request.id, shown]);
 
   return (
     <div
