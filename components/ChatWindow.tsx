@@ -639,9 +639,10 @@ export function ChatWindow({ session, selectedSubagentId, onSelectSubagent, onSu
     else scrollContainerRef.current?.focus({ preventScroll: true });
   }, [selectedSubagentId, scrollContainerRef]);
   const dialogId = extensionDialog?.id;
+  const customUiId = extensionCustomUi?.id;
   useEffect(() => {
-    if (dialogId && childNavRef.current.selectedSubagentId) childNavRef.current.onSelectSubagent(null);
-  }, [dialogId]);
+    if ((dialogId !== undefined || customUiId !== undefined) && childNavRef.current.selectedSubagentId) childNavRef.current.onSelectSubagent(null);
+  }, [dialogId, customUiId]);
   // Ref keeps the link handler stable so roster updates do not re-render every
   // MarkdownBody through the context.
   const subagentsRef = useRef(subagents);

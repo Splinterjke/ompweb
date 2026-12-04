@@ -1387,6 +1387,7 @@ export function AppShell({ appName }: { appName: string }) {
     setSystemPrompt(null);
     setSystemPromptLoading(false);
     setInitialSessionRestored(true);
+    if (subagentId) setActiveTopPanel(null);
     if (isRestore) {
       // Suppress the redundant sessionKey bump that would come from the
       // onCwdChange effect firing after setSelectedCwd in the sidebar. We
