@@ -197,13 +197,16 @@ function transcriptMessage(message: AgentMessage): AgentMessage {
   return message;
 }
 
-export function SubagentTranscript({ subagent, sessionId, parentTitle, transcriptVersion, events, onBack }: {
+export function SubagentTranscript({ subagent, sessionId, parentTitle, transcriptVersion, events, onBack, toolCallsDefaultCollapsed, expandThinkingByDefault, hideThinking }: {
   subagent: SubagentInfo;
   sessionId: string;
   parentTitle: string;
   transcriptVersion: number;
   events?: SubagentActivityEvent[];
   onBack: () => void;
+  toolCallsDefaultCollapsed?: boolean;
+  expandThinkingByDefault?: boolean;
+  hideThinking?: boolean;
 }) {
   const { t } = useI18n();
   const heading = useRef<HTMLHeadingElement>(null);
@@ -282,7 +285,7 @@ export function SubagentTranscript({ subagent, sessionId, parentTitle, transcrip
           {transcript.settled && !messages.some((message) => message.role === "user") && <TaskBlock task={subagent.task ?? subagent.assignment ?? progress?.task ?? ""} sourceSessionId={sessionId} />}
           {messages.map((message, i) => {
             if (message.role !== "toolResult") {
-              return <MessageView key={i} message={message} toolResults={toolResults} sessionId={sessionId} showTimestamp prevTimestamp={messages[i - 1]?.timestamp} />;
+              return <MessageView key={i} message={message} toolResults={toolResults} sessionId={sessionId} showTimestamp prevTimestamp={messages[i - 1]?.timestamp} toolCallsDefaultCollapsed={toolCallsDefaultCollapsed} expandThinkingByDefault={expandThinkingByDefault} hideThinking={hideThinking} />;
             }
             if (calls.has(message.toolCallId)) return null;
             const text = typeof message.content === "string" ? message.content : message.content?.flatMap((b) => b.type === "text" ? [b.text] : []).join("\n");

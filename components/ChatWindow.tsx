@@ -1138,6 +1138,9 @@ export function ChatWindow({ session, selectedSubagentId, onSelectSubagent, onSu
       transcriptVersion={subagentTranscriptVersions[selectedSubagent.id] ?? 0}
       events={subagentEvents[selectedSubagent.id]}
       onBack={() => onSelectSubagent(null)}
+      toolCallsDefaultCollapsed={toolCallsDefaultCollapsed}
+      expandThinkingByDefault={expandThinkingByDefault}
+      hideThinking={hideThinkingBlock}
     />
   ) : null;
   const shell = (body: ReactNode) => (

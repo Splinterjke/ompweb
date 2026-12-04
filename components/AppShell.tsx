@@ -1374,7 +1374,10 @@ export function AppShell({ appName }: { appName: string }) {
       if (!subagentId) requestAnimationFrame(() => chatInputRef.current?.focus());
     }
     if (!isRestore && selectedSession && sameSessionTarget(session, selectedSession)) {
-      if (childId !== subagentId) router.replace(sessionNavigationUrl(session, subagentId));
+      if (childId !== subagentId) {
+        setActiveTopPanel(null);
+        router.replace(sessionNavigationUrl(session, subagentId));
+      }
       return;
     }
     setNewSessionCwd(null);
