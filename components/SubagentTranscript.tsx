@@ -249,6 +249,18 @@ export function SubagentTranscript({ subagent, sessionId, parentTitle, transcrip
     }
     return ids;
   }, [messages]);
+  const scroller = useRef<HTMLDivElement>(null);
+  const sentinel = useRef<HTMLParagraphElement>(null);
+  const pageEnd = page?.hasMore && !transcript.error ? page.nextByte : null;
+  const { loading: pageLoading, refresh: loadPage } = transcript;
+  useEffect(() => {
+    if (pageEnd === null || pageLoading || !sentinel.current) return;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) loadPage();
+    }, { root: scroller.current, rootMargin: "0px 0px 600px 0px" });
+    observer.observe(sentinel.current);
+    return () => observer.disconnect();
+  }, [pageEnd, pageLoading, loadPage]);
   const { progress, result } = subagent;
   const live = subagent.source !== "history";
   const tokens = formatTokens(progress?.tokens);
@@ -270,7 +282,7 @@ export function SubagentTranscript({ subagent, sessionId, parentTitle, transcrip
           </span>
         </div>
       </header>
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5" data-selection-scope="chat">
+      <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto px-4 py-5" data-selection-scope="chat">
         <div className="mx-auto flex w-full min-w-0 flex-col gap-4" style={{ maxWidth: CHAT_COLUMN_MAX_WIDTH, overflowWrap: "anywhere" }}>
           <div className="border-b border-border pb-4">
             {subagent.description && <p className="text-sm">{subagent.description}</p>}
@@ -299,9 +311,10 @@ export function SubagentTranscript({ subagent, sessionId, parentTitle, transcrip
           {transcript.error && <p role="alert" className="text-xs" style={{ color: "var(--status-error)" }}>{transcript.error}</p>}
           {!messages.length && !transcript.error && transcript.settled && <p className="text-sm text-text-dim">{t("subagentTranscript.noMessages")}</p>}
           {!transcript.settled && <p className="text-xs text-text-dim">{t("subagentTranscript.loading")}</p>}
-          {(page?.hasMore || transcript.error) && (
-            <button type="button" className="settings-back self-start" disabled={transcript.loading} onClick={transcript.refresh}>{t(transcript.error ? "chatWindow.retry" : "subagentTranscript.loadMore")}</button>
+          {transcript.error && (
+            <button type="button" className="settings-back self-start" disabled={transcript.loading} onClick={transcript.refresh}>{t("chatWindow.retry")}</button>
           )}
+          {pageEnd !== null && <p ref={sentinel} className="text-xs text-text-dim" style={{ minHeight: 1 }}>{transcript.loading ? t("subagentTranscript.loading") : null}</p>}
           {live && !output.completion && !!events?.length && (
             <ul className="grid gap-1 font-mono text-xs text-text-muted" aria-live="polite">
               {events.slice(-4).map((event, i) => <li key={i} className={event.kind === "tool" ? "text-accent" : undefined}>{event.label}</li>)}

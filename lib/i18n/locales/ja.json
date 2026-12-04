@@ -655,7 +655,6 @@
   "subagentTranscript.back": "「{title}」に戻る",
   "subagentTranscript.noMessages": "まだメッセージがありません",
   "subagentTranscript.loading": "読み込み中…",
-  "subagentTranscript.loadMore": "さらに読み込む",
   "subagentTranscript.taskLabel": "タスク",
   "subagentTranscript.modelLabel": "モデル",
   "subagentTranscript.effortLabel": "思考",

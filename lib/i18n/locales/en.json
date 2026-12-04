@@ -676,7 +676,6 @@
   "subagentTranscript.back": "Back to {title}",
   "subagentTranscript.noMessages": "No messages yet",
   "subagentTranscript.loading": "Loading…",
-  "subagentTranscript.loadMore": "Load more",
   "subagentTranscript.taskLabel": "Task",
   "subagentTranscript.modelLabel": "model",
   "subagentTranscript.effortLabel": "effort",

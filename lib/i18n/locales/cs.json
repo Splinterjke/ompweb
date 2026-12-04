@@ -677,7 +677,6 @@
   "subagentTranscript.back": "Zpět na {title}",
   "subagentTranscript.noMessages": "Zatím žádné zprávy",
   "subagentTranscript.loading": "Načítání…",
-  "subagentTranscript.loadMore": "Načíst další",
   "subagentTranscript.taskLabel": "Úkol",
   "subagentTranscript.modelLabel": "model",
   "subagentTranscript.effortLabel": "úsilí",

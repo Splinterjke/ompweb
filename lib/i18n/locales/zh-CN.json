@@ -655,7 +655,6 @@
   "subagentTranscript.back": "返回“{title}”",
   "subagentTranscript.noMessages": "暂无消息",
   "subagentTranscript.loading": "加载中…",
-  "subagentTranscript.loadMore": "加载更多",
   "subagentTranscript.taskLabel": "任务",
   "subagentTranscript.modelLabel": "模型",
   "subagentTranscript.effortLabel": "思考",

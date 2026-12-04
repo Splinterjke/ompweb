@@ -676,7 +676,6 @@
   "subagentTranscript.back": "返回「{title}」",
   "subagentTranscript.noMessages": "尚無訊息",
   "subagentTranscript.loading": "載入中…",
-  "subagentTranscript.loadMore": "載入更多",
   "subagentTranscript.taskLabel": "任務",
   "subagentTranscript.modelLabel": "模型",
   "subagentTranscript.effortLabel": "推論投入度",

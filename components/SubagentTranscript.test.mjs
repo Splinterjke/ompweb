@@ -220,3 +220,31 @@ test("a child that has not written its transcript yet reads as empty, not failed
   assert.equal(view.queryByRole("alert"), null);
   assert.doesNotMatch(document.body.textContent, /No output yet/);
 });
+
+test("later transcript pages load as the end comes into view, without a button", async (t) => {
+  const observed = [];
+  globalThis.IntersectionObserver = class {
+    constructor(callback) { this.callback = callback; }
+    observe(target) { observed.push(target); queueMicrotask(() => this.callback([{ isIntersecting: true, target }])); }
+    disconnect() {}
+  };
+  t.after(() => { delete globalThis.IntersectionObserver; });
+  const pages = {
+    0: { fromByte: 0, nextByte: 42, messages: [{ role: "user", content: "First page" }] },
+    42: { fromByte: 42, nextByte: 90, messages: [{ role: "assistant", content: [{ type: "text", text: "Second page" }] }] },
+  };
+  const requested = [];
+  globalThis.fetch = async (url) => {
+    const href = String(url);
+    if (href.includes("mode=completion")) return new Response(null, { status: 404 });
+    const from = Number(new URL(href, "http://x").searchParams.get("fromByte"));
+    requested.push(from);
+    return Response.json({ sessionFile: "/sessions/StrictRunnerD2Luna.jsonl", totalBytes: 90, ...pages[from] });
+  };
+  const view = render(React.createElement(SubagentTranscript, readerProps()));
+  await waitFor(() => assert.match(document.body.textContent, /Second page/));
+  assert.deepEqual(requested, [0, 42]);
+  assert.match(document.body.textContent, /First page/);
+  assert.equal(view.queryByRole("button", { name: /load more/i }), null);
+  assert.ok(observed.length > 0);
+});
