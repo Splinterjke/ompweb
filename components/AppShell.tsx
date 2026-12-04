@@ -41,6 +41,7 @@ import type { WorkspaceFileSource } from "@/lib/workspace-types";
 import { buildAtMentionText, buildFileAtMentionsText, buildFileLineMentionText } from "@/lib/file-fuzzy";
 import { findSessionTarget, getInitialNavigation, initialSessionMatches, sameSessionTarget, sessionNavigationUrl } from "@/lib/initial-navigation";
 import type { SubagentInfo } from "@/lib/subagent-types";
+import { agentLinkTarget } from "@/lib/agent-links";
 import { comparableProjectPath } from "@/lib/comparable-path";
 import { foldedHostProjectKey, hostProjectKey, LOCAL_HOST_ID, remoteHostId, projectIdentity, projectTargetId } from "@/lib/project-ordering";
 import { isClusterTarget } from "@/lib/hosts/cluster";
@@ -163,6 +164,9 @@ export function AppShell({ appName }: { appName: string }) {
     const shape = agents.map((agent) => `${agent.id}:${agent.status}:${agent.source}`).join();
     setRoster((prev) => prev?.parent === selectedSession && prev.shape === shape ? prev : { parent: selectedSession, agents, shape });
   }, [selectedSession]);
+  const openChild = useMemo(() => childId
+    ? agentLinkTarget([childId], roster && selectedSession && sameSessionTarget(roster.parent, selectedSession) ? roster.agents : [])
+    : undefined, [childId, roster, selectedSession]);
   // Sessions opened in tabs above the chat: every visited session joins, in
   // visit order; closing a tab only forgets it here, never deletes it.
   const [openSessionTabs, setOpenSessionTabs] = useState<SessionTab[]>(() => loadSessionTabs());
@@ -2101,8 +2105,7 @@ export function AppShell({ appName }: { appName: string }) {
   const sidebarContent = (
     <SessionSidebar
       selectedSessionId={selectedSession?.id ?? null}
-      subagents={roster && selectedSession && sameSessionTarget(roster.parent, selectedSession) ? roster.agents : undefined}
-      selectedSubagentId={childId}
+      subagent={openChild}
       onSelectSubagent={selectChild}
       optimisticSession={selectedSession?.path === "" ? selectedSession : null}
       onSelectSession={handleSelectSession}

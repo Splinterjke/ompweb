@@ -118,13 +118,13 @@ test("a session that finishes while it is open never shows the check", async () 
 
 test("a session that finishes while one of its subagents is shown keeps the check until it is shown again", async () => {
   localStorage.setItem("omp-web:expanded-projects", JSON.stringify([PROJECT]));
-  const props = { selectedSessionId: "s-open", selectedSubagentId: "Child", onSelectSession: () => {}, addProjectOpen: false, setAddProjectOpen: () => {}, onOpenArchive: () => {}, skipInitialProjectSelection: true };
+  const props = { selectedSessionId: "s-open", subagent: { id: "Child", agent: "task", index: 0, status: "started" }, onSelectSubagent: () => {}, onSelectSession: () => {}, addProjectOpen: false, setAddProjectOpen: () => {}, onOpenArchive: () => {}, skipInitialProjectSelection: true };
   const view = render(React.createElement(SessionSidebar, props));
   await screen.findByText("Seen task");
   deliverRunning(["s-open"]);
   deliverRunning([]);
   await waitFor(() => assert.equal(hasCheck("Open task"), true));
-  view.rerender(React.createElement(SessionSidebar, { ...props, selectedSubagentId: undefined }));
+  view.rerender(React.createElement(SessionSidebar, { ...props, subagent: undefined }));
   await waitFor(() => assert.equal(hasCheck("Open task"), false));
   assert.equal(localStorage.getItem(UNREAD_KEY), null);
 });

@@ -1578,7 +1578,7 @@ during the wait.
   inside the roster, collapsed on every mount (not persisted).
   Subagent chips carry live state (pulsing dot while `started`, check/alert/ban
   for terminal states) fed by the same `subagent_lifecycle`/`subagent_progress`
-  SSE frames; a chip opens the same child as its sidebar row. `TodoList` keeps a
+  SSE frames; a chip opens the child view, and only the open child appears under its parent in the sidebar. `TodoList` keeps a
   non-collapsible default (`collapsible` prop) for SSR tests.
 
 ### Side questions (`/btw`, `lib/btw.ts`, `hooks/useBtw.ts`, `components/BtwPanel.tsx`)

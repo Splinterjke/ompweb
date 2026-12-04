@@ -739,44 +739,27 @@ function PinnedSessionsGroup({
 }
 
 export interface SubagentRowsProps {
-  subagents?: SubagentInfo[];
-  selectedSubagentId?: string | null;
+  subagent?: SubagentInfo;
   onSelectSubagent?: (subagent: SubagentInfo) => void;
 }
 
 export const SubagentRowsContext = createContext<SubagentRowsProps | null>(null);
 
-function SubagentRows({ subagents, selectedSubagentId, onSelectSubagent, depth }: SubagentRowsProps & { depth: number }) {
+function SubagentRow({ subagent, onSelectSubagent, depth }: Required<SubagentRowsProps> & { depth: number }) {
   const { t } = useI18n();
-  const [showDone, setShowDone] = useState(false);
-  if (!subagents?.length || !onSelectSubagent) return null;
-  const done = subagents.length > 5 ? subagents.filter((subagent) => subagent.status !== "started" && subagent.id !== selectedSubagentId) : [];
-  const rows = showDone ? subagents : subagents.filter((subagent) => !done.includes(subagent));
   return (
-    <div role="group" aria-label={t("chatWindow.subagentsPanel")} style={{ marginInlineStart: 34 + depth * 14 }}>
-      {rows.map((subagent) => {
-        const label = `${subagent.id} · ${t("subagentTranscript.title")} · ${t(`chatWindow.subagentState.${subagent.status}`)}`;
-        return (
-          <button
-            key={subagent.id}
-            type="button"
-            className="session-item-row session-item-button sidebar-subagent"
-            aria-label={label}
-            aria-current={subagent.id === selectedSubagentId ? "true" : undefined}
-            title={subagent.task ?? subagent.description ?? label}
-            onClick={() => onSelectSubagent(subagent)}
-          >
-            <SubagentStatusIcon status={subagent.status} live={subagent.source !== "history"} />
-            <span className="truncate">{subagent.id}</span>
-          </button>
-        );
-      })}
-      {done.length > 0 && (
-        <button type="button" className="session-item-row session-item-button sidebar-subagent" aria-expanded={showDone} onClick={() => setShowDone((open) => !open)}>
-          {showDone ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
-          <span className="truncate">{t("chatWindow.completedSubagents", { count: done.length })}</span>
-        </button>
-      )}
+    <div style={{ marginInlineStart: 34 + depth * 14 }}>
+      <button
+        type="button"
+        className="session-item-row session-item-button sidebar-subagent"
+        aria-label={`${subagent.id} · ${t("subagentTranscript.title")} · ${t(`chatWindow.subagentState.${subagent.status}`)}`}
+        aria-current="true"
+        title={subagent.task ?? subagent.description}
+        onClick={() => onSelectSubagent(subagent)}
+      >
+        <SubagentStatusIcon status={subagent.status} live={subagent.source !== "history"} />
+        <span className="truncate">{subagent.id}</span>
+      </button>
     </div>
   );
 }
@@ -892,7 +875,7 @@ const SessionTreeItem = memo(function SessionTreeItem({
         )}
         <SessionItem
           session={node.session}
-          isSelected={isSelected && !subagentRows?.selectedSubagentId}
+          isSelected={isSelected && !subagentRows?.subagent}
           isRunning={isRunning}
           isAwaitingInput={isAwaitingInput}
           isUnread={isUnread}
@@ -916,7 +899,7 @@ const SessionTreeItem = memo(function SessionTreeItem({
           hostNode={hostNode}
         />
       </div>
-      {subagentRows && <SubagentRows {...subagentRows} depth={depth} />}
+      {subagentRows?.subagent && subagentRows.onSelectSubagent && <SubagentRow subagent={subagentRows.subagent} onSelectSubagent={subagentRows.onSelectSubagent} depth={depth} />}
       {matchesOpen && searchQuery && onOpenSearchMatch && (
         <SessionSearchMatches key={searchQuery} sessionId={sessionId} query={searchQuery} depth={depth} onOpen={handleOpenMatch} />
       )}
