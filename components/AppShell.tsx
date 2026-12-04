@@ -827,13 +827,15 @@ export function AppShell({ appName }: { appName: string }) {
     activeSelectedSessionId ? { id: activeSelectedSessionId, hostId: activeSelectedSessionHostId } : null,
   );
   const activeSettingsTabRef = useRef(settingsTab);
+  const childIdRef = useRef(childId);
   const archiveRetryTimerRef = useRef<TimerHandle | undefined>(undefined);
   useEffect(() => () => clearTimeout(archiveRetryTimerRef.current), []);
   useLayoutEffect(() => {
     activeSessionIdRef.current = activeSelectedSessionId;
     activeSessionTargetRef.current = activeSelectedSessionId ? { id: activeSelectedSessionId, hostId: activeSelectedSessionHostId } : null;
     activeSettingsTabRef.current = settingsTab;
-  }, [activeSelectedSessionId, activeSelectedSessionHostId, settingsTab]);
+    childIdRef.current = childId;
+  }, [activeSelectedSessionId, activeSelectedSessionHostId, settingsTab, childId]);
   const handleSessionStatsChange = useCallback((stats: SessionStatsInfo | null) => {
     setSessionStats(stats);
   }, []);
@@ -1811,8 +1813,8 @@ export function AppShell({ appName }: { appName: string }) {
     if (pendingCrossHostToolsRef.current.has(key)) return;
     const controller = new AbortController();
     pendingCrossHostToolsRef.current.set(key, controller);
-    // Full-page Settings hides the chat, so its session counts as not viewed.
-    const viewing = () => call.sessionId === activeSessionIdRef.current && !activeSettingsTabRef.current;
+    // Full-page Settings and a shown subagent hide the chat, so its session counts as not viewed.
+    const viewing = () => call.sessionId === activeSessionIdRef.current && !activeSettingsTabRef.current && !childIdRef.current;
 
     try {
       const { text, isError } = await runHostTool(call.toolName, call.arguments, {
