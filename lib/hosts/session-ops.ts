@@ -67,7 +67,7 @@ import {
 } from "../session-reader";
 import type { SessionHistoryCursor } from "../session-sync";
 import { extractSubagentHistory, readCompletionArtifact, readSubagentTranscriptPage, resolveSubagentArtifact, subagentTranscriptPath } from "../subagent-history";
-import { SUBAGENT_ID_RE } from "../subagent-types";
+import { isValidSubagentId } from "../subagent-types";
 import { isRecord } from "../type-guards";
 import type { ArchivedSessionInfo, ManagedProject, ProjectLaunchConfig, SessionContext, SessionInfo, SessionTitleSource } from "../types";
 import { invalidateUsageCache, parseSessionUsage, USAGE_PARSER_VERSION } from "../usage-service";
@@ -177,17 +177,6 @@ const reservedRestores = new Set<string>();
 const MAX_RESERVED_RESTORES = 256;
 /** Claim tokens whose restore is running in this process, set before its first await. */
 const runningRestores = new Set<string>();
-
-const SUBAGENT_ID_MAX_LENGTH = 100;
-
-// Subagent ids are AdjectiveNoun names, optionally dotted for nested spawns
-// (OMP allocates hierarchical ids like `Parent.Child`). The grammar bounds the
-// value, rejects empty segments and traversal forms, and guarantees the joined
-// path cannot escape the sibling dir; symlink escapes are additionally blocked
-// by realpath confinement (resolveSubagentArtifact).
-export function isValidSubagentId(subagentId: string): boolean {
-  return SUBAGENT_ID_RE.test(subagentId) && subagentId.length <= SUBAGENT_ID_MAX_LENGTH;
-}
 
 /** Header-less files: tell "too large" from "missing or malformed" (the bounded header read returns null for both). */
 function unreadableSession(filePath: string): OpResult<never> {

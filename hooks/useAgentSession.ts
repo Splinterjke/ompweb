@@ -3375,8 +3375,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       case "subagent_event": {
         // An events-level subscription embeds raw child-session events here.
         // The transcript remains paged on the server; a per-child revision
-        // tells an open dialog to fetch only the appended byte range. Also
-        // keep a bounded live-activity buffer for the transcript dialog.
+        // tells an open subagent view to fetch only the appended byte range. Also
+        // keep a bounded live-activity buffer for that view.
         const payload = event.payload as { id?: unknown; event?: unknown } | undefined;
         const subagentId = typeof payload?.id === "string" ? payload.id : null;
         if (subagentId) {

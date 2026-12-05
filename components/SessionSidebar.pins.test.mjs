@@ -92,6 +92,35 @@ function serveList(sessions, pinnedSessionIds, onArchive) {
   };
 }
 
+for (const pinned of [false, true]) {
+  test(`an open subagent sits under its ${pinned ? "pinned" : "workspace"} session, including a fork`, async () => {
+    serveList([parent, pinnedFork, session], pinned ? [pinnedFork.id] : []);
+    const subagent = { id: "Review.Tests", agent: "worker", index: 0, status: "started" };
+    const selected = [];
+    const props = {
+      selectedCwd: parent.cwd, selectedSessionId: pinnedFork.id,
+      onSelectSession: (entry) => selected.push(entry.id),
+      onSelectSubagent: (agent) => selected.push(agent.id),
+      addProjectOpen: false, setAddProjectOpen: noop, onOpenArchive: noop,
+    };
+    const { rerender } = render(React.createElement(SessionSidebar, props));
+    const fork = await screen.findByRole("button", { name: pinnedFork.name, current: true });
+    assert.equal(screen.queryByRole("button", { name: /Review\.Tests/ }), null, "no subagent rows while the session itself is shown");
+
+    rerender(React.createElement(SessionSidebar, { ...props, subagent }));
+    const child = screen.getByRole("button", { name: /Review\.Tests.*Running/, current: true });
+    assert.ok(fork.parentElement.parentElement.parentElement.contains(child), "the child sits under its own session row");
+    assert.equal(fork.hasAttribute("aria-current"), false);
+    const user = userEvent.setup();
+    await user.click(fork);
+    assert.equal(selected.at(-1), pinnedFork.id);
+
+    rerender(React.createElement(SessionSidebar, props));
+    assert.equal(screen.queryByRole("button", { name: /Review\.Tests/ }), null, "the child row leaves with the child view");
+    assert.ok(screen.getByRole("button", { name: pinnedFork.name, current: true }));
+  });
+}
+
 async function openWorkspaceRowMenu(name) {
   const row = await waitFor(() => {
     const found = [...document.querySelectorAll(".sidebar-project-sessions .session-item-row")].find((element) => element.textContent.includes(name));

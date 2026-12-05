@@ -1,16 +1,22 @@
+import { isValidSubagentId } from "./subagent-types";
+
 export interface InitialNavigation {
   requestedCwd: string | null;
   sessionId: string | null;
   hostId?: string;
+  subagentId?: string;
 }
 
 export function getInitialNavigation(searchParams: Pick<URLSearchParams, "get">): InitialNavigation {
   const requestedCwd = searchParams.get("cwd")?.trim() || null;
   const hostId = searchParams.get(requestedCwd ? "hostId" : "host");
+  const sessionId = requestedCwd ? null : searchParams.get("session");
+  const child = sessionId && searchParams.get("subagent");
 
   return {
     requestedCwd,
-    sessionId: requestedCwd ? null : searchParams.get("session"),
+    sessionId,
+    ...(child && isValidSubagentId(child) ? { subagentId: child } : {}),
     ...(hostId !== null ? { hostId } : {}),
   };
 }
@@ -29,8 +35,9 @@ export function sameSessionTarget(left: SessionTarget, right: SessionTarget): bo
   return left.id === right.id && (left.hostId ?? "local") === (right.hostId ?? "local");
 }
 
-export function sessionNavigationUrl(session: SessionTarget): string {
-  return `?session=${encodeURIComponent(session.id)}&host=${encodeURIComponent(session.hostId ?? "local")}`;
+export function sessionNavigationUrl(session: SessionTarget, subagentId?: string): string {
+  const url = `?session=${encodeURIComponent(session.id)}&host=${encodeURIComponent(session.hostId ?? "local")}`;
+  return subagentId ? `${url}&subagent=${encodeURIComponent(subagentId)}` : url;
 }
 
 export function findSessionTarget<T extends SessionTarget>(

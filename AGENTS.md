@@ -265,7 +265,7 @@ components/
   BtwPanel.tsx        /btw side-question panel (stream, cancel, copy, follow-up) + history dialog
   SessionSearchMatches.tsx  a search result's hits under its sidebar row (10 at a time + "Load more…")
   TodoList.tsx        todo phase grid with preview/show-all (used by ComposerPanels)
-  SubagentTranscriptDialog.tsx  task + final output summary dialog (wide, screen-adaptive)
+  SubagentTranscript.tsx  read-only conversation in the main pane; the parent ChatWindow stays mounted
   MessageView.tsx     renders one message (user/assistant/toolCall/toolResult)
   CommandPalette.tsx  ⌘K/Ctrl+K palette (cmdk): session switch, new session, theme
   ImageLightbox.tsx   click-to-preview lightbox for chat images (ClickableImage)
@@ -1578,7 +1578,7 @@ during the wait.
   inside the roster, collapsed on every mount (not persisted).
   Subagent chips carry live state (pulsing dot while `started`, check/alert/ban
   for terminal states) fed by the same `subagent_lifecycle`/`subagent_progress`
-  SSE frames; clicking a chip opens the transcript dialog. `TodoList` keeps a
+  SSE frames; a chip opens the child view, and only the open child appears under its parent in the sidebar. `TodoList` keeps a
   non-collapsible default (`collapsible` prop) for SSR tests.
 
 ### Side questions (`/btw`, `lib/btw.ts`, `hooks/useBtw.ts`, `components/BtwPanel.tsx`)
@@ -1630,7 +1630,7 @@ during the wait.
   composer chips surface the current activity + telemetry line; retry
   (`⟳ retrying N/M`) takes precedence over the tool line. `subagent_event`
   frames also feed a bounded per-subagent activity buffer shown in the
-  transcript dialog.
+  child transcript.
 - **Roster hydration**: `get_subagents` snapshots (which carry progress)
   rehydrate the roster after every event-stream reconnect (`refreshSubagentRoster`,
   wired into mount, send, and the reconcile poll), even when the same stream has
@@ -1646,11 +1646,10 @@ during the wait.
   the roster from disk (`extractSubagentHistory`, result fields win over the
   mid-run snapshot), so past/finished runs show in the composer panel after a
   reload. The host-backed transcript route pages the sibling file byte-wise
-  without waiting for a live process. The dialog reads final output from
-  `<id>.md` via `?mode=completion` (a bounded tail read that also works for
-  transcripts beyond the 16MB paging cap), uses a live `get_subagents`
-  snapshot only for header enrichment, and pages the raw transcript through
-  that route when the user opens it. Subagent ids are
+  without waiting for a live process. The reader pages that route and reads
+  `<id>.md` via `?mode=completion`, including for transcripts beyond the
+  16MB paging cap. `?session=…&host=…&subagent=…` addresses a child view,
+  never a standalone session. Subagent ids are
   `[A-Za-z0-9_-]+` segments joined by `.`, because omp names a nested spawn
   `Parent.Child` (`SUBAGENT_ID_RE` in `lib/subagent-types.ts`, which also
   keeps `/`, `\` and `..` out of the joined path). The transcript route caps

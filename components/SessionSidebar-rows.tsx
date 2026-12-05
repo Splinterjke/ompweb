@@ -1,7 +1,8 @@
 "use client";
 
-import { memo, useCallback, useId, useMemo, useRef, useState, useSyncExternalStore, type DragEvent as ReactDragEvent, type ReactNode } from "react";
+import { createContext, memo, use, useCallback, useId, useMemo, useRef, useState, useSyncExternalStore, type DragEvent as ReactDragEvent, type ReactNode } from "react";
 import type { AgentMessage, ExitedRpcSession, ManagedProject, ProjectLaunchConfig, SessionInfo } from "@/lib/types";
+import type { SubagentInfo } from "@/lib/subagent-types";
 import { formatExitedSessionNotice, useI18n } from "@/lib/i18n";
 import { ChevronDown, ChevronRight, Folder, GitBranch, MessageCircleQuestion, MoreHorizontal, Pencil, Pin, Plus } from "lucide-react";
 import { Tooltip } from "./ui/primitives";
@@ -10,6 +11,7 @@ import { copyText } from "@/lib/clipboard";
 import { transcriptToMarkdown } from "@/lib/transcript";
 import { toast } from "./ui/toast";
 import { SessionSearchMatches, type SearchMatchTarget } from "./SessionSearchMatches";
+import { SubagentStatusIcon } from "./SubagentStatusIcon";
 import { hasDraft, subscribeDrafts } from "@/lib/draft-store";
 import { isImeConfirmEnter } from "@/lib/ime-enter";
 import {
@@ -736,6 +738,32 @@ function PinnedSessionsGroup({
   );
 }
 
+export interface SubagentRowsProps {
+  subagent?: SubagentInfo;
+  onSelectSubagent?: (subagent: SubagentInfo) => void;
+}
+
+export const SubagentRowsContext = createContext<SubagentRowsProps | null>(null);
+
+function SubagentRow({ subagent, onSelectSubagent, depth }: Required<SubagentRowsProps> & { depth: number }) {
+  const { t } = useI18n();
+  return (
+    <div style={{ marginInlineStart: 34 + depth * 14 }}>
+      <button
+        type="button"
+        className="session-item-row session-item-button sidebar-subagent"
+        aria-label={`${subagent.id} · ${t("subagentTranscript.title")} · ${t(`chatWindow.subagentState.${subagent.status}`)}`}
+        aria-current="true"
+        title={subagent.task ?? subagent.description}
+        onClick={() => onSelectSubagent(subagent)}
+      >
+        <SubagentStatusIcon status={subagent.status} live={subagent.source !== "history"} />
+        <span className="truncate">{subagent.id}</span>
+      </button>
+    </div>
+  );
+}
+
 const SessionTreeItem = memo(function SessionTreeItem({
   node,
   selectedSessionId,
@@ -796,6 +824,7 @@ const SessionTreeItem = memo(function SessionTreeItem({
   // Pre-compute the booleans so SessionItem only sees primitives — its memo
   // check then never re-renders unless this row's flags actually changed.
   const isSelected = sessionId === selectedSessionId;
+  const subagentRows = isSelected ? use(SubagentRowsContext) : null;
   const isRunning = runningSessionIds.has(sessionId);
   const isAwaitingInput = awaitingInputIds.has(sessionId);
   const isUnread = unreadSessionIds.has(sessionId);
@@ -846,7 +875,7 @@ const SessionTreeItem = memo(function SessionTreeItem({
         )}
         <SessionItem
           session={node.session}
-          isSelected={isSelected}
+          isSelected={isSelected && !subagentRows?.subagent}
           isRunning={isRunning}
           isAwaitingInput={isAwaitingInput}
           isUnread={isUnread}
@@ -870,6 +899,7 @@ const SessionTreeItem = memo(function SessionTreeItem({
           hostNode={hostNode}
         />
       </div>
+      {subagentRows?.subagent && subagentRows.onSelectSubagent && <SubagentRow subagent={subagentRows.subagent} onSelectSubagent={subagentRows.onSelectSubagent} depth={depth} />}
       {matchesOpen && searchQuery && onOpenSearchMatch && (
         <SessionSearchMatches key={searchQuery} sessionId={sessionId} query={searchQuery} depth={depth} onOpen={handleOpenMatch} />
       )}
@@ -905,7 +935,7 @@ const SessionTreeItem = memo(function SessionTreeItem({
   // Deep-changed inputs warrant a re-render; otherwise skip.
   if (prev.node !== next.node) return false;
   if (prev.selectedSessionId !== next.selectedSessionId) {
-    // Only re-render if THIS node's selection state flipped.
+    if (prev.node.children.length > 0) return false;
     const id = prev.node.session.id;
     if ((id === prev.selectedSessionId) !== (id === next.selectedSessionId)) return false;
   }

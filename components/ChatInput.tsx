@@ -522,6 +522,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     return () => clearInterval(interval);
   }, [retryInfo?.delayMs, retryInfo?.startedAt]);
 
+  const composerGroupRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const modelDropdownPanelRef = useRef<HTMLDivElement>(null);
@@ -1428,6 +1429,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   useEffect(() => {
     if (!(isRecording || isPaused || isReviewing || isTranscribing || transcribeError)) return;
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (composerGroupRef.current?.closest("[inert]")) return;
       if (e.key === "Escape") {
         e.preventDefault();
         cancelDictation();
@@ -2428,6 +2430,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
 
   return (
     <div
+      ref={composerGroupRef}
       role="group"
       aria-label={t("chatInput.composerLabel")}
       style={{
