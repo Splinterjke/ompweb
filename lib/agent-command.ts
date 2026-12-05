@@ -1,5 +1,5 @@
 import { apiErrorResponse, hostOfflineResponse, resolveSessionHostOr404 } from "@/lib/api-utils";
-import { startRpcSession, getRpcSession, getRpcSessionKeys, WebRpcError, type AgentSessionWrapper } from "@/lib/rpc-manager";
+import { startRpcSession, getRpcSession, getRpcSessionKeys, resetAgentToolChainDepth, WebRpcError, type AgentSessionWrapper } from "@/lib/rpc-manager";
 import { sessionSpawnTarget } from "@/lib/hosts/session-index";
 import { RpcCommandError } from "@/lib/omp/rpc-process";
 import { RequestBodyTooLargeError } from "@/lib/bounded-form-data";
@@ -39,6 +39,9 @@ export function commandErrorResponse(error: unknown): Response {
   }
   return apiErrorResponse(error);
 }
+
+/** Commands that carry a message into the conversation. */
+const HUMAN_MESSAGE_COMMANDS = new Set(["prompt", "steer", "follow_up"]);
 
 declare global {
   var __ompSendFences: Map<string, Promise<void>> | undefined;
@@ -87,11 +90,18 @@ export async function runAgentCommand(id: string, body: unknown, advisor: boolea
       });
     }
     if (prior) await prior;
+    // A message with no server-authored origin was written by a person (#591): it ends the
+    // agent-tool chain the session was part of. Only once omp accepted it; a refusal changes nothing.
+    const fromPerson = !trustedOrigin && HUMAN_MESSAGE_COMMANDS.has(type);
     const send = async (session: AgentSessionWrapper) => {
       const options = type === "set_thinking_level" || type === "cycle_thinking_level"
         ? { preserveUnknownDelivery: true, origin: trustedOrigin }
         : trustedOrigin ? { origin: trustedOrigin } : undefined;
-      if (!uploads) return session.send(command, options);
+      if (!uploads) {
+        const result = await session.send(command, options);
+        if (fromPerson) resetAgentToolChainDepth(id, session.sessionId);
+        return result;
+      }
       return session.withPendingCommand(async () => {
         let sending: Promise<unknown>;
         try {
@@ -102,6 +112,7 @@ export async function runAgentCommand(id: string, body: unknown, advisor: boolea
         }
         const result = await sending;
         if (uploads) forgetUploads(uploads.ids, owner, uploads.receipts);
+        if (fromPerson) resetAgentToolChainDepth(id, session.sessionId);
         return result;
       });
     };

@@ -2215,6 +2215,7 @@ export class AgentSessionWrapper {
         sourceHostId: this.host.id,
         sourceHostLabel: this.host.label,
         enabled: loadWebServerSettings().agentToolsEnabled,
+        maxChainDepth: loadWebServerSettings().agentToolChainDepth,
         guard: getAgentToolGuard(),
         confirm: (title, payload) => this.confirmFromServer(title, payload, cancel.signal),
         signal: cancel.signal,
@@ -3647,6 +3648,15 @@ function getAgentToolGuard(): AgentToolGuard {
   return globalThis.__ompAgentToolGuard;
 }
 
+/** A person's message reached the session (#591): every id it answers to starts a new agent-tool chain. */
+export function resetAgentToolChainDepth(...sessionIds: string[]): void {
+  const guard = getAgentToolGuard();
+  for (const sessionId of sessionIds) {
+    if (!sessionId) continue;
+    for (const key of getRpcSessionKeys(sessionId)) guard.resetDepth(key);
+  }
+}
+
 /** omp's command for each agent-tool delivery; the `Record` makes a new delivery fail to compile until it is mapped. */
 const DELIVERY_COMMAND: Record<AgentToolDeliverInput["delivery"], string> = { prompt: "prompt", steer: "steer", followUp: "follow_up" };
 
@@ -3790,6 +3800,7 @@ function createAgentToolOps(source: AgentToolContext, replaying: boolean): Agent
           message: input.message,
           clientMessageId: input.clientMessageId,
         }, { origin: input.origin });
+        input.onAccepted?.();
         return { waiter }; // Boxed: the lease ends at delivery, not at the turn's end.
       };
       const { waiter } = cold ? await wrapper.withPendingCommand(send, true) : await send();
