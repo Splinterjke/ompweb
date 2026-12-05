@@ -4,12 +4,24 @@ All notable changes to **omp-web** (`@kahme247/ompweb`) are documented in this f
 
 ---
 
-## [Unreleased]
+## [v0.8.0] - 2026-12-02
 
 ### Added
 
 - **Usage now includes linked hosts.** Settings → Usage counts the tokens and cost of sessions on every linked host, not only this machine. Each host's daemon reads its own transcripts and the web server keeps a copy, so a host that goes offline keeps its last numbers. A new **Host** breakdown shows each machine's share and when an offline host last synced, and project rows name their host. A host that is still syncing fills in on its own. Refresh reads every host's sessions again, priced with that host's `models.yml`. A host on an older ompweb is listed as needing an update.
 - **Pin sessions.** Hover a session (or reach it with the keyboard) and click the pin that takes the place of its timestamp to move it into a **Pinned** group above the workspaces, where pinned sessions from every workspace stay in the order you pinned them; the same button in the group unpins it and returns it to its workspace. You can also drag any session onto the group: over a pinned session a line on its top or bottom edge shows where it will go (the upper half of the row puts it above, the lower half below), dropped on the header it goes last, and with nothing pinned yet a "Drop here to pin" area appears while you drag. Drag pinned sessions to reorder them, or use **Move up** and **Move down** in their menu. **Pin** and **Unpin** are also in the session's menu, which is where touch screens find them. The group collapses like a workspace. While you search or filter to running sessions, pinned sessions show in their workspaces with the other results. Pins are stored on the server, so every browser and device sees the same ones; deleting or archiving a session removes its pin, while renaming, compacting or omp moving the conversation to a new session file keeps it. With a remote host linked, the group holds sessions from every host and each pinned row names its host, dimmed while that host is offline. Like any session with forks, a session whose fork is pinned can only be archived after that fork is.
+- **Czech interface translations.** The interface is now available in Czech: menus, dialogs and settings are translated, and Czech is picked automatically when the browser reports it (#580).
+- **Session tabs above the chat.** Open sessions show as tabs above the chat, so you can switch between them without going back to the sidebar (#353, #555).
+- **Fullscreen composer edit mode.** The composer opens in a fullscreen editor, and long sent messages collapse to one line with an expand control (#351, #556).
+- **Per-turn duration and token usage in Process details.** Each finished turn shows how long it took and how many tokens it used, in the folded Process details (first slice of #392, #572).
+- **An Advisor default setting.** Settings now has an Advisor default that new chats start with (#323, #571).
+- **Answer a pending dialog from the notification.** When omp asks a question while you are away, you can answer it from the notification instead of opening the chat (#414).
+- **A Browse button that opens the OS folder dialog.** The working-directory picker now opens the operating system's folder dialog (#544).
+- **An active-toolset badge and a restricted-session banner.** The composer shows which toolset the session is using, and sessions whose tools are restricted show a banner (#356, #566).
+
+### Changed
+
+- **Subagent frames are slimmed and rate-limited.** Subagent progress sent to the browser is smaller and throttled, so a busy subagent no longer floods the connection (#444).
 
 ### Fixed
 
@@ -17,6 +29,14 @@ All notable changes to **omp-web** (`@kahme247/ompweb`) are documented in this f
 - **Horizontal scrollbars no longer clip file-panel tabs.** The tab row keeps its full height in narrow panels, including on mobile.
 - **Refreshing Usage applies changed prices, and says when it fails.** Prices edited in `models.yml` now apply to existing sessions on refresh; they used to keep the old prices until the web server restarted. A refresh that fails now shows the error above the last report instead of leaving it up without a word.
 - **Show the generation-speed pill in the top bar again.** Since the header opener was split from the file-panel close control, the pill's box sized to zero width and its narrow-header rule hid it on every screen; it now keeps its width. Phone-width screens still hide it.
+- **Auth material no longer leaks through the API.** Settings and export routes could return real credentials in their responses; they now mask them, and the file API refuses `models.yml` outright (#567).
+- **Directory listings no longer race with concurrent changes.** Listing a workspace directory while it changed could return a torn result; the listing is now safe against that race (#396, #558).
+- **IME Enter no longer commits a rename mid-composition.** Pressing Enter to confirm an IME character no longer submits the rename or dialog input (#516, #549).
+- **The composer stays on screen when session tabs are open.** The chat column now sizes to the space below the tabs instead of pushing the composer off-screen (#579).
+- **Round-1 bug-hunt chat fixes.** Late-loading images re-measure the message overflow, subagent transcript inputs are capped, and thinking-only finished replies are held instead of showing an empty bubble (#578).
+- **Completed turns are labelled "Completed N steps".** A finished turn folds to one summary row naming its step count (#354, #553).
+- **skills.sh accepts package names on install.** Installing a skill by its package name no longer fails (#499, #548).
+- **The upload-retention retry timer fires on Windows.** The retry that tells a host its upload-retention policy was lost when nothing kept the event loop alive; the timer is now kept referenced so it fires (#536, #550).
 
 ## [v0.7.4] - 2026-11-20
 
