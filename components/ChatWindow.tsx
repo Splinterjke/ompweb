@@ -1710,7 +1710,9 @@ export function ChatWindow({ session, selectedSubagentId, newSessionCwd, newSess
   );
 
   if (loading) {
-    return shell(childView ? null : <WorkspaceState kind="loading" title={t("chatWindow.loadingSession")} />);
+    // The user's own animated letter-build + glow trail for session loading
+    // (413e93c7a); the WorkspaceState "loading" card is the upstream variant.
+    return shell(childView ? null : <SessionLoading label={t("chatWindow.loadingSession")} />);
   }
 
   // A load failure may still leave a conversation to show: held outbox
