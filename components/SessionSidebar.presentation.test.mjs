@@ -3,8 +3,7 @@ import assert from "node:assert/strict";
 import React from "react";
 import test from "node:test";
 const { act, render, cleanup, fireEvent, screen, waitFor } = await import("@testing-library/react/pure.js");
-const { SessionSidebar } = await import("./SessionSidebar.tsx");
-const { ProjectRow } = await import("./SessionSidebar-rows.tsx");
+const { SessionSidebar, ProjectRow } = await import("./SessionSidebar.tsx");
 const { toast } = await import("./ui/toast.tsx");
 const { translate } = await import("../lib/i18n/index.tsx");
 

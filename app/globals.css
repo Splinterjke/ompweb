@@ -1619,6 +1619,11 @@ body {
   --chat-font-ui: calc(var(--chat-font-size) * 0.82);
   --chat-font-mono: calc(var(--chat-font-size) * 0.75);
   --chat-font-small: calc(var(--chat-font-size) * 0.71);
+  /* The user "sent" bubble's font (upstream token, referenced by MessageView,
+     ChatInput and OriginMessageView). The fork sizes that bubble from the UI
+     font scale, so derive it from --ui-font-scale-lg rather than the chat
+     scale — the bubble is UI chrome, not transcript text. */
+  --chat-user-font-size: calc(14px * var(--ui-font-scale-lg, 1));
   /* UI font scale (set inline on <html> by useTypography). Multiplies the
      app's hardcoded UI font sizes and icon sizes. Distinct from the chat
      scale above: it never touches the --chat-font-* vars, so the transcript
@@ -1857,7 +1862,7 @@ svg.lucide:not([class*="-spin"]) {
   margin: 6px 0;
 }
 
-/* Subagent transcript dialog — compact text sizing for raw agent output */
+/* Subagent view — compact text sizing for raw agent output */
 .markdown-subagent-text {
   font-size: calc(13px * var(--ui-font-scale-lg));
   line-height: 1.55;
@@ -2587,6 +2592,127 @@ html[data-touch-targets="accessible"] .shell-run-header {
   border-radius: 4px;
 }
 
+.sidebar-subagent {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 30px;
+  padding-inline: 8px;
+  border-inline-start: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.sidebar-subagent > :first-child {
+  flex-shrink: 0;
+}
+@media (hover: hover) {
+  .sidebar-subagent:hover {
+    background: var(--bg-hover);
+  }
+}
+.sidebar-subagent[aria-current] {
+  border-inline-start: 2px solid var(--accent);
+  background: color-mix(in srgb, var(--bg-selected) 70%, transparent);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.session-item-trailing {
+  width: 68px;
+  gap: 2px;
+  height: 24px;
+}
+.session-item-metadata {
+  width: auto;
+  min-width: 24px;
+  position: relative;
+}
+/* The row's pin toggle sits where the timestamp is and shows on hover or
+   keyboard focus, so pinning is one click (as in Codex). Touch rows have no
+   hover and keep Pin in the row menu. */
+.session-item-pin-button {
+  display: none;
+  position: absolute;
+  top: 50%;
+  right: 0;
+  width: 24px;
+  height: 24px;
+  transform: translateY(-50%);
+  color: var(--text-dim);
+}
+.session-item-pin-button[aria-pressed="true"] {
+  color: var(--accent);
+}
+.session-item-pin-button:hover {
+  color: var(--text);
+  background: var(--bg-selected) !important;
+}
+.session-item-pin-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .session-item-row:is(:hover, :focus-within) .session-item-pin-button {
+    display: flex;
+  }
+  .session-item-row:is(:hover, :focus-within) .session-item-time {
+    visibility: hidden;
+  }
+}
+.session-item-time {
+  width: 42px;
+}
+.session-item-menu-button {
+  width: 24px;
+  height: 24px;
+}
+.sidebar-project-actions {
+  /* Match the session status column after reserving timestamp + menu space;
+     grows when the pin toggle sits beside the menu. */
+  min-width: 46px;
+  display: flex;
+  justify-content: flex-end;
+  gap: 2px;
+}
+
+/* Touch rows keep the compact timestamp immediately beside a full-size menu target. */
+@media (hover: none), (pointer: coarse) {
+  .sidebar-project-actions {
+    min-width: 56px;
+  }
+  .sidebar-icon-button,
+  .sidebar-project-action,
+  .sidebar-project-toggle {
+    width: 40px !important;
+    height: 40px !important;
+  }
+  .sidebar-new-session {
+    height: 44px !important;
+  }
+  .sidebar-project-header {
+    min-height: 44px;
+  }
+  .session-item-row {
+    min-height: 44px;
+  }
+  .session-item-trailing {
+    width: 78px;
+    height: 44px;
+  }
+  .session-item-time {
+    width: 32px;
+  }
+  .session-item-menu-button {
+    width: 44px;
+    height: 44px;
+    flex-shrink: 0;
+  }
+  .session-item-row .session-item-button {
+    align-self: stretch;
+  }
+}
+
 .sidebar-project-header > button:focus-visible,
 .sidebar-project-identity:focus-visible,
 .sidebar-project-action:focus-visible,
@@ -3055,6 +3181,83 @@ html[data-touch-targets="accessible"] .shell-run-header {
   color: var(--text) !important;
   transform: none;
 }
+.composer-model-control {
+  /* Shrink before wrapping; cap intrinsic width to keep adjacent controls close. */
+  flex: 1 1 0;
+  max-width: fit-content;
+  min-width: 24px !important;
+}
+.composer-model-control > button > span {
+  max-width: 96px;
+}
+.composer-thinking-control {
+  flex: 0 1 auto;
+  min-width: 24px !important;
+}
+.composer-thinking-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  position: relative;
+  font-size: 14px;
+  line-height: 1;
+}
+/* Draw the TUI shapes instead of relying on unequal font fallback metrics.
+   Match Auto's visible diameter, not the surrounding font's em square. */
+.composer-thinking-glyph[data-level] {
+  width: 1em;
+  height: 1em;
+}
+.composer-thinking-glyph > svg {
+  width: .8em;
+  height: .8em;
+}
+.composer-thinking-glyph[data-level]:not([data-level="auto"])::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: .65em;
+  height: .65em;
+  border: .075em solid currentColor;
+  border-radius: 50%;
+  box-sizing: border-box;
+}
+.composer-thinking-glyph[data-level="low"]::before {
+  background: conic-gradient(currentColor 90deg, transparent 90deg);
+}
+.composer-thinking-glyph[data-level="medium"]::before {
+  background: conic-gradient(currentColor 180deg, transparent 180deg);
+}
+.composer-thinking-glyph[data-level="high"]::before {
+  background: conic-gradient(from 90deg, currentColor 180deg, transparent 180deg);
+}
+.composer-thinking-glyph[data-level="xhigh"]::before {
+  background: conic-gradient(currentColor 270deg, transparent 270deg);
+}
+.composer-thinking-glyph:is([data-level="off"], [data-level="max"])::after {
+  content: "";
+  position: absolute;
+  background: currentColor;
+}
+.composer-thinking-glyph[data-level="off"]::after {
+  width: .65em;
+  height: .075em;
+  transform: rotate(-45deg);
+}
+.composer-thinking-glyph[data-level="max"]::after {
+  width: .35em;
+  height: .35em;
+  border-radius: 50%;
+}
+@media (forced-colors: active) {
+  .composer-thinking-glyph {
+    forced-color-adjust: none;
+    color: ButtonText;
+  }
+}
 .composer-usage-limit-badge {
   flex: 0 1 auto;
   min-width: 0;
@@ -3070,6 +3273,82 @@ html[data-touch-targets="accessible"] .shell-run-header {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.composer-primary-action {
+  flex-shrink: 0;
+  min-width: 7em;
+  justify-content: center;
+  white-space: nowrap;
+  min-height: 28px;
+  padding: 4px 10px;
+  line-height: 20px;
+}
+@container (max-width: 400px) {
+  .composer-thinking-control > button > svg,
+  .composer-thinking-glyph + .composer-thinking-label,
+  .composer-fast-control > span,
+  .composer-slow-control > span {
+    display: none;
+  }
+  /* Glyph-only trigger: size up to read level with the 14px lucide icons. */
+  .composer-thinking-control > button > .composer-thinking-glyph {
+    font-size: 18px;
+  }
+  .picker-thinking-card > .composer-thinking-glyph {
+    font-size: 16px;
+  }
+  .composer-slow-control > svg {
+    width: 14px;
+    height: 14px;
+  }
+  .composer-fast-control,
+  .composer-slow-control {
+    justify-content: center;
+    width: 28px;
+    padding-inline: 0 !important;
+  }
+}
+@container (max-width: 300px) {
+  .composer-model-control,
+  .composer-thinking-control {
+    flex: 0 0 24px;
+  }
+  .composer-model-control > button,
+  .composer-thinking-control > button {
+    justify-content: center;
+    gap: 0 !important;
+  }
+  .composer-model-control > button > span,
+  .composer-model-control > button > svg:last-child {
+    display: none;
+  }
+  .composer-toolbar > button:not(.composer-primary-action),
+  .composer-toolbar > div > button,
+  .composer-toolbar > span {
+    width: 24px !important;
+  }
+  .composer-primary-action {
+    padding-inline: 6px;
+  }
+}
+@media (max-width: 640px) {
+  .composer-thinking-control {
+    max-width: 28px;
+  }
+  .composer-thinking-control > button > svg,
+  .composer-thinking-glyph + .composer-thinking-label {
+    display: none;
+  }
+  .composer-thinking-control > button > .composer-thinking-glyph {
+    font-size: 18px;
+  }
+  .picker-thinking-card > .composer-thinking-glyph {
+    font-size: 16px;
+  }
+  .composer-slow-control > svg {
+    width: 14px;
+    height: 14px;
+  }
 }
 @media (min-width: 641px) {
   .composer-control-shelf {
@@ -4214,6 +4493,39 @@ html[data-touch-targets="accessible"] .chat-scroll-bottom {
   margin: 0 8px;
   background: var(--border);
   flex-shrink: 0;
+}
+  .right-panel-toolbar > [role="toolbar"] {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+@media (max-width: 640px) {
+  .shell-toolbar-btn {
+    width: 40px;
+    height: 40px;
+  }
+  .right-panel-toolbar {
+    --right-panel-close-width: 44px;
+    --tab-height: 44px;
+  }
+  html:root .shell-toolbar-btn.right-panel-close-button {
+    padding-top: env(safe-area-inset-top, 0px) !important;
+    border-bottom: 1px solid var(--border);
+  }
+  .shell-toolbar-divider {
+    margin: 0 4px;
+  }
+  .right-panel-toolbar > div:first-child {
+    display: flex;
+    align-items: center;
+    min-height: var(--tab-height);
+  }
+  .right-panel-toolbar > [role="toolbar"] > button {
+    min-width: 40px;
+    min-height: 40px;
+  }
+  .right-panel-toolbar .tabbar-scroll {
+    width: 100%;
+  }
 }
 
 /* Header height token (port of upstream 3bc67b69): phones get a taller,

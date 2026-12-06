@@ -22,11 +22,27 @@ import { sessionPathKey } from "@/lib/paths";
 import { HostOpError } from "@/lib/hosts/link-protocol";
 import { LOCAL_HOST_ID } from "@/lib/hosts/registry";
 import { getHost } from "@/lib/hosts/hub";
-import { hostForSessionId, invalidateHostSessionList } from "@/lib/hosts/session-index";
-import { RequestBodyTooLargeError } from "@/lib/bounded-form-data";
-import { clearExitedRpcSession, getLiveRpcSessionIds, getRpcSession, WebRpcError } from "@/lib/rpc-manager";
+import { hostForSessionId, invalidateHostSessionList, listSessionsAllHosts } from "@/lib/hosts/session-index";
+import type { SessionReadValue } from "@/lib/hosts/session-ops";
+import { parseJsonWithinLimit, RequestBodyTooLargeError } from "@/lib/bounded-form-data";
+import { clearExitedRpcSession, getLiveRpcSessionIds, getRpcSession, getRunningRpcSessions, WebRpcError } from "@/lib/rpc-manager";
 import { forgetSessionReplacementMappings } from "@/lib/message-outbox";
 import { removeSessionWatches } from "@/lib/github/watch-store";
+import { RpcCommandError, RpcCommandTimeoutError } from "@/lib/omp/rpc-process";
+import { forgetSessionPins, placeSessionPin, SessionPinLimitError, setSessionPinned } from "@/lib/session-pin-registry";
+
+/** Session-level failures a client retries instead of treating the request as
+ *  applied: omp is busy, restarting or was reset, and the session keeps going.
+ *  `session_slow` and `session_state_timeout` are the codes the wrapper and the
+ *  `get_state` dispatch use for "the completion is unknown"; this route answers
+ *  its own `RpcCommandTimeoutError` with `session_slow` below, and accepts the
+ *  rest from any wrapper that raises them, so a client sees one stable name. */
+const RETRIABLE_SESSION_CODES: Record<string, true> = {
+  session_slow: true,
+  session_state_timeout: true,
+  session_restarting: true,
+  session_unresponsive: true,
+};
 
 /** Stable, client-safe error body for the catch-all handlers: a WebRpcError
  *  fence (e.g. a live history edit holding the session) keeps its 409; every
@@ -35,19 +51,57 @@ function sessionsErrorResponse(error: unknown): Response {
   if (error instanceof WebRpcError && error.code === "session_busy") {
     return Response.json({ error: error.message, code: error.code }, { status: 409 });
   }
+  // omp is busy, restarting or was reset — not gone: the session keeps running,
+  // so a client retries instead of treating the rename as applied.
+  if (error instanceof WebRpcError && RETRIABLE_SESSION_CODES[error.code]) {
+    return Response.json({ error: error.message, code: error.code }, { status: 503 });
+  }
+  // A command timeout leaves the completion unknown. Nothing was written here
+  // and the child still owns the file, so the client retries and re-reads the
+  // title instead of assuming the rename stuck.
+  if (error instanceof RpcCommandTimeoutError) {
+    return Response.json(
+      { error: "The session did not confirm the change in time. It keeps running — retry shortly.", code: "session_slow" },
+      { status: 503 },
+    );
+  }
   if (error instanceof RequestBodyTooLargeError) {
     return Response.json({ error: "Request body is too large", code: "request_too_large" }, { status: 413 });
   }
   if (error instanceof SyntaxError) {
     return Response.json({ error: "Invalid JSON request body", code: "invalid_json" }, { status: 400 });
   }
-  // A host link failure keeps its status: 503 offline, 504 timeout.
-  if (error instanceof HostOpError) return apiErrorResponse(error);
+  // A host link failure keeps its status: 503 offline, 504 timeout. A live
+  // wrapper whose link dropped answers 503 `{hostOffline: true}` plus its
+  // `delivery` ("refused": nothing left this server).
+  if (error instanceof HostOpError || (error instanceof WebRpcError && error.code === "host_offline")) return apiErrorResponse(error);
+  if (error instanceof SessionPinLimitError) {
+    return Response.json({ error: error.message, code: error.code }, { status: 409 });
+  }
   console.error("[api/sessions]", error);
   // Every other typed error keeps its own stable code through the generic
   // mapper, so clients branch on the failure class instead of parsing the
   // message.
   return apiErrorResponse(error);
+}
+
+/** `?meta=1` against a daemon that predates the option: it ignores `meta` and
+ *  answers the full transcript. Derive the navigation shape from it — the same
+ *  context supplies the branch metadata — so the client never receives the
+ *  second copy. `lastMessageAt` stays absent: that daemon never scanned it. */
+function navigationShape(value: SessionReadValue): SessionReadValue {
+  if (!value.context) return value;
+  return {
+    ...value,
+    info: {
+      ...value.info,
+      model: value.context.model,
+      thinkingLevel: value.context.thinkingLevel,
+      observedThinkingLevel: value.context.observedThinkingLevel,
+      configuredThinkingLevel: value.context.configuredThinkingLevel,
+    },
+    context: null,
+  };
 }
 
 export async function GET(
@@ -60,10 +114,14 @@ export async function GET(
     if ("response" in resolved) return resolved.response;
 
     const searchParams = new URL(req.url).searchParams;
+    const meta = searchParams.get("meta") === "1";
     const includeState = searchParams.has("includeState");
     const deferThinking = searchParams.has("deferThinking");
     const deferToolResultImages = searchParams.has("deferMedia");
-    const read = await resolved.host.sessionOps.readSession(id, { deferThinking, deferMedia: deferToolResultImages });
+    // `?includeState=alive` opts into the split liveness shape; every other
+    // value (including bare `?includeState`) keeps the historical meaning.
+    const stateAlive = searchParams.get("includeState") === "alive";
+    const read = await resolved.host.sessionOps.readSession(id, { deferThinking, deferMedia: deferToolResultImages, meta });
     if (!read.ok) {
       // omp does not create the session file until the first assistant message
       // commits, so a live web-owned session (e.g. its first turn still running)
@@ -75,10 +133,15 @@ export async function GET(
       const live = getRpcSession(id);
       if (read.code === "session_not_found" && live?.isAlive() && live.host === resolved.host) {
         const now = new Date().toISOString();
-        let agent: { running: boolean; state?: unknown } | undefined;
+        let agent: { running: boolean; alive?: boolean; state?: unknown } | undefined;
         if (includeState) {
           try {
-            agent = { running: true, state: await live.send({ type: "get_state" }) };
+            const state = await live.send({ type: "get_state" });
+            if (live.isAlive()) {
+              agent = stateAlive ? { running: live.isRunning(), alive: true, state } : { running: true, state };
+            } else {
+              agent = stateAlive ? { running: false, alive: false } : { running: false };
+            }
           } catch {
             // Leave agent unset; the session payload is still valid without it.
           }
@@ -103,28 +166,51 @@ export async function GET(
       }
       return opErrorResponse(read);
     }
+    // A daemon that predates `meta` ignores the option and answers the full
+    // transcript; derive the navigation shape here so the client never gets it.
+    const value = meta ? navigationShape(read.value) : read.value;
 
     // ?includeState=1 inlines the wrapper's live agent state (same shape as
     // GET /api/agent/[id]) so the client's post-turn refresh is one request
     // instead of two. On a get_state failure the field is omitted entirely —
     // callers treat a missing `agent` as "fetch it separately".
-    let agent: { running: boolean; state?: unknown } | undefined;
+    //
+    // The historical shape says `running: true` for any live wrapper, idle
+    // included (that is what /api/agent and /state answer). The idle/running
+    // split is opt-in (`?includeState=alive`), so an existing caller keeps its
+    // meaning: `running` there is the child's liveness, not a turn in flight.
+    let agent: { running: boolean; alive?: boolean; state?: unknown } | undefined;
     if (includeState) {
       const rpc = getRpcSession(id);
       if (rpc?.isAlive()) {
         try {
-          agent = { running: true, state: await rpc.send({ type: "get_state" }) };
+          const state = await rpc.send({ type: "get_state" });
+          // The child can exit between its reply and this line: its state is
+          // stale then, so answer the not-live shape instead of reporting it.
+          if (rpc.isAlive()) {
+            agent = stateAlive
+              ? { running: rpc.isRunning(), alive: true, state }
+              : { running: true, state };
+          } else {
+            agent = stateAlive ? { running: false, alive: false } : { running: false };
+          }
         } catch {
           // Leave agent unset; the session payload is still valid without it.
         }
       } else {
-        agent = { running: false };
+        agent = stateAlive ? { running: false, alive: false } : { running: false };
       }
     }
 
+    // ?meta=1 is the navigation shape: the tree and leaf the native client
+    // reads from this route, without a second transcript copy. `context` is
+    // omitted entirely (not null) so clients keyed on its presence keep their
+    // historical shape; the transcript comes from /api/sessions/[id]/context.
+    const { context, ...navigation } = value;
     return Response.json({
       sessionId: id,
-      ...read.value,
+      ...navigation,
+      ...(context ? { context } : {}),
       ...(agent ? { agent } : {}),
     });
   } catch (error) {
@@ -132,16 +218,44 @@ export async function GET(
   }
 }
 
-// PATCH /api/sessions/[id]  body: { name: string }
+// PATCH /api/sessions/[id]  body: { name?: string, pinned?: boolean, pinBefore?: string | null } (name or pinned)
+// pinBefore (with pinned: true only) places the pin just before that pinned
+// session, or last when null, moving it if it is already pinned.
 export async function PATCH(
   req: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
   try {
-    const { name } = await req.json() as { name?: string };
-    if (typeof name !== "string" || !name.trim()) {
-      return Response.json({ error: "name is required", code: "session_name_required" }, { status: 400 });
+    const body = await parseJsonWithinLimit<{ name?: unknown; pinned?: unknown; pinBefore?: unknown }>(req, 64 * 1024);
+    const pinned = body.pinned;
+    if (pinned !== undefined && typeof pinned !== "boolean") {
+      return Response.json({ error: "pinned must be a boolean", code: "invalid_session_pinned" }, { status: 400 });
+    }
+    const rawPinBefore = body.pinBefore;
+    const pinBefore = rawPinBefore === null || typeof rawPinBefore === "string" ? rawPinBefore : undefined;
+    if (rawPinBefore !== undefined && (pinned !== true || pinBefore === undefined || pinBefore === "" || (pinBefore?.length ?? 0) > 256)) {
+      return Response.json({ error: "pinBefore must be a session id or null, sent with pinned: true", code: "invalid_session_pin_before" }, { status: 400 });
+    }
+    // name is optional only in a pin-only request.
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (body.name !== undefined || pinned === undefined) {
+      if (!name) return Response.json({ error: "name is required", code: "session_name_required" }, { status: 400 });
+    }
+    if (pinned !== undefined) {
+      // Unpinning always succeeds so a stale pin can be cleared; pinning needs
+      // a session that exists (on any host, or live before its first flush).
+      if (pinned) {
+        const resolved = await resolveSessionHostOr404(id);
+        if ("response" in resolved) return resolved.response;
+        const existing = new Set([id, ...(await listSessionsAllHosts()).map((s) => s.id), ...getRunningRpcSessions().map((s) => s.id)]);
+        const exists = (pin: string) => existing.has(pin);
+        if (pinBefore === undefined) setSessionPinned(id, true, exists);
+        else placeSessionPin(id, pinBefore, exists);
+      } else {
+        setSessionPinned(id, false);
+      }
+      if (!name) return Response.json({ ok: true, pinned });
     }
     // Update the in-memory title in the live omp process so the next file
     // flush cannot clobber the on-disk rename. omp does not create the session
@@ -151,11 +265,23 @@ export async function PATCH(
     let rpcRenamed = false;
     if (rpc?.isAlive?.() && typeof rpc.send === "function") {
       try {
-        await rpc.send({ type: "set_session_name", name: name.trim() });
+        await rpc.send({ type: "set_session_name", name });
         rpcRenamed = true;
       } catch (error) {
-        if (error instanceof WebRpcError && error.code === "session_busy") throw error;
-        console.warn("[ompweb] set_session_name RPC failed:", error instanceof Error ? error.message : error);
+        // The file fallback is only for "nothing was applied": omp answered
+        // with a rejection (`RpcCommandError`), or the child died before
+        // answering, so no live process can flush over our write. Everything
+        // else keeps its own answer: a timeout leaves the completion unknown
+        // while the child still owns the file, and a busy/restarting/offline
+        // session is retried by the client instead of being written behind
+        // omp's back (its next flush would clobber the slot).
+        if (error instanceof RpcCommandError) {
+          // omp rejected the command outright; fall through to the file.
+        } else if (error instanceof RpcCommandTimeoutError || error instanceof WebRpcError) {
+          throw error;
+        } else if (rpc.isAlive?.()) {
+          throw error;
+        }
       }
     }
     // Also write the title to disk (when the file exists) so the sidebar list
@@ -172,11 +298,11 @@ export async function PATCH(
     }
     if (host && host.id !== LOCAL_HOST_ID) {
       // The title slot lives on the owning host: write it through the facade.
-      const result = await host.sessionOps.renameSessionFile(id, name.trim());
+      const result = await host.sessionOps.renameSessionFile(id, name);
       if (!result.ok) return opErrorResponse(result);
       diskWritten = true;
     } else if (filePath) {
-      diskWritten = setSessionTitle(filePath, name.trim(), "user");
+      diskWritten = setSessionTitle(filePath, name, "user");
     }
     if (!rpcRenamed && !diskWritten) {
       return Response.json({ error: "Session not found", code: "session_not_found" }, { status: 404 });
@@ -358,6 +484,7 @@ export async function DELETE(
       // The delete succeeded; a watch left behind ends at the outbox's 404 for this session.
       console.warn(`[omp-web] GitHub watches of ${id} were not removed: ${error instanceof Error ? error.message : String(error)}`);
     }
+    forgetSessionPins([id]);
     return Response.json({ ok: true, ...result.value });
   } catch (error) {
     return sessionsErrorResponse(error);

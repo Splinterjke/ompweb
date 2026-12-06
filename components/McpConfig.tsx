@@ -25,6 +25,7 @@ import { toast } from "@/components/ui/toast";
 import { useI18n } from "@/lib/i18n";
 
 type McpServer = { name: string; config: Record<string, unknown> };
+const newServer = () => JSON.stringify({ type: "stdio", command: "", args: [] }, null, 2);
 type McpWorkspace = { cwd: string; name: string; path: string | null; exists: boolean; servers: McpServer[] };
 type BuiltinMcpPreset = {
   id: string;
@@ -82,6 +83,11 @@ export function McpConfig({ cwd, sessionId, liveOnly = false }: { cwd: string | 
   const [liveError, setLiveError] = useState<string | null>(null);
   const [path, setPath] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
+  // Mirror of `selected` for load(): the editor must be blanked when the
+  // selected server disappears (workspace switch or external delete), but a
+  // fresh "add server" draft (selected === null) survives a plain refresh.
+  const selectedRef = useRef<string | null>(null);
+  const loadedCwdRef = useRef<string | null | undefined>(undefined);
   const [name, setName] = useState("");
   const [editorMode, setEditorMode] = useState<"form" | "json">("form");
 
@@ -192,7 +198,20 @@ export function McpConfig({ cwd, sessionId, liveOnly = false }: { cwd: string | 
       setLiveServers(Array.isArray(data.liveServers) ? data.liveServers : null);
       setInventory(Array.isArray(data.inventory) ? data.inventory : null);
       setLiveError(data.liveError ?? null);
-      setSelected((current) => (current && activeServers.some((server) => server.name === current) ? current : null));
+      // A workspace switch always blanks the editor: a name/source typed for
+      // the old project must never be saved into the new one. Otherwise,
+      // only a dropped selection blanks it — a server deleted elsewhere
+      // while it was selected leaves the same stale editor behind.
+      const workspaceChanged = loadedCwdRef.current !== undefined && loadedCwdRef.current !== activeCwd;
+      loadedCwdRef.current = activeCwd;
+      const kept = workspaceChanged ? null : (selectedRef.current && activeServers.some((server) => server.name === selectedRef.current) ? selectedRef.current : null);
+      const dropped = selectedRef.current !== null && kept === null;
+      selectedRef.current = kept;
+      setSelected(kept);
+      if (workspaceChanged || dropped) {
+        setName("");
+        setSource(newServer());
+      }
 
       // Live status can start or reuse an OMP child and wait for /mcp list.
       // Keep it off the initial paint path; the static inventory is already
@@ -245,6 +264,7 @@ export function McpConfig({ cwd, sessionId, liveOnly = false }: { cwd: string | 
   }, [cwd]);
 
   const choose = (server: McpServer) => {
+    selectedRef.current = server.name;
     setSelected(server.name);
     setName(server.name);
     syncFormFromConfig(server.config);
@@ -253,6 +273,7 @@ export function McpConfig({ cwd, sessionId, liveOnly = false }: { cwd: string | 
   };
 
   const add = () => {
+    selectedRef.current = null;
     setSelected(null);
     setName("");
     setFormType("stdio");
@@ -344,6 +365,7 @@ export function McpConfig({ cwd, sessionId, liveOnly = false }: { cwd: string | 
       });
       const data = (await response.json()) as { error?: string };
       if (!response.ok || data.error) throw new Error(data.error || `HTTP ${response.status}`);
+      selectedRef.current = name.trim();
       setSelected(name.trim());
       setMessage(t("mcpConfig.savedMsg"));
       toast.success(t("mcpConfig.serverSaved", { name: name.trim() }));

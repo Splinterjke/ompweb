@@ -6,6 +6,7 @@ import { pushUploadRetention } from "@/lib/hosts/upload-retention-sync";
 import { browserTransportState, loadWebServerSettings, readWebServerSettingsFromDisk, saveWebServerSettings, type GithubActionsOperation, type GithubActionsPermission, type WebServerSettings } from "@/lib/web-settings";
 import { isRecord } from "@/lib/type-guards";
 import { isUploadRetentionDays } from "@/lib/upload-limits";
+import { isAgentToolChainDepth, MAX_AGENT_TOOL_CHAIN_DEPTH, MIN_AGENT_TOOL_CHAIN_DEPTH } from "@/lib/agent-tool-limits";
 
 /** GET/PUT /api/web-settings - omp-web's own server-side settings. */
 export async function GET() {
@@ -57,6 +58,13 @@ export async function PUT(req: Request) {
       return Response.json({ error: "agentToolsEnabled must be a boolean", code: "invalid_settings" }, { status: 400 });
     }
     patch.agentToolsEnabled = payload.agentToolsEnabled;
+  }
+
+  if (payload.agentToolChainDepth !== undefined) {
+    if (!isAgentToolChainDepth(payload.agentToolChainDepth)) {
+      return Response.json({ error: `agentToolChainDepth must be a whole number from ${MIN_AGENT_TOOL_CHAIN_DEPTH} to ${MAX_AGENT_TOOL_CHAIN_DEPTH} (0: no limit)`, code: "invalid_settings" }, { status: 400 });
+    }
+    patch.agentToolChainDepth = payload.agentToolChainDepth;
   }
 
   if (payload.githubWritesUnasked !== undefined) {

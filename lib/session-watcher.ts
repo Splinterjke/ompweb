@@ -9,6 +9,7 @@ import {
   resolveSessionPath,
   resolveSessionPathSync,
 } from "./session-reader";
+import { getSessionsDir } from "./omp/paths";
 import { invalidateLocalSessionLists } from "./hosts/session-index";
 
 // omp owns the writes to a session's JSONL. ompweb streams RPC events only for
@@ -227,7 +228,12 @@ function stopWatchers(): void {
 function ensureWatcher(): void {
   if (rootWatcher || retryTimer) return;
   startPolling();
-  const sessionsDir = join(getAgentDir(), "sessions");
+  // Watch the directory the session lister actually reads. Deriving this
+  // from getAgentDir() broke the XDG layout ($XDG_DATA_HOME/omp/sessions):
+  // the watcher then watched ~/.omp/agent/sessions, so external session
+  // changes never reached the sidebar for XDG users (or it retried a
+  // nonexistent directory forever).
+  const sessionsDir = getSessionsDir();
   try {
     rootWatcher = watch(sessionsDir, { persistent: false }, (_event, filename) =>
       handleDirEvent(sessionsDir, filename),

@@ -75,6 +75,11 @@ ompweb はローカル omp ランタイム用のブラウザワークスペー�
 | モバイル: Rosé Pine<br>![](screenshots/screenshot-theme-rose-pine-mobile.png) | モバイル: Rosé Pine Dawn<br>![](screenshots/screenshot-theme-rose-pine-dawn-mobile.png) |
 </details>
 
+## 必要条件
+
+- omp を別途インストールする必要はありません。ompweb は独自の [omp](https://github.com/can1357/oh-my-pi) ビルド `ompweb-omp` を使い、`~/.omp` の設定、認証、セッションをそのまま使います。このビルドは ompweb ではなく [oh-my-pi フォーク](https://github.com/ompweb-dev/oh-my-pi/releases)がビルド・リリースします。どのインストール（npm、npx、単一バイナリ）も、初回起動時にその ompweb バージョンが固定しているフォークのリリース（`omp-runner.json`）から `ompweb-omp` をダウンロードし、SHA-256 を確認して保存します（単一バイナリでは同じディレクトリ、それ以外は `~/.omp/agent/omp-web/omp/<version>/<リリースタグ>/`）。`ompweb fetch-omp` でも取得できます。対応プラットフォームは linux-x64、linux-arm64、darwin-x64、darwin-arm64、windows-x64 です。それ以外（musl の Linux、Arm 版 Windows、FreeBSD）ではセッションを開始できません。GitHub に接続できないマシンでは、`OMP_WEB_OMP_BIN` にそのリリースの `ompweb-omp-<os>-<arch>` のコピーを指定してください
+- Node.js `>= 24`。サーバーは [Bun](https://bun.sh) で動作し、npm パッケージの依存関係として自動的にインストールされます（同梱の Bun が見つからない場合は `PATH` 上の Bun を使用します）
+
 ## 🐳 Docker で実行
 
 Docker (Linux) での実行もサポートされています: リポジトリ直下の `docker-compose.yaml` がイメージをビルドし、リポジトリをマウントし、ランチャーポートをマップします。1 コマンドで起動できます:
@@ -142,7 +147,7 @@ omp-web は**平文パスワードをサーバーに渡しません**。すべ�
 | `OMP_WEB_NO_OPEN` | ブラウザの自動起動をスキップ | `0`（`1` でスキップ） |
 | `OMP_WEB_DISABLE_AUTOUPDATE` | `1` で更新チェックとアプリ内更新を無効化（変更後は再起動） | `0` |
 | `OMP_WEB_NAME` | ブラウザのタブとインストールしたアプリに表示する名前。`url`・`host`・`domain`（大文字小文字を区別しない）を指定すると、ブラウザが接続したホスト名（ポートなし）を使用します（localhost と IP アドレスは `omp web` のまま）。それ以外の値はそのまま使用します（変更後は再起動） | `omp web` |
-| `OMP_WEB_OMP_BIN` | `omp` バイナリの絶対パス | `PATH` から解決 |
+| `OMP_WEB_OMP_BIN` | ダウンロードしたものの代わりに使う `ompweb-omp` ビルドのパス（GitHub に接続できないマシンではフォークのリリースの `ompweb-omp-<os>-<arch>` のコピー、またはこのチェックアウト自体の `runner/` ビルド）。通常の `omp` は ompweb のチャネルを話さないため使えません | _ダウンロードした `ompweb-omp`_ |
 | `OMP_WEB_STT_ENDPOINT` | OpenAI 互換の音声認識エンドポイント URL。未設定の場合は `OMP_WEB_STT_MODEL` を omp 自身の認証情報で使って文字起こしします | _なし_ |
 | `OMP_WEB_STT_KEY` | STT エンドポイント用の API キー | _なし_ |
 | `OMP_WEB_STT_MODEL` | STT エンドポイント用のモデル名。エンドポイント未設定時は、omp のログインで実行する omp の音声認識モデル（例: `openai-codex/codex-transcribe`。ChatGPT サブスクリプション、このモデルを含む omp バージョンが必要） | _なし（エンドポイント未設定時は無効）_ |
@@ -150,6 +155,28 @@ omp-web は**平文パスワードをサーバーに渡しません**。すべ�
 | `HTTP_PROXY` / `HTTPS_PROXY` | サーバーサイドリクエスト用のプロキシ | *(システムデフォルト)* |
 
 **`OMP_WEB_NAME` とインストールしたアプリ。** インストールしたアプリ（PWA）の名前は、通常インストール元のページの名前になります。あとで `OMP_WEB_NAME` を変更した場合や、`OMP_WEB_NAME` が `url`・`host`・`domain` のときに別のアドレスで omp-web にアクセスした場合、OS がインストール済みアプリの名前も変更することがあります。`OMP_WEB_NAME` は空のままにするか、どのドメイン名やアドレスでアクセスしてもこの omp-web サーバーを識別できる名前を設定することをおすすめします。
+
+## 開発
+
+```bash
+git clone https://github.com/Splinterjke/ompweb.git
+cd ompweb
+npm install
+npm run fetch-omp   # ompweb の omp ランナー（omp-runner.json が固定するフォークのリリース）
+npm run dev
+```
+
+ローカル開発サーバーは [http://127.0.0.1:30178](http://127.0.0.1:30178) で起動します。ランナーは `npm run fetch-omp` でダウンロードしたものを使います（固定が変わるたびに 1 回）。`npm run smoke` と `npm run build:binary` は自分でダウンロードします。
+
+`npm run dev` は Bun のホットリロード付きでサーバーを起動します。`npm run build` はブラウザアプリを `dist/` にバンドルし、`npm start` はそれをポート 30177 で配信します（`npm run smoke` で結果を確認できます）。`npm run dev:lan` は開発サーバーをすべてのインターフェースにバインドします。
+
+### チェックコマンド
+
+```bash
+npm run typecheck   # 型チェック (TypeScript)
+npm run lint        # ESLint
+npm test            # テスト実行 (bun test)
+```
 
 ## 📄 ライセンス
 

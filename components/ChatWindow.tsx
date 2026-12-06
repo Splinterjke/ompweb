@@ -21,6 +21,7 @@ import { resolveForkTargets } from "@/lib/chat-fork";
 import { ChatInput, type ChatInputHandle } from "./ChatInput";
 import type { ChatDraft } from "@/lib/draft-store";
 import { ExtensionDialog } from "./ExtensionDialog";
+import { SubagentTranscript } from "./SubagentTranscript";
 import { BtwHistoryDialog, type BtwPanelProps } from "./BtwPanel";
 import { ChatMinimap } from "./ChatMinimap";
 import { ComposerPanels } from "./ComposerPanels";
@@ -36,6 +37,7 @@ import type { SearchMatchTarget } from "./SessionSearchMatches";
 import { useDragDrop } from "@/hooks/useDragDrop";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import type { SessionStatsInfo, GenerationSpeedInfo } from "@/lib/pi-types";
+import type { ProviderUsageContext } from "@/lib/provider-usage-types";
 import { normalizeCustomPanelLines, parseAnsiLine } from "@/lib/ansi";
 import { resolveAvailableThinkingLevels } from "@/lib/thinking-levels";
 import { asBracketedPaste, toTerminalKeyData } from "@/lib/terminal-input";
@@ -57,6 +59,12 @@ import { getFileName } from "@/lib/file-paths";
 
 interface Props {
   session: SessionInfo | null;
+  selectedSubagentId?: string;
+  onSelectSubagent: (agent: SubagentInfo | null) => void;
+  /** Push the live subagent roster up to AppShell for the Agents panel.
+   *  Called with the latest roster array reference on every change and with
+   *  null when this session view unmounts (session switch). */
+  onSubagentsChange?: (roster: SubagentInfo[] | null) => void;
   newSessionCwd: string | null;
   /** Host a fresh chat starts on (this machine when absent). */
   newSessionHostId?: string;
@@ -92,6 +100,8 @@ interface Props {
   toolInputExpanded?: boolean;
   /** Timestamp format for message times (Interface & Behavior switch). */
   messageTimeFormat?: MessageTimeFormat;
+  /** Global omp default (`advisor.enabled`): brand-new chats start with Advisor on when true. */
+  advisorDefault?: boolean;
   onAgentEnd?: () => void;
   onSessionCreated?: (session: SessionInfo) => void;
   onSessionForked?: (newSessionId: string) => void;
@@ -102,6 +112,13 @@ interface Props {
   onSystemPromptChange?: (prompt: string | null) => void;
   onSystemPromptLoaderChange?: (loader: (() => Promise<void>) | null) => void;
   onSessionStatsChange?: (stats: SessionStatsInfo | null) => void;
+  /** Ask the shell to open the session stats panel (the agent's /session). */
+  onSessionStatsPanelOpen?: () => void;
+  /** Mirrors the session's provider-usage context to the shell (null clears). */
+  onProviderUsageContextChange?: (context: ProviderUsageContext | null) => void;
+  /** Mirrors live generation speed to the shell (null clears). */
+  onGenerationSpeedChange?: (speed: GenerationSpeedInfo | null) => void;
+  /** Open Settings → API Keys & Providers (from the model picker). */
   /** Mirrors the session's busy state (a run or a shell command in flight) to
    *  the shell; actions that cannot run mid-turn disable on it. */
   onBusyChange?: (busy: boolean) => void;
@@ -129,14 +146,8 @@ interface Props {
   onOpenFile?: (filePath: string, name: string, source: WorkspaceFileSource) => void;
   /** Handles the open_url host tool; may confirm with the user first. */
   onOpenUrl?: (url: string) => string;
-  /** Open a subagent from the composer's SubagentHub in the right panel. */
-  onSelectSubagent?: (subagent: SubagentInfo) => void;
   /** Open the session's plan document in the right sidebar panel. */
   onOpenPlan?: () => void;
-  /** Push the live subagent roster up to AppShell for the Agents panel.
-   *  Called with the latest roster array reference on every change and with
-   *  null when this session view unmounts (session switch). */
-  onSubagentsChange?: (roster: SubagentInfo[] | null) => void;
   /** The sidebar search query: its hits are highlighted ("" for none). */
   searchQuery?: string;
   /** A hit picked in the sidebar for this session: scrolled to and marked current. */
@@ -591,7 +602,7 @@ const JUMP_TO_BOTTOM_THRESHOLD_PX = 80;
 // the bottom (matches the hook's FOLLOW_BOTTOM_TOLERANCE_PX follow rule);
 // a reader parked further above the bottom keeps their place.
 const BOTTOM_FOLLOW_TOLERANCE_PX = 24;
-export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessionCreationId, newSessionPoolId, newSessionProjectId, newSessionInitialization, onNewSessionInitialization, hostStatus: channelHostStatus, hostLabel, newSessionWorkspace, toolCallsDefaultCollapsed = true, hideToolActivity = true, neverFoldActivity = false, showToolCallsUnfolded = false, showGoalTokenBudget = false, thinkingDisplayMode = "auto", thinkingAutoFollow = true, hideThinkingBlock = false, messageActionsVisible = true, toolInputExpanded = false, messageTimeFormat = "24h", onAgentEnd, onSessionCreated, onSessionForked, onSessionMoved, modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange, onSessionStatsChange, onBusyChange, sessionInfoButtonVisible, sessionInfoContainer, contextRingMobile, showJumpToBottomButton = true, hubBarLayout = "stack", hubBarsVisible = { git: true, tasks: true, subagents: true }, liveStatusPlacement = "bar", composerAccentBg = "off", onOpenGitTab, onOpenFile: onOpenWorkspaceFile, onOpenUrl, onSelectSubagent, onOpenPlan, onSubagentsChange, searchQuery = "", searchTarget = null, onSearchTargetHandled }: Props) {
+export function ChatWindow({ session, selectedSubagentId, newSessionCwd, newSessionHostId, newSessionCreationId, newSessionPoolId, newSessionProjectId, newSessionInitialization, onNewSessionInitialization, hostStatus: channelHostStatus, hostLabel, newSessionWorkspace, toolCallsDefaultCollapsed = true, hideToolActivity = true, neverFoldActivity = false, showToolCallsUnfolded = false, showGoalTokenBudget = false, thinkingDisplayMode = "auto", thinkingAutoFollow = true, hideThinkingBlock = false, messageActionsVisible = true, toolInputExpanded = false, messageTimeFormat = "24h", advisorDefault = false, onAgentEnd, onSessionCreated, onSessionForked, onSessionMoved, modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange, onSessionStatsChange, onSessionStatsPanelOpen, onProviderUsageContextChange, onGenerationSpeedChange, onBusyChange, sessionInfoButtonVisible, sessionInfoContainer, contextRingMobile, showJumpToBottomButton = true, hubBarLayout = "stack", hubBarsVisible = { git: true, tasks: true, subagents: true }, liveStatusPlacement = "bar", composerAccentBg = "off", onOpenGitTab, onOpenFile: onOpenWorkspaceFile, onOpenUrl, onSelectSubagent, onOpenPlan, onSubagentsChange, searchQuery = "", searchTarget = null, onSearchTargetHandled }: Props) {
   const { t, tn } = useI18n();
   const fileSource = useMemo<WorkspaceFileSource>(() => ({
     hostId: session?.hostId ?? newSessionHostId ?? "local",
@@ -644,7 +655,8 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
 
   const {
     loading, error, messages, entryIds, showPreCompactionHistory, streamState,
-    agentRunning, bashRunning, pendingBash, deferredBash, turnStarting, historyToggling, modelNames, modelList, modelsLoading, modelError, modelThinkingLevels, modelThinkingLevelMaps, thinkingLevel, fastModeEnabled, fastModeActive, slowModeSupported, slowModeEnabled, slowModeScope, usageLimit,
+    agentRunning, bashRunning, pendingBash, deferredBash, turnStarting, historyToggling, modelNames, modelList, modelsLoading, modelError, modelThinkingLevels, modelThinkingLevelMaps, thinkingLevel, configuredThinkingLevel, observedThinkingLevel, thinkingLevelDisabled, fastModeEnabled, fastModeActive, slowModeSupported, slowModeEnabled, slowModeScope, usageLimit,
+    toolPreset, sessionToolPreset,
     liveModelMeta,
     retryInfo, contextUsage, forkingEntryId, editingEntryId, liveToolResults,
     modelSwitching, modelRestoreFailure,
@@ -661,15 +673,15 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
     handleSend, handleAbort, handleFork, handleEdit, handleModelChange, retrySession, scrollToBottom,
     handleSteer, handleFollowUp, handlePromptWithStreamingBehavior, handleAbortCompaction, handleCompact,
     heldMessages, deleteHeldMessage, retryHeldMessage,
-    toolPreset, handleToolPresetChange,
+    handleToolPresetChange,
     removeQueuedMessage, promoteQueuedToSteer,
     handleBuiltinSlashCommand, togglePreCompactionHistory,
     btw, askBtw,
     handleThinkingLevelChange, handleFastModeChange, handleSlowModeChange, handleModelRestore, handleCycleModel, handleCycleThinkingLevel, handleAbortRetry, loadSlashCommands,
     resolveUploadHost,
   } = useAgentSession({
-    session, newSessionCwd, newSessionHostId, newSessionCreationId, newSessionPoolId, newSessionProjectId, newSessionInitialization, onNewSessionInitialization, onAgentEnd: wrappedOnAgentEnd, onSessionCreated, onSessionForked, onSessionMoved: handleSessionMoved,
-    modelsRefreshKey, chatInputRef: composerRef, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange,
+    session, newSessionCwd, newSessionHostId, newSessionCreationId, newSessionPoolId, newSessionProjectId, newSessionInitialization, onNewSessionInitialization, advisorDefault, onAgentEnd: wrappedOnAgentEnd, onSessionCreated, onSessionForked, onSessionMoved: handleSessionMoved,
+    modelsRefreshKey, chatInputRef: composerRef, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange, onSessionStatsPanelOpen,
     onOpenFile: onOpenWorkspaceFile, onOpenUrl,
   });
   // The restore dialog re-opens on every fresh failure; dismissing one stays
@@ -690,6 +702,18 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
     if (!model || (!model.contextWindow && !model.maxTokens)) return null;
     return { contextWindow: model.contextWindow, maxTokens: model.maxTokens };
   }, [displayModelValue, modelList]);
+
+  const providerUsageContext = useMemo<ProviderUsageContext | null>(
+    () => displayModelValue ? { provider: displayModelValue.provider, modelId: displayModelValue.modelId } : null,
+    // Deps are the primitive identity of the model — a new wrapper object
+    // per streaming frame must not re-create the context.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [displayModelValue?.provider, displayModelValue?.modelId],
+  );
+  useEffect(() => {
+    onProviderUsageContextChange?.(providerUsageContext);
+    return () => onProviderUsageContextChange?.(null);
+  }, [onProviderUsageContextChange, providerUsageContext]);
   const hasCompaction = messages.some((message) => message.role === "custom" && (message as CustomMessage).customType === "compaction");
   const [generationSpeed, setGenerationSpeed] = useState<GenerationSpeedInfo | null>(null);
   const speedSamplesRef = useRef<number[]>([]);
@@ -758,20 +782,24 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
     }));
   }, [messages, sessionBusy, session?.id, newSessionCwd]);
 
+  // Mirror the speed readout to the shell (Settings/stats surfaces), clearing
+  // it when this chat unmounts.
+  useEffect(() => { onGenerationSpeedChange?.(generationSpeed); }, [generationSpeed, onGenerationSpeedChange]);
+  useEffect(() => () => { onGenerationSpeedChange?.(null); }, [onGenerationSpeedChange]);
 
   // Register the abort handler for the global Esc shortcut. The cleanup
   // matters: unmounting mid-run must not leave the module-global handler
   // pointing at this (now unmounted) instance's handleAbort.
   useEffect(() => {
-    registerAbortHandler(sessionBusy ? handleAbort : null);
+    registerAbortHandler(sessionBusy && !selectedSubagentId ? handleAbort : null);
     return () => registerAbortHandler(null);
-  }, [sessionBusy, handleAbort]);
+  }, [sessionBusy, handleAbort, selectedSubagentId]);
 
   // Cycle model / thinking level via ⌘/Ctrl+Alt+M and ⌘/Ctrl+Alt+T (RPC
   // cycle_model / cycle_thinking_level). Meta/Alt combos avoid clashing with
   // ordinary typing in the composer.
   useEffect(() => {
-    if (!session) return;
+    if (!session || selectedSubagentId) return;
     const handler = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || !e.altKey) return;
       const key = e.key.toLowerCase();
@@ -785,7 +813,7 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [session, handleCycleModel, handleCycleThinkingLevel]);
+  }, [session, selectedSubagentId, handleCycleModel, handleCycleThinkingLevel]);
 
   const draftKey = session?.id ?? (newSessionPoolId && newSessionProjectId ? `new:pool:${newSessionPoolId}:${newSessionProjectId}` : newSessionCwd ? newChatDraftKey(newSessionCwd, newSessionHostId) : undefined);
   // --- 虚拟化（doc 14 T2.1/T2.2）---
@@ -871,6 +899,37 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
       syncAtBottom(el);
     });
   }, [scrollContainerRef, syncAtBottom]);
+  // Subagents-in-main-pane (upstream c1245736): the selected child replaces
+  // the transcript; focus returns to the opener when the view closes.
+  const selectedSubagent = useMemo(() => selectedSubagentId ? agentLinkTarget([selectedSubagentId], subagents) : null, [selectedSubagentId, subagents]);
+  const openerRef = useRef<HTMLElement | null>(null);
+  const childNavRef = useRef({ selectedSubagentId, onSelectSubagent, setBtwHistoryOpen: btw.setHistoryOpen });
+  childNavRef.current = { selectedSubagentId, onSelectSubagent, setBtwHistoryOpen: btw.setHistoryOpen };
+  const openSubagent = useCallback((child: SubagentInfo) => {
+    const nav = childNavRef.current;
+    if (!nav.selectedSubagentId && document.activeElement instanceof HTMLElement) openerRef.current = document.activeElement;
+    nav.setBtwHistoryOpen(false);
+    nav.onSelectSubagent(child);
+  }, []);
+  const shownChildRef = useRef(selectedSubagentId);
+  useEffect(() => {
+    const returned = shownChildRef.current && !selectedSubagentId;
+    shownChildRef.current = selectedSubagentId;
+    if (!returned) return;
+    const opener = openerRef.current;
+    openerRef.current = null;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    if (opener?.isConnected && opener.getClientRects().length) opener.focus();
+    else scrollContainerRef.current?.focus({ preventScroll: true });
+  }, [selectedSubagentId, scrollContainerRef]);
+  const dialogId = extensionDialog?.id;
+  const customUiId = extensionCustomUi?.id;
+  useEffect(() => {
+    if (dialogId !== undefined && childNavRef.current.selectedSubagentId) childNavRef.current.onSelectSubagent(null);
+  }, [dialogId]);
+  useEffect(() => {
+    if (customUiId !== undefined && selectedSubagentId) childNavRef.current.onSelectSubagent(null);
+  }, [customUiId, selectedSubagentId]);
   // The empty new-session screen has its own scroller, so the conversation's
   // scroller mounts after the first send without a remount or a load — the
   // effects below must re-attach when that flag flips, not just on load.
@@ -1169,8 +1228,8 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
   // Ref keeps the link handler stable so roster updates do not re-render every
   // MarkdownBody through the context.
   const openAgentLink = useCallback((candidateIds: string[]) => {
-    onSelectSubagent?.(agentLinkTarget(candidateIds, subagentsRef.current));
-  }, [onSelectSubagent]);
+    openSubagent(agentLinkTarget(candidateIds, subagentsRef.current));
+  }, [openSubagent]);
   // Opens the Agents panel for the subagent an async-result job row names:
   // the roster entry when it is still there, else a history-synthesized one
   // carrying the job's own label/status.
@@ -1399,7 +1458,7 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
       onFollowUp={agentRunning ? handleFollowUp : undefined}
       onPromptWithStreamingBehavior={agentRunning ? handlePromptWithStreamingBehavior : undefined}
       isStreaming={sessionBusy}
-      submissionBlocked={editingEntryId !== null}
+      submissionBlocked={editingEntryId !== null || Boolean(selectedSubagentId)}
       sendPending={turnStarting}
       modelSwitching={modelSwitching}
       model={displayModelValue}
@@ -1412,8 +1471,15 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
       onAbortCompaction={handleAbortCompaction}
       isCompacting={isCompacting}
       compactResult={compactResult}
-      thinkingLevel={thinkingLevel}
+      configuredThinkingLevel={configuredThinkingLevel}
+      observedThinkingLevel={observedThinkingLevel}
+      thinkingLevelDisabled={thinkingLevelDisabled}
+      useDraftThinkingDefault={isNew && !sessionIdRef.current}
       onThinkingLevelChange={session || isNew ? handleThinkingLevelChange : undefined}
+      toolPreset={toolPreset}
+      sessionToolPreset={sessionToolPreset}
+      isNewSession={isNew}
+      onToolPresetChange={handleToolPresetChange}
       fastModeEnabled={fastModeEnabled}
       fastModeActive={fastModeActive}
       usageLimit={usageLimit}
@@ -1436,8 +1502,6 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
       activePlan={activePlan ?? (planInfo?.planFile ? { objective: (planInfo.planFile.split(/[\\/]/).pop() ?? "").replace(/\.md$/, ""), historical: true } : null)}
       onOpenPlan={onOpenPlan}
       advisorEnabled={advisorEnabled}
-      toolPreset={toolPreset}
-      onToolPresetChange={handleToolPresetChange}
       contextUsage={contextUsage}
       sessionStats={sessionStats}
       modelCapacity={modelCapacity}
@@ -1471,15 +1535,42 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
   const aboveEditorWidgets = extensionWidgets.filter((widget) => widget.placement !== "belowEditor");
   const belowEditorWidgets = extensionWidgets.filter((widget) => widget.placement === "belowEditor");
 
+  const childView = session && selectedSubagent ? (
+    <SubagentTranscript
+      key={`${session.id}:${selectedSubagent.id}`}
+      sessionId={session.id}
+      subagent={selectedSubagent}
+      parentTitle={session.name || session.firstMessage || session.id}
+      transcriptVersion={subagentTranscriptVersions[selectedSubagent.id] ?? 0}
+      events={subagentEvents[selectedSubagent.id]}
+      onBack={() => onSelectSubagent(null)}
+      toolCallsDefaultCollapsed={toolCallsDefaultCollapsed}
+      expandThinkingByDefault={thinkingDisplayMode === "expanded"}
+      hideThinking={hideThinkingBlock}
+    />
+  ) : null;
+  const shell = (body: ReactNode) => (
+    <SpeechSynthesisProvider value={tts}>
+    <GithubRepoContext.Provider value={githubRepo}>
+    <AgentLinkContext.Provider value={openAgentLink}>
+    <WorkspaceFileContext.Provider value={fileSource}>
+    {childView}
+    {body}
+    </WorkspaceFileContext.Provider>
+    </AgentLinkContext.Provider>
+    </GithubRepoContext.Provider>
+    </SpeechSynthesisProvider>
+  );
+
   if (loading) {
-    return <SessionLoading label={t("chatWindow.loadingSession")} />;
+    return shell(childView ? null : <WorkspaceState kind="loading" title={t("chatWindow.loadingSession")} />);
   }
 
   // A load failure may still leave a conversation to show: held outbox
   // messages (their bubbles must survive an outage that fails the transcript
   // read) and an offline host (the banner + retry below own that case).
   if (error && heldMessages.length === 0 && !(currentHostStatus && !isLinkUp(currentHostStatus))) {
-    return (
+    return shell(childView ? null : (
       <WorkspaceState
         kind="error"
         title={error}
@@ -1494,16 +1585,14 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
           </button>
         )}
       />
-    );
+    ));
   }
 
-  return (
-    <SpeechSynthesisProvider value={tts}>
-    <GithubRepoContext.Provider value={githubRepo}>
-    <AgentLinkContext.Provider value={openAgentLink}>
-    <WorkspaceFileContext.Provider value={fileSource}>
+  return shell(
     <div
       className="relative flex h-full flex-col overflow-hidden aurora-flow-bg"
+      inert={childView ? true : undefined}
+      style={childView ? { visibility: "hidden", position: "absolute", inset: 0 } : undefined}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -1545,6 +1634,7 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
         <ExtensionCustomPanel
           request={extensionCustomUi}
           onInput={sendExtensionCustomInput}
+          shown={!childView}
         />
       )}
 
@@ -1771,7 +1861,7 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
               todoPhases={todoPhases}
               subagents={subagents ?? []}
               subagentEvents={subagentEvents}
-              onSelectSubagent={onSelectSubagent}
+              onSelectSubagent={openSubagent}
               sessionId={session?.id}
               btw={btwPanel}
               layout={hubBarLayout}
@@ -1816,10 +1906,6 @@ export function ChatWindow({ session, newSessionCwd, newSessionHostId, newSessio
         onOpenFile={onOpenFile}
       />
       </div>
-    </WorkspaceFileContext.Provider>
-    </AgentLinkContext.Provider>
-    </GithubRepoContext.Provider>
-    </SpeechSynthesisProvider>
   );
 }
 
@@ -2011,9 +2097,11 @@ function renderAnsiLine(line: string, keyPrefix: string): ReactNode[] {
 function ExtensionCustomPanel({
   request,
   onInput,
+  shown,
 }: {
   request: UiCustomFrame;
   onInput: (request: UiCustomFrame, data: string) => void;
+  shown: boolean;
 }) {
   const { t } = useI18n();
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -2021,8 +2109,8 @@ function ExtensionCustomPanel({
   const displayLines = normalizeCustomPanelLines(request.lines);
 
   useEffect(() => {
-    inputRef.current?.focus();
-  }, [request.id]);
+    if (shown) inputRef.current?.focus();
+  }, [request.id, shown]);
 
   return (
     <div

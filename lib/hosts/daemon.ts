@@ -98,7 +98,13 @@ export interface HostDaemon {
   control(command: HostControlCommand): HostControlStatus;
 }
 /** `hostSocket`: where omps started from a TUI attach (`hostSocketPath()`); unset, none can. */
-type DaemonOptions = { allowHttp: boolean; url?: string; token?: string; links?: HostLink[]; hostSocket?: string };
+type DaemonOptions = { allowHttp: boolean; url?: string; token?: string; links?: HostLink[]; hostSocket?: string;
+  /** Fetches the omp runner when this install has none (`ensureOmpRunner`); each omp version retry runs it first. */
+  ensureRunner?: () => Promise<unknown>;
+  /** Tests. */ ompVersionRetryMs?: number };
+/** A daemon whose omp version read found nothing reads it again after this, doubling up to OMP_VERSION_RETRY_MAX_MS. */
+const OMP_VERSION_RETRY_MS = 30_000;
+const OMP_VERSION_RETRY_MAX_MS = 5 * 60_000;
 export function runHostDaemon(options: DaemonOptions): HostDaemon {
   const explicit = options.url !== undefined && options.token !== undefined ? [{ url: options.url, token: options.token }] : options.links;
   const initial = explicit ?? readHostLinks();
@@ -116,6 +122,7 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
   let stopping: Promise<void> | undefined;
   let updateStateWarningLogged = false;
   let reloadTimer: NodeJS.Timeout | undefined;
+  let versionRetry: NodeJS.Timeout | undefined, versionRetryMs = options.ompVersionRetryMs ?? OMP_VERSION_RETRY_MS;
   let drained = process.env.OMP_WEB_HOST_DRAINED === "1";
   let preparationsInFlight = 0, operationsInFlight = 0, nativeUpdatesInFlight = 0;
   const executable = realpathSync(process.execPath);
@@ -151,7 +158,7 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
       let operation: HostUpdateOperation | null = null;
       try { operation = getHostUpdateOperation(); }
       catch (error) { if (!updateStateWarningLogged) log("could not read host update status: " + reason(error)); updateStateWarningLogged = true; }
-      if (operation?.target === "ompweb" && hostUpdateBlocksNewWork(operation)) throw new HostOpError(409, "host_updating", "This host is updating its daemon; new sessions must wait");
+      if (hostUpdateBlocksNewWork(operation)) throw new HostOpError(409, "host_updating", "This host is updating its daemon; new sessions must wait");
       const resolved = launch.creationId === undefined ? resolveSpawnCwdResult(launch.recordedCwd ?? launch.cwd) : { cwd: launch.cwd, fellBack: false };
       // A sharing session never starts on this host's own logins: no link, or no usable broker, refuses.
       if (launch.credentialsServer !== undefined && !links.has(launch.credentialsServer)) throw new HostOpError(409, "credentials_link_gone", "The web server that shares its credentials with this session is no longer linked to this host");
@@ -468,7 +475,7 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
         return checkHostUpdates(updateCompatibility(args.compatibility), args.force === true, args.targetCompatibility === undefined ? undefined : updateCompatibility(args.targetCompatibility), releasePin);
       }
       case "updateSoftware":
-        if (args.target !== "ompweb" || typeof args.version !== "string") throw new HostOpError(400, "invalid_request", "Invalid host update");
+        if ((args.target !== "ompweb" && args.target !== "omp") || typeof args.version !== "string") throw new HostOpError(400, "invalid_request", "Invalid host update");
         return startHostUpdate(args.target, args.version, updateCompatibility(args.compatibility), updateRequest(args));
       case "preparePoolProject": {
         if (hostUpdateBlocksNewWork(getHostUpdateOperation())) throw new HostUpdateError("host_updating", "This host is updating; new project preparation must wait");
@@ -513,7 +520,7 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
   }
   function shutdown(code: number): Promise<void> {
     if (stopping) return stopping;
-    stopped = true; watcher.close(); clearTimeout(reloadTimer); clearInterval(sweepTimer); clearInterval(capacityTimer); uploadRetention.stop();
+    stopped = true; watcher.close(); clearTimeout(reloadTimer); clearInterval(sweepTimer); clearInterval(capacityTimer); clearTimeout(versionRetry); uploadRetention.stop();
     clearTimeout(recoveryTimer);
     // Freeze before exit handlers observe children stopping.
     resume.freeze();
@@ -551,7 +558,37 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
     .finally(() => {
       operationsInFlight--;
       if (!stopped) for (const link of links.values()) link.start();
+      if (!stopped && ompVersion === null) void refreshOmpVersion();
     });
+  // A null version in the hello marks this host "omp not installed" and its sessions refused. The runner's first fetch,
+  // or a first start Windows' antivirus holds past the probe, can outlast the startup read: read again until omp answers,
+  // then tell every server (a link made later says it in its hello). One read at a time.
+  let refreshing: Promise<void> | undefined;
+  function scheduleVersionRetry(): void {
+    clearTimeout(versionRetry);
+    versionRetry = setTimeout(() => void refreshOmpVersion(), versionRetryMs);
+    versionRetry.unref?.();
+    versionRetryMs = Math.min(versionRetryMs * 2, OMP_VERSION_RETRY_MAX_MS);
+  }
+  async function readVersionAgain(): Promise<void> {
+    await versionRead;
+    if (stopped || ompVersion !== null) return;
+    clearTimeout(versionRetry); // this read is the retry; a miss arms the next one
+    // A fetch that failed at start (offline) is tried again; one still running is joined.
+    await options.ensureRunner?.().catch(error => log("could not fetch the omp runner: " + reason(error)));
+    if (stopped || ompVersion !== null) return;
+    const version = await getOmpVersion(true).catch(error => { log("could not read omp version: " + reason(error)); return null; });
+    if (stopped || ompVersion !== null) return;
+    if (version === null) {
+      scheduleVersionRetry();
+      return;
+    }
+    ompVersion = version;
+    for (const link of links.values()) link.queue({ type: "omp_version", ompVersion: version }, "omp_version");
+  }
+  function refreshOmpVersion(): Promise<void> {
+    return refreshing ??= readVersionAgain().finally(() => { refreshing = undefined; });
+  }
   const started = Promise.all([startupSweep, startupRecovery, versionRead, hostSocket]).then(() => {});
   return { stop: () => shutdown(0), done, control, started };
 }

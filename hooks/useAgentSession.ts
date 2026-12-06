@@ -11,6 +11,7 @@ import type {
   ExtensionWidgetItem,
   OutboxEntry,
   OutboxMode,
+  SessionContext,
   SessionInfo,
   SessionTreeNode,
   ToolResultMessage,
@@ -20,13 +21,15 @@ import type {
   UiPresentationFrame,
 } from "@/lib/types";
 import { normalizeToolCalls } from "@/lib/normalize";
+import { hasHoldableAssistantContent } from "@/lib/assistant-response";
 import type { ThinkingModelMeta } from "@/lib/thinking-levels";
 import { isLocalUri } from "@/lib/local-uri";
 import { HostOfflineError, TransportLostError, getOutboxScope, rememberOutboxScope, sendAgentCommand, setSessionAdvisorSpawn } from "@/lib/agent-client";
-import { addToOutbox, dropFromOutbox, newOutboxId, subscribeOutbox, type LocalOutboxEntry } from "@/lib/event-stream";
+import { addToOutbox, dropFromOutbox, newOutboxId, subscribeOutbox, type EventStream, type LocalOutboxEntry } from "@/lib/event-stream";
 import { EMPTY_SERVER_OUTBOX, applyOutboxSnapshot, markOutboxUncertain, mergeHeldMessages, rememberLocalOutbox, rememberOutboxEntries, representOutboxIds, type ServerOutbox } from "./useAgentSession-queue";
 import { readQueueSnapshot } from "@/lib/client-message-ids";
 import type { HostStatus } from "@/lib/hosts/host";
+import type { SessionReadValue } from "@/lib/hosts/session-ops";
 import type { WorkspaceFileSource } from "@/lib/workspace-types";
 import { newChatDraftKey, remoteHostId } from "@/lib/project-ordering";
 import { clearDraft, getDraft, mergeRecoveredText, recoverDraft, setDraft, toDraftImages, type ChatDraft, type ChatDraftImage } from "@/lib/draft-store";
@@ -40,8 +43,8 @@ import { isUnknownSlashCommand, slashCommandName } from "@/hooks/useAgentSession
 import { looksLikeRunningTurn } from "@/lib/chat-segments";
 import { createMessageUpdateCoalescer, type MessageUpdateCoalescer } from "@/lib/message-update-coalescer";
 import type { BashResultInfo, ClientMessageStatus } from "@/lib/pi-types";
-import { getToolNamesForPreset, type ToolPreset } from "@/lib/tool-presets";
-import { getPreferredToolPreset, setPreferredToolPreset } from "@/lib/tool-preset-preference";
+import { getPresetForToolNames, getToolNamesForPreset, type ToolPreset } from "@/lib/tool-presets";
+import { getPreferredToolPreset, getSessionToolPreset, setPreferredToolPreset, setSessionToolPreset } from "@/lib/tool-preset-preference";
 import { expandWebSlashCommand } from "@/lib/web-slash-commands";
 import { validateOutgoingPrompt } from "@/lib/image-attachments";
 import { createActiveGoal, parseActiveGoal, type ActiveGoal, type ActivePlan } from "@/lib/web-mode-state";
@@ -109,6 +112,14 @@ interface StreamingState {
 type StreamAction =
   | { type: "start" }
   | { type: "update"; message: Partial<AgentMessage> }
+  /** A finished reply stays on screen until the saved transcript shows it:
+   * dropping it first empties that space for a moment, so the chat jumps up
+   * and back down. `release`, a new stream (`start`, `update`) or `reset`
+   * takes it away; `end` and `idle` leave it. */
+  | { type: "hold"; message: Partial<AgentMessage> }
+  | { type: "release"; committed: readonly AgentMessage[] }
+  /** No message is streaming now (a message ended, a live snapshot has none). */
+  | { type: "idle"; streaming: boolean }
   | { type: "end" }
   | { type: "reset" };
 
@@ -118,7 +129,22 @@ function streamReducer(state: StreamingState, action: StreamAction): StreamingSt
       return { isStreaming: true, streamingMessage: null };
     case "update":
       return { isStreaming: true, streamingMessage: action.message };
-    case "end":
+    case "hold":
+      return { isStreaming: false, streamingMessage: action.message };
+    case "release": {
+      const held = state.isStreaming ? null : state.streamingMessage;
+      if (!held) return state;
+      // No timestamp to match: drop it now, as before holding existed.
+      const saved = held.timestamp === undefined
+        || action.committed.some((message) => message.role === "assistant" && message.timestamp === held.timestamp);
+      return saved ? { isStreaming: false, streamingMessage: null } : state;
+    }
+    case "idle":
+    case "end": {
+      const held = !state.isStreaming && state.streamingMessage;
+      if (held) return state;
+      return { isStreaming: action.type === "idle" && action.streaming, streamingMessage: null };
+    }
     case "reset":
       return { isStreaming: false, streamingMessage: null };
     default:
@@ -220,6 +246,8 @@ type AgentStateResponse = {
   contextUsage?: { percent: number | null; contextWindow: number; tokens: number | null } | null;
   systemPrompt?: string;
   thinkingLevel?: string;
+  observedThinkingLevel?: string;
+  configuredThinkingLevel?: string;
   fastModeEnabled?: boolean;
   fastModeActive?: boolean;
   slowModeSupported?: boolean;
@@ -235,6 +263,7 @@ type AgentStateResponse = {
   isPromptRunning?: boolean;
   isBashRunning?: boolean;
   isCompacting?: boolean;
+  responseObserved?: boolean;
   tokensPerSecond?: number | null;
   extensionStatuses?: ExtensionStatusItem[];
   extensionWidgets?: ExtensionWidgetItem[];
@@ -346,7 +375,10 @@ export interface UseAgentSessionOptions {
   /** Frozen ensure_session configuration retained by the existing navigation view. */
   newSessionInitialization?: string;
   onNewSessionInitialization?: (body: string) => void;
-  advisorEnabled?: boolean;
+  /** Global omp default (`advisor.enabled` in settings): brand-new chats start
+   *  with this until the user toggles the per-chat Advisor switch. Existing
+   *  sessions keep their own stored choice. */
+  advisorDefault?: boolean;
   onAgentEnd?: () => void;
   onSessionCreated?: (session: SessionInfo) => void;
   onSessionForked?: (newSessionId: string) => void;
@@ -358,6 +390,7 @@ export interface UseAgentSessionOptions {
   onSystemPromptChange?: (prompt: string | null) => void;
   /** Registers an action that lazily starts the session and loads its system prompt. */
   onSystemPromptLoaderChange?: (loader: (() => Promise<void>) | null) => void;
+  onSessionStatsPanelOpen?: () => void;
   setToolPreset?: (preset: "none" | "default" | "full") => void;
   /** Opens a file in the web UI's file viewer (used by the open_file host tool). */
   onOpenFile?: (filePath: string, name: string, source: WorkspaceFileSource) => void;
@@ -751,6 +784,39 @@ function toastStoppedSend(error: unknown, promptIssued = true): boolean | null {
   return error.mayHaveRun && promptIssued;
 }
 
+// Older history and web-state payloads use "off" when omp never reported a level.
+function observedLevel(source?: Pick<AgentStateResponse, "thinkingLevel" | "observedThinkingLevel">): string | undefined {
+  return source?.observedThinkingLevel ?? (source?.thinkingLevel !== "off" ? source?.thinkingLevel : undefined);
+}
+
+/** How long the confirmation reads after a thinking command may take. The native acknowledgement is already bounded
+ * at 30 s, so a stalled state or metadata read must not keep the picker disabled past it. */
+export const THINKING_CONFIRM_TIMEOUT_MS = 30_000;
+
+/** Aborts after `ms` unless cancelled: an AbortController and a timer, not AbortSignal.timeout, because older
+ * browsers lack it. */
+export function thinkingConfirmDeadline(ms = THINKING_CONFIRM_TIMEOUT_MS): { signal: AbortSignal; cancel: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  return { signal: controller.signal, cancel: () => clearTimeout(timer) };
+}
+
+async function readSessionMetadata(sid: string, signal?: AbortSignal): Promise<Pick<SessionReadValue, "info" | "leafId"> | undefined> {
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}?meta=1`, signal ? { signal } : undefined);
+    return res.ok ? await res.json() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function thinkingDeliveryUnknown(error: unknown): boolean {
+  if (error instanceof HostOfflineError) return error.mayHaveRun;
+  if (error instanceof TransportLostError || error instanceof TypeError) return true;
+  return error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError"
+    || ("code" in error && (error.code === "thinking_level_timeout" || error.code === "session_unresponsive")));
+}
+
 /** The held `!` runs omp has not recorded yet. A recorded run is a run of the
  * command stamped after `after`, the newest omp stamp this tab had seen when it
  * was sent (both omp's clock, so older runs never match in any view); each
@@ -771,8 +837,8 @@ function reconcileConfirmedLocalOutbox(sessionId: string, localEntries: LocalOut
 
 export function useAgentSession(opts: UseAgentSessionOptions) {
   const {
-    session, newSessionCwd, newSessionHostId, newSessionCreationId, newSessionPoolId, newSessionProjectId, newSessionInitialization, onNewSessionInitialization, onAgentEnd, onSessionCreated, onSessionForked, onSessionMoved,
-    modelsRefreshKey, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange,
+    session, newSessionCwd, newSessionHostId, newSessionCreationId, newSessionPoolId, newSessionProjectId, newSessionInitialization, onNewSessionInitialization, advisorDefault, onAgentEnd, onSessionCreated, onSessionForked, onSessionMoved,
+    modelsRefreshKey, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange, onSessionStatsPanelOpen,
     onOpenFile, onOpenUrl,
   } = opts;
   // 5.0 doc 01 Slice 2: the hook consumes the transport-agnostic client
@@ -865,8 +931,33 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [modelThinkingLevelMaps, setModelThinkingLevelMaps] = useState<Record<string, Record<string, string | null>>>({});
   const [newSessionModel, setNewSessionModel] = useState<SelectedModel | null>(null);
   const [newSessionDefaultModel, setNewSessionDefaultModel] = useState<SelectedModel | null>(null);
-  const [toolPreset, setToolPreset] = useState<ToolPreset>(() => getPreferredToolPreset());
+  // Start at the default for SSR; hydrate from localStorage in an effect
+  // to avoid a server/client mismatch when the user stored a different preset.
+  const [toolPreset, setToolPreset] = useState<ToolPreset>("full");
+  useEffect(() => { setToolPreset(getPreferredToolPreset()); }, []);
+  // The preset the current session was spawned with (#356 item 2): null while
+  // the chat is new (nothing spawned yet) or the session's spawn was never
+  // recorded in this browser. A running session keeps its tools when the
+  // preference changes, so this never follows toolPreset.
+  const [sessionToolPreset, setSessionToolPresetState] = useState<ToolPreset | null>(null);
   const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevelOption>("auto");
+  const [{ configuredThinkingLevel, observedThinkingLevel }, setSessionThinking] = useState<{
+    configuredThinkingLevel?: string; observedThinkingLevel?: string;
+  }>({});
+  const [thinkingLevelPending, setThinkingLevelPending] = useState(false);
+  // Separate from thinkingLevelPending: the branch-to-live confirmation must not be released early by the
+  // finally in ensureNewSession or changeThinking.
+  const [branchConfirmPending, setBranchConfirmPending] = useState(false);
+  const branchConfirmationRef = useRef<symbol | null>(null);
+  const thinkingPendingRef = useRef(false);
+  // A thinking command is in flight; upstream's metadata sync must not
+  // overwrite the composer's mode with a stale persisted read meanwhile.
+  const modelCommandPendingRef = useRef(0);
+  // A model update need not report a mode or an observation. Only a new
+  // value for the same field, or a real branch change, supersedes its read.
+  const thinkingModeSeqRef = useRef(0);
+  const thinkingObservationSeqRef = useRef(0);
+  const branchRevisionRef = useRef(0);
   const [fastModeEnabled, setFastModeEnabled] = useState(false);
   const [fastModeActive, setFastModeActive] = useState<boolean | undefined>(undefined);
   // `/slow` for the active model, as omp reports it: false whenever the model
@@ -1056,6 +1147,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     publishSkillDiagnostics(seq, parseSkillDiagnosticsSnapshot(value) ?? null);
   }, [publishSkillDiagnostics]);
   const [subagents, setSubagents] = useState<SubagentInfo[]>([]);
+  const subagentsRef = useRef(subagents);
+  subagentsRef.current = subagents;
   const [subagentEvents, setSubagentEvents] = useState<Record<string, SubagentActivityEvent[]>>({});
   const [subagentTranscriptVersions, setSubagentTranscriptVersions] = useState<Record<string, number>>({});
   // Goal mode (omp >= 18.4.11): the live goal from `goal_updated` frames and
@@ -1078,9 +1171,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [activePlan, setActivePlan] = useState<ActivePlan | null>(null);
   const [planInfo, setPlanInfo] = useState<{ planModeActive: boolean; plan: string | null; planFile: string | null; truncated: boolean } | null>(null);
   const [advisorActiveAt, setAdvisorActiveAt] = useState(0);
-  // Advisor is a per-chat toggle (composer Sparkles + /advisor command), not a
-  // global setting: each session remembers its own choice in localStorage.
-  const [advisorEnabled, setAdvisorEnabled] = useState(false);
+  // Advisor is a per-chat toggle (composer Sparkles + /advisor command): each
+  // session remembers its own choice in localStorage. Brand-new chats start
+  // from the global `advisor.enabled` default until the user toggles it.
+  const [advisorEnabled, setAdvisorEnabled] = useState(advisorDefault ?? false);
+  // A toggle flipped on a brand-new chat (no id yet, so nothing persisted)
+  // must survive the global default arriving late; the load effect below
+  // only applies the default while this is false.
+  const advisorTouchedForNewRef = useRef(false);
   const activeSubagentCount = subagents.filter((subagent) => subagent.source !== "history" && subagent.status === "started").length;
 
   const eventSourceRef = useRef<EventSubscription | null>(null);
@@ -1209,6 +1307,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const showPreCompactionHistoryRef = useRef(false);
   showPreCompactionHistoryRef.current = showPreCompactionHistory;
   const activeLeafIdRef = useRef<string | null>(null);
+  // Whether the displayed view is the live tail rather than a selected
+  // historical leaf. The upstream-ported thinking/live-state syncs read
+  // "at the live tail" as a null leaf, while the fork stores the tail's
+  // entry id in `activeLeafId`; this flag is the position truth (entry ids
+  // collide across copied files, so id equality cannot decide it).
+  const atLivePositionRef = useRef(true);
   activeLeafIdRef.current = activeLeafId;
   // Timestamp of the last session-file write this client observed (external
   // mode only). The reclaim poller uses it as the silence baseline: a run is
@@ -1220,6 +1324,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // (tail is a tool call or tool result).
   const messagesRef = useRef<AgentMessage[]>([]);
   messagesRef.current = messages;
+  const rosterRefreshInFlightRef = useRef<{ sid: string; runId: number; generation: number } | null>(null);
   const promptRunIdRef = useRef(0);
   // Last quota-like error seen during the current run, and whether the run
   // produced any assistant content. Used to surface a persistent error when the
@@ -1387,29 +1492,39 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     return null;
   }, [todoPhases]);
   // Load the durable per-session advisor choice so web and external surfaces
-  // stay in sync.
+  // stay in sync; brand-new chats start from the global default until the
+  // user toggles the composer icon.
   useEffect(() => {
     const sid = session?.id;
     if (!sid) {
-      setAdvisorEnabled(false);
+      setAdvisorEnabled((prev) => (advisorTouchedForNewRef.current ? prev : (advisorDefault ?? false)));
+      setSessionToolPresetState(null);
       return;
     }
+    advisorTouchedForNewRef.current = false;
     const controller = new AbortController();
     fetch(`/api/agent/${encodeURIComponent(sid)}/advisor`, { signal: controller.signal })
       .then((response) => (response.ok ? response.json() : { enabled: false }))
       .then((data: { enabled?: boolean }) => {
         const enabled = data.enabled === true;
         setAdvisorEnabled(enabled);
+        // The spawn registry must match before any command POST can lazily start
+        // the omp process; a missing read would leave resumed sessions dark.
         setSessionAdvisorSpawn(sid, enabled);
       })
       .catch(() => {});
+    // The preset this session was spawned with, if this browser recorded it.
+    setSessionToolPresetState(getSessionToolPreset(sid));
     return () => controller.abort();
-  }, [session?.id]);
+  }, [session?.id, advisorDefault]);
 
   const handleAdvisorChange = useCallback((enabled: boolean) => {
     setAdvisorEnabled(enabled);
     const sid = sessionIdRef.current;
-    if (!sid) return;
+    if (!sid) {
+      advisorTouchedForNewRef.current = true;
+      return;
+    }
     setSessionAdvisorSpawn(sid, enabled);
     void fetch(`/api/agent/${encodeURIComponent(sid)}/advisor`, {
       method: "PUT",
@@ -1580,6 +1695,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const requestedAt = Date.now();
     const runId = promptRunIdRef.current;
     const generation = subagentRosterGenerationRef.current;
+    const pending = rosterRefreshInFlightRef.current;
+    if (pending?.sid === sid && pending.runId === runId && pending.generation === generation) return;
+    const request = { sid, runId, generation };
+    rosterRefreshInFlightRef.current = request;
     try {
       const result = await sendAgentCommand<{ subagents?: SubagentSnapshotLike[] }>(sid, { type: "get_subagents" });
       // Fence: the request may resolve after the user switched sessions, the
@@ -1601,6 +1720,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // state we got and must survive the prune.
       const liveIds = new Set(snapshots.map((s) => s.id));
       setSubagents((prev) => {
+        if (!hookAliveRef.current || sessionIdRef.current !== sid || promptRunIdRef.current !== runId || subagentRosterGenerationRef.current !== generation) return prev;
         const next = prev.filter((s) => s.source !== "live" || liveIds.has(s.id) || (s.lastUpdate ?? 0) >= requestedAt);
         return next.length === prev.length ? prev : next;
       });
@@ -1610,12 +1730,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       void refreshSubagentHistory(sid);
     } catch {
       // Best effort: subagent_lifecycle/progress frames are the primary source.
+    } finally {
+      if (rosterRefreshInFlightRef.current === request) rosterRefreshInFlightRef.current = null;
     }
   }, [applyGoal, mergeSubagents, refreshGoal, refreshSubagentHistory]);
 
-  // Clear per-run activity state at run end. MUST also cancel the pending
-  // version-flush rAF: a queued subagent_event flush would otherwise repopulate
-  // the version map for dead subagent ids right after the clear.
+  // Clear per-run activity and cancel its pending rAF. Keep the bounded
+  // transcript versions: an open dialog must still observe a child's final
+  // revision when its lifecycle and the main agent_end arrive in one batch.
   const resetSubagentActivityState = useCallback(() => {
     if (subagentVersionFlushFrameRef.current !== null) {
       cancelAnimationFrame(subagentVersionFlushFrameRef.current);
@@ -1623,7 +1745,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
     subagentVersionFlushRef.current = null;
     setSubagentEvents({});
-    setSubagentTranscriptVersions({});
+    // Versions are capped by pruneSubagentIdMap, including across prompt runs.
   }, []);
 
   // Monotonic sequence for authoritative model syncs. Every async sync
@@ -1655,24 +1777,104 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     return true;
   }, []);
 
+  // Branch-view adapter for the upstream thinking fence (fa9f597e/2b8f0c46):
+  // the fork has no catch-up state machine — the view refs below are its
+  // single source of truth. The object is ref-stable, so it never invalidates
+  // the dependency arrays of the functions it flows into.
+  const loadContextRef = useRef<(sid: string, leafId: string | null, includePreCompaction: boolean) => Promise<boolean>>(
+    async () => false);
+  const catchUpRef = useRef<{
+    view: () => { leafId: string | null; includePreCompaction: boolean };
+    position: () => { leafId: string | null; includePreCompaction: boolean };
+    request: () => Promise<void>;
+    select: (view: { leafId: string | null; includePreCompaction: boolean }) => void;
+  } | null>(null);
+  if (!catchUpRef.current) {
+    // Upstream reads `leafId === null` as "at the live tail"; the fork keeps
+    // the tail's entry id in `activeLeafId` (BranchNavigator state), so the
+    // adapter presents the live position as null and only a real historical
+    // view as a leaf id.
+    const liveLeafId = () => (atLivePositionRef.current ? null : activeLeafIdRef.current);
+    catchUpRef.current = {
+      view: () => ({ leafId: liveLeafId(), includePreCompaction: showPreCompactionHistoryRef.current }),
+      position: () => ({ leafId: liveLeafId(), includePreCompaction: showPreCompactionHistoryRef.current }),
+      request: async () => {
+        const sid = sessionIdRef.current;
+        // At the live position load the tip view (null), not the stale tail
+        // id: the route only re-resolves missing/stale leaves, so an anchor
+        // that is still a valid ancestor would pin the view to the old tip.
+        if (sid) await loadContextRef.current(sid, liveLeafId(), showPreCompactionHistoryRef.current);
+      },
+      select: (view) => {
+        atLivePositionRef.current = view.leafId === null;
+        activeLeafIdRef.current = view.leafId;
+        showPreCompactionHistoryRef.current = view.includePreCompaction;
+        setActiveLeafId(view.leafId);
+        setShowPreCompactionHistory(view.includePreCompaction);
+      },
+    };
+  }
+  const catchUp = catchUpRef.current;
+
+  const restoreThinking = useCallback((context: SessionContext) => {
+    thinkingModeSeqRef.current += 1;
+    thinkingObservationSeqRef.current += 1;
+    setSessionThinking({ configuredThinkingLevel: context.configuredThinkingLevel, observedThinkingLevel: observedLevel(context) });
+    setThinkingLevel(normalizeThinkingLevel(context.thinkingLevel));
+  }, []);
+
+  const applyThinking = useCallback((mode: unknown, observed: unknown) => {
+    if (catchUp.view().leafId !== null || (typeof mode !== "string" && typeof observed !== "string")) return;
+    if (typeof mode === "string") thinkingModeSeqRef.current += 1;
+    if (typeof observed === "string") thinkingObservationSeqRef.current += 1;
+    setSessionThinking((prev) => ({
+      configuredThinkingLevel: typeof mode === "string" ? mode : prev.configuredThinkingLevel,
+      observedThinkingLevel: typeof observed === "string" ? observed
+        : typeof mode === "string" && mode !== prev.configuredThinkingLevel ? undefined : prev.observedThinkingLevel,
+    }));
+    if (typeof observed === "string") setThinkingLevel(observed);
+  }, [catchUp]);
+
+  const applyLiveThinking = useCallback((state: AgentStateResponse) => {
+    applyThinking(state.configuredThinkingLevel, observedLevel(state));
+  }, [applyThinking]);
+
   // Lightweight live-state sync after composer commands. A command against an
   // idle-disposed session restarts omp, which re-resolves the model from the
   // session file — the freshly resolved model (and clamped thinking level)
   // must reach the composer so the ladder/active level match reality.
-  const refreshLiveModelState = useCallback(async (sid: string) => {
+  const refreshLiveModelState = useCallback(async (
+    sid: string, confirmThinking = false, confirmedInitialThinking?: string,
+    confirmation?: { signal: AbortSignal; isCurrent: () => boolean },
+  ) => {
+    if (confirmation && !confirmation.isCurrent()) return;
     const token = beginAuthoritativeModelSync();
+    const branch = branchRevisionRef.current;
+    const observationToken = thinkingObservationSeqRef.current;
+    const modeToken = confirmThinking ? ++thinkingModeSeqRef.current : undefined;
     const skillDiagnosticsRevision = ++skillDiagnosticsSeqRef.current;
+    const deadline = confirmation ? undefined : thinkingConfirmDeadline();
+    const signal = confirmation?.signal ?? deadline?.signal;
     try {
-      const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/state`);
-      if (!res.ok) return;
-      const agentState = await res.json() as { running: boolean; state?: AgentStateResponse };
-      if (!hookAliveRef.current || sessionIdRef.current !== sid) return;
-      applySkillDiagnosticsSnapshot(skillDiagnosticsRevision, agentState.state?.skillDiagnostics);
-      const applied = applyAuthoritativeModel(toThinkingModelMeta(agentState.state?.model), token);
-      if (!applied) return; // stale snapshot — drop its thinking level too
-      if (agentState.state?.thinkingLevel !== undefined) {
-        setThinkingLevel(normalizeThinkingLevel(agentState.state.thinkingLevel));
-      }
+      const [agentState, metadata] = await Promise.all([
+        fetch(`/api/sessions/${encodeURIComponent(sid)}/state`, { signal }).then((res) => res.ok ? res.json() as Promise<{ running: boolean; state?: AgentStateResponse }> : null).catch(() => null),
+        confirmThinking ? readSessionMetadata(sid, signal) : undefined,
+      ]);
+      if (!hookAliveRef.current || sessionIdRef.current !== sid || branchRevisionRef.current !== branch || (confirmation && !confirmation.isCurrent())) return;
+      if (agentState) applySkillDiagnosticsSnapshot(skillDiagnosticsRevision, agentState.state?.skillDiagnostics);
+      const modelCurrent = token === authoritativeModelSeqRef.current;
+      if (catchUp.view().leafId === null && modeToken === thinkingModeSeqRef.current) {
+        const info = metadata?.info;
+        const configured = agentState?.state?.configuredThinkingLevel ?? info?.configuredThinkingLevel ?? (!metadata ? confirmedInitialThinking : undefined);
+        const observationCurrent = observationToken === thinkingObservationSeqRef.current;
+        const observed = observedLevel(agentState?.state) ?? observedLevel(info);
+        setSessionThinking((prev) => ({ configuredThinkingLevel: configured,
+          observedThinkingLevel: observationCurrent ? observed : prev.observedThinkingLevel }));
+        if (observationCurrent && observed !== undefined) setThinkingLevel(observed);
+      } else if (!confirmThinking && modelCurrent && agentState?.state) applyLiveThinking(agentState.state);
+      if (!modelCurrent) return;
+      if (agentState) applyAuthoritativeModel(toThinkingModelMeta(agentState.state?.model), token);
+      if (!agentState) return;
       // Fast mode is family-scoped in omp: switching to a fast-supported
       // model flips the child's state without any event, so the composer
       // toggle must re-sync from the refreshed state.
@@ -1691,12 +1893,44 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (agentState.state?.followUpMode !== undefined) setFollowUpMode(agentState.state.followUpMode);
     } catch {
       // Best effort; the next loadSession/reconcile re-syncs.
+    } finally {
+      deadline?.cancel();
     }
-  }, [applyAuthoritativeModel, applySkillDiagnosticsSnapshot, beginAuthoritativeModelSync]);
+  }, [applyAuthoritativeModel, applySkillDiagnosticsSnapshot, applyLiveThinking, beginAuthoritativeModelSync, catchUp]);
+
+  // Upstream fa9f597e/b543981d: switching into or out of a read-only branch
+  // view must confirm the live thinking state before the composer offers it.
+  // The fork has no catch-up state machine; `catchUp.request()` re-reads the
+  // current view's context through the fork's own loader.
+  const confirmBranchLiveThinking = useCallback(async (sid: string, refreshFirst = false) => {
+    const branch = branchRevisionRef.current;
+    const confirmation = Symbol();
+    branchConfirmationRef.current = confirmation;
+    setBranchConfirmPending(true);
+    setSessionThinking({});
+    const deadline = thinkingConfirmDeadline();
+    const isCurrent = () => !deadline.signal.aborted && branchConfirmationRef.current === confirmation
+      && hookAliveRef.current && sessionIdRef.current === sid && branchRevisionRef.current === branch;
+    try {
+      await Promise.race([
+        (async () => {
+          if (refreshFirst) await catchUp.request();
+          await refreshLiveModelState(sid, true, undefined, { signal: deadline.signal, isCurrent });
+        })(),
+        new Promise<void>((resolve) => deadline.signal.addEventListener("abort", () => resolve(), { once: true })),
+      ]);
+    } finally {
+      deadline.cancel();
+      if (branchConfirmationRef.current === confirmation) {
+        branchConfirmationRef.current = null;
+        if (hookAliveRef.current) setBranchConfirmPending(false);
+      }
+    }
+  }, [catchUp, refreshLiveModelState]);
 
   const loadSession = useCallback(async (sid: string, showLoading = false, includeState = false, fenceRunId?: number) => {
+    const requestSeq = ++contextRequestSeqRef.current;
     let messagesLoaded = false;
-
     try {
       if (showLoading) setLoading(true);
       if (sessionIdRef.current !== sid) {
@@ -1754,8 +1988,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (fenceRunId !== undefined && promptRunIdRef.current !== fenceRunId) return null;
       setData(d);
       setActiveLeafId(d.leafId);
+      atLivePositionRef.current = true;
       setMessages(d.context.messages);
       setEntryIds(d.context.entryIds ?? []);
+      // Hand a held reply over to its saved copy, exactly like `loadContext`.
+      dispatch({ type: "release", committed: d.context.messages });
       setShowPreCompactionHistory(false);
       setTodoPhases(d.context.todoPhases ?? []);
       // A readable transcript represents its own rows (#430): every saved or
@@ -1828,7 +2065,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (liveState) {
           if (liveState.contextUsage !== undefined) setContextUsage(liveState.contextUsage ?? null);
           if (liveState.systemPrompt !== undefined) setSystemPrompt(liveState.systemPrompt || null);
-          if (modelApplied && liveState.thinkingLevel !== undefined) setThinkingLevel(normalizeThinkingLevel(liveState.thinkingLevel));
+          if (modelApplied) applyLiveThinking(liveState);
           if (liveState.fastModeEnabled !== undefined) setFastModeEnabled(liveState.fastModeEnabled);
           setFastModeActive(liveState.fastModeActive);
           setSlowModeSupported(liveState.slowModeSupported ?? false);
@@ -1872,9 +2109,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, [refreshSubagentHistory, refreshPlanInfo, applyAuthoritativeModel, beginAuthoritativeModelSync, applyQueueStateSnapshot, applySkillDiagnosticsSnapshot]);
 
-  const loadContext = useCallback(async (sid: string, leafId: string | null, includePreCompaction = false) => {
+  const loadContext = useCallback(async (sid: string, leafId: string | null, includePreCompaction = false, verifyTip = false): Promise<boolean> => {
     const seq = ++contextRequestSeqRef.current;
-
+    // Upstream fa9f597e: entering or leaving a read-only branch invalidates
+    // any in-flight thinking confirmation; `confirmBranchLiveThinking` re-reads
+    // the live level once the new view settles.
+    const changingBranch = activeLeafIdRef.current !== leafId;
+    if (changingBranch) branchRevisionRef.current += 1;
     try {
       const params = new URLSearchParams({ deferThinking: "1", deferMedia: "1" });
       if (leafId) params.set("leafId", leafId);
@@ -1885,12 +2126,18 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const d = await res.json() as { context: { messages: AgentMessage[]; entryIds: string[]; todoPhases: TodoPhase[]; persistedClientMessageIds?: string[]; resolvedClientMessageIds?: string[] }; leafId?: string | null };
       // Fence like loadSession: drop the response if the session changed or a
       // newer navigate started while this request was in flight.
-      if (!hookAliveRef.current || sessionIdRef.current !== sid || contextRequestSeqRef.current !== seq) return;
+      if (!hookAliveRef.current || sessionIdRef.current !== sid || contextRequestSeqRef.current !== seq) return false;
       // Keep the active leaf in sync with what is actually displayed: the
       // route resolves a missing/stale requested leaf to the file's live
       // tail, so an external write extending the transcript re-attaches us
       // to it instead of hiding the new messages.
-      if (d.leafId) setActiveLeafId(d.leafId);
+      if (d.leafId) {
+        // A tip load (null anchor) or a response the route re-resolved away
+        // from the requested leaf (stale leaf → the file's live tail) puts
+        // the view at the live position.
+        if (leafId === null || d.leafId !== leafId) atLivePositionRef.current = true;
+        setActiveLeafId(d.leafId);
+      }
       setMessages(d.context.messages);
       setEntryIds(d.context.entryIds ?? []);
       setShowPreCompactionHistory(includePreCompaction);
@@ -1902,10 +2149,27 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         ...(d.context.persistedClientMessageIds ?? []),
         ...(d.context.resolvedClientMessageIds ?? []),
       ]);
+      // Hand a held reply over to its saved copy in the same render.
+      dispatch({ type: "release", committed: d.context.messages });
+      if (verifyTip && leafId) {
+        // Upstream 2b8f0c46: a selected leaf that is in fact the file's tip
+        // behaves like the live tail — the branch fence must not stay armed.
+        const metadata = await readSessionMetadata(sid).catch(() => undefined);
+        if (hookAliveRef.current && sessionIdRef.current === sid && contextRequestSeqRef.current === seq
+          && metadata?.leafId === leafId) {
+          branchRevisionRef.current += 1;
+          atLivePositionRef.current = true;
+          setActiveLeafId(leafId);
+        }
+      }
+      if (changingBranch && leafId === null) void confirmBranchLiveThinking(sid);
+      return true;
     } catch (e) {
       console.error("Failed to load context:", e);
+      return false;
     }
-  }, []);
+  }, [confirmBranchLiveThinking]);
+  loadContextRef.current = loadContext;
 
   // Bridge reconciliation (#430): rows the server confirmed as natively
   // delivered (`nativeSettled`) but this browser has not shown yet are asked
@@ -1980,6 +2244,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [reconcileHandoff, serverOutbox, session?.id]);
 
   const reloadActiveSessionHistory = useCallback((sid: string) => {
+    atLivePositionRef.current = true;
     setActiveLeafId(null);
     setShowPreCompactionHistory(false);
 
@@ -1996,7 +2261,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (!sid || historyToggling || editInFlightRef.current) return;
     setHistoryToggling(true);
     try {
-      await loadContext(sid, activeLeafId, !showPreCompactionHistory);
+      await loadContext(sid, activeLeafId, !showPreCompactionHistory, true);
     } finally {
       setHistoryToggling(false);
     }
@@ -2025,13 +2290,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // Assigned after connectEvents is defined. A runtime created for an empty
   // chat emits its startup frames before any stream exists, so it must be
   // observed (and its state snapshot recovered on stream open) right away.
-  const observeCreatedSessionRef = useRef<((sid: string) => void) | null>(null);
+  const observeCreatedSessionRef = useRef<((sid: string, confirmedInitialThinking?: string) => void) | null>(null);
 
   const ensureNewSession = useCallback(async () => {
     if (sessionIdRef.current) return sessionIdRef.current;
     if (!isNew) return sessionIdRef.current;
     if ((newSessionCreationId || newSessionPoolId || newSessionProjectId) && !pooled) throw new Error(translate("agentSession.invalidPoolTarget"));
     if (ensuringNewSessionRef.current) return ensuringNewSessionRef.current;
+    setThinkingLevelPending(true);
 
     const promise = (async () => {
       const selectedModel = newSessionModel ?? newSessionDefaultModel;
@@ -2084,10 +2350,24 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           // Best-effort: the spawned process already has --advisor.
         }
       }
-      // A prompt or side question that created this runtime attaches its own stream;
-      // connectEvents is idempotent, but skip when a side question owns the attach.
-      if (hookAliveRef.current && !btwAskPendingRef.current) {
-        observeCreatedSessionRef.current?.(realId);
+      // Record the preset this spawn used, so the badge and banner can show
+      // the session's actual toolset (#356 item 2). A pooled creation reuses
+      // its original body's toolNames, which may differ from the current
+      // preference, so read the effective body.
+      const spawnedToolNames = pooled
+        ? (JSON.parse(creationBodyRef.current!.json) as { toolNames?: string[] }).toolNames
+        : request.toolNames;
+      const spawnedPreset = getPresetForToolNames(spawnedToolNames);
+      if (spawnedPreset !== null) {
+        setSessionToolPreset(realId, spawnedPreset);
+        setSessionToolPresetState(spawnedPreset);
+      }
+      // A prompt or side question that created this runtime attaches its own
+      // stream, which would only replace an observer attached here; connectEvents
+      // is idempotent, but skip when a send or a side question owns the attach.
+      if (hookAliveRef.current && !promptDispatchPendingRef.current && !btwAskPendingRef.current) {
+        const submitted = pooled ? JSON.parse(creationBodyRef.current!.json) as { thinkingLevel?: string } : request;
+        observeCreatedSessionRef.current?.(realId, res.ok ? submitted.thinkingLevel : undefined);
       }
       if (offline) {
         if (hookAliveRef.current && !pooled) promoteNewSession();
@@ -2108,6 +2388,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       return await promise;
     } finally {
       ensuringNewSessionRef.current = null;
+      if (hookAliveRef.current) setThinkingLevelPending(false);
     }
   }, [advisorEnabled, isNew, pooled, newSessionCwd, newSessionHostId, newSessionCreationId, newSessionPoolId, newSessionProjectId, newSessionInitialization, onNewSessionInitialization, newSessionModel, newSessionDefaultModel, toolPreset, thinkingLevel, promoteNewSession, addNotice]);
 
@@ -2254,7 +2535,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, [applyQueueStateSnapshot, applySkillDiagnosticsSnapshot]);
 
-  const connectEvents = useCallback((sid: string): Promise<EventStreamConnectionResult | null> => {
+  // A held-message stream ("connected" mode) was opened without asking omp whether a run is going; the running
+  // channel treats an open stream as carrying the run, so the chat asks once that stream attaches (below).
+  const adoptObservedRunRef = useRef<(sid: string, source: EventStream) => void>(() => {});
+  /** `restoreWrapper`: re-register what a wrapper loses (host tools, URI schemes, roster) once attached. "connected":
+   * the session may have no wrapper yet (the server opens the channel for its held messages alone, docs/specs/
+   * 2026-11-04-message-outbox-design.md): do everything that talks to omp only on `connected`, which comes once one
+   * is attached, since any command would start one. */
+  const connectEvents = useCallback((sid: string, restoreWrapper: boolean | "connected" = false, readInitialThinking: boolean | string = false): Promise<EventStreamConnectionResult | null> => {
     // An awaited RPC can finish after its chat unmounted. No continuation may
     // acquire an observer once this instance's lifetime cleanup has run.
     if (!hookAliveRef.current || sessionIdRef.current !== sid) return Promise.resolve(null);
@@ -2274,6 +2562,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     eventSourceConnectRef.current = null;
     // A pending coalesced update belongs to the stream being replaced.
     eventCoalescer.reset();
+    // A fresh stream re-confirms the live model/thinking state when the caller
+    // asked for the wrapper restore or an initial thinking read.
+    let resuming = restoreWrapper !== false || readInitialThinking !== false;
+    const attached = () => {
+      if (!resuming || thinkingPendingRef.current || activeLeafIdRef.current !== null) return;
+      resuming = false;
+      void refreshLiveModelState(sid, true, typeof readInitialThinking === "string" ? readInitialThinking : undefined);
+    };
     // Classic resolver, not the ES2024 static "with" constructor: older
     // mobile browsers (Safari <18.2, Chrome <119, Firefox <121) lack it and
     // crashed this send path with a "not a function" TypeError.
@@ -2302,11 +2598,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const cancel = () => settle("closed");
     cancelPendingConnectRef.current = cancel;
     const subscription = client.agent.subscribeSessionEvents(sid, {
-      // The stream is live as soon as the response headers land, whether or
-      // not the server also sends an explicit `connected` frame.
       onOpen: () => {
         if (!hookAliveRef.current || eventSourceRef.current !== subscription || sessionIdRef.current !== sid) return;
         settle("connected");
+        attached();
         // Side questions: omp re-reads the persisted history on stream open, so
         // a snapshot here catches topics asked in the terminal or another tab.
         void refreshBtwHistory(sid);
@@ -2325,6 +2620,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // omp, so re-register them for every connection, not just the
         // fatal-reconnect path below.
         reconnectActionsRef.current?.(sid);
+        attached();
         // A fresh stream means a fresh chance to ask about held rows: another
         // server may have delivered them since the last connection (#430).
         void reconcileHandoffRef.current();
@@ -2399,10 +2695,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     eventSourceSessionIdRef.current = sid;
     eventSourceConnectRef.current = promise;
     return promise;
-  }, [client, eventCoalescer, refreshBtwHistory, refreshAgentSnapshots]);
-  observeCreatedSessionRef.current = (sid: string) => {
+  }, [client, eventCoalescer, refreshBtwHistory, refreshAgentSnapshots, refreshLiveModelState]);
+  observeCreatedSessionRef.current = (sid: string, confirmedInitialThinking?: string) => {
     if (!hookAliveRef.current || sessionIdRef.current !== sid || eventSourceRef.current) return;
-    void connectEvents(sid);
+    void connectEvents(sid, false, confirmedInitialThinking ?? true);
   };
 
   // The state route's held messages (its answer can arrive before any frame
@@ -2880,8 +3176,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setSubagents([]);
       setAdvisorActiveAt(0);
       subagentRosterGenerationRef.current += 1;
-      // Bound per-run activity state: without this, subagentEvents and the
-      // transcript-version map retain one entry per subagent id forever.
+      // Drop per-run activity; retain bounded transcript versions for open dialogs.
       resetSubagentActivityState();
       // loadSession above already hydrated on-disk history, but it may have
       // resolved BEFORE this clear — re-issue so finished runs repopulate the
@@ -3519,9 +3814,30 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         }
         break;
       }
-      case "thinking_level_changed":
-        setThinkingLevel(normalizeThinkingLevel(event.thinkingLevel as string | undefined));
+      case "thinking_level_changed": {
+        const mode = event.configuredThinkingLevel ?? event.configured;
+        const observed = event.thinkingLevel;
+        if (catchUp.view().leafId !== null) break;
+        authoritativeModelSeqRef.current += 1;
+        applyThinking(mode, observed);
+        // Native fixed picks omit configured; a clear may omit both fields.
+        // Only the persisted summary distinguishes a pin from an observation.
+        const sid = sessionIdRef.current;
+        if (typeof mode !== "string" && sid) {
+          const modeToken = ++thinkingModeSeqRef.current;
+          const branch = branchRevisionRef.current;
+          const observationToken = thinkingObservationSeqRef.current;
+          void readSessionMetadata(sid).then((metadata) => {
+            if (!hookAliveRef.current || sessionIdRef.current !== sid || branchRevisionRef.current !== branch || thinkingModeSeqRef.current !== modeToken) return;
+            const restoreObservation = typeof observed !== "string" && thinkingObservationSeqRef.current === observationToken;
+            const recorded = observedLevel(metadata?.info);
+            setSessionThinking((prev) => ({ configuredThinkingLevel: metadata?.info?.configuredThinkingLevel,
+              observedThinkingLevel: restoreObservation ? recorded : prev.observedThinkingLevel }));
+            if (restoreObservation) setThinkingLevel(normalizeThinkingLevel(recorded));
+          });
+        }
         break;
+      }
       case "model_changed": {
         // Bare event: omp switched the resolved model (explicit /model,
         // retry-fallback, prewalk hand-off). No payload — sync from state.
@@ -3535,7 +3851,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             if (sessionIdRef.current !== sid) return;
             const applied = applyAuthoritativeModel(toThinkingModelMeta(d.state.model), token);
             if (!applied) return; // stale snapshot — drop its thinking level too
-            if (d.state.thinkingLevel !== undefined) setThinkingLevel(normalizeThinkingLevel(d.state.thinkingLevel));
+            applyLiveThinking(d.state);
             if (d.state.fastModeEnabled !== undefined) setFastModeEnabled(d.state.fastModeEnabled);
             setFastModeActive(d.state.fastModeActive);
             setSlowModeSupported(d.state.slowModeSupported ?? false);
@@ -3556,7 +3872,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // config-affecting slash command (e.g. /model).
         const model = event.model as { provider?: string; id?: string; name?: string; reasoning?: boolean; thinking?: { efforts?: string[] } } | undefined;
         if (model) applyAuthoritativeModel(toThinkingModelMeta(model));
-        if (event.thinkingLevel !== undefined) setThinkingLevel(normalizeThinkingLevel(event.thinkingLevel as string | undefined));
+        else if (event.thinkingLevel !== undefined || event.configuredThinkingLevel !== undefined || event.configured !== undefined) authoritativeModelSeqRef.current += 1;
+        applyThinking(event.configuredThinkingLevel ?? event.configured, event.thinkingLevel);
         break;
       }
       case "available_commands_update": {
@@ -3640,7 +3957,17 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           }
           setMessages((prev) => [...prev, normalizeToolCalls(completed)]);
         }
-        dispatch({ type: "reset" });
+        // A finished reply stays until the catch-up above commits its saved
+        // copy (history callback). Tool-call turns still clear at once: their
+        // rows and status line come from the live tool state instead. A
+        // past-branch view never receives the saved copy, so it never holds.
+        // Thinking-only replies hold too: their thinking row was on screen
+        // while streaming, so dropping it flickers just like a text reply.
+        const finishedReply = completed?.role === "assistant"
+          && !catchUp.view().leafId
+          && hasHoldableAssistantContent(completed)
+          && !(Array.isArray(completed.content) && completed.content.some((block) => block?.type === "toolCall"));
+        dispatch(finishedReply ? { type: "hold", message: normalizeToolCalls(completed) } : { type: "idle", streaming: false });
         setAgentPhase({ kind: "waiting_model" });
         break;
       }
@@ -3757,6 +4084,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         const info = parseSubagentLifecycle(event.payload);
         if (!info) break;
         mergeSubagents([info]);
+        if (info.status !== "started") {
+          // The final child event may have been throttled. Consume any queued
+          // bump for this child and invalidate its disk transcript immediately.
+          subagentVersionFlushRef.current?.delete(info.id);
+          setSubagentTranscriptVersions((prev) => pruneSubagentIdMap({ ...prev, [info.id]: (prev[info.id] ?? 0) + 1 }));
+        }
         break;
       }
       case "host_tool_call": {
@@ -3793,6 +4126,18 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         const task = typeof payload?.task === "string" && payload.task.trim() ? payload.task : (progress?.task ?? null);
         const assignment = typeof payload?.assignment === "string" ? payload.assignment : progress?.assignment;
         if (!progressId && !task && !parentToolCallId && index < 0) break;
+        // Progress keeps arriving if the start frame was missed or the roster
+        // was cleared while detached children kept running. Recover from omp's
+        // registry, not from this possibly late frame (which may be stale).
+        if (progressId && (progress?.status === "running" || progress?.status === "pending")
+          && !subagentsRef.current.some((subagent) => subagent.id === progressId)) {
+          const sid = sessionIdRef.current;
+          if (sid) void refreshSubagentRoster(sid);
+        }
+        // Fence progress frames against roster clear / new run (same as mergeSubagents).
+        const progressGeneration = subagentRosterGenerationRef.current;
+        const progressRunId = promptRunIdRef.current;
+        const progressSid = sessionIdRef.current;
         setSubagents((prev) => {
           if (prev.length === 0) return prev;
           let target = -1;
@@ -3850,8 +4195,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       case "subagent_event": {
         // An events-level subscription embeds raw child-session events here.
         // The transcript remains paged on the server; a per-child revision
-        // tells an open dialog to fetch only the appended byte range. Also
-        // keep a bounded live-activity buffer for the transcript dialog.
+        // tells an open subagent view to fetch only the appended byte range. Also
+        // keep a bounded live-activity buffer for that view.
         const payload = event.payload as { id?: unknown; event?: unknown } | undefined;
         const subagentId = typeof payload?.id === "string" ? payload.id : null;
         if (subagentId) {
@@ -3899,7 +4244,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         handleExtensionUiFrame(event as unknown as UiPresentationFrame);
         break;
     }
-  }, [addNotice, applyGoal, applySkillDiagnosticsSnapshot, beginAuthoritativeModelSync, clearLiveToolResults, connectEvents, endExtensionDialog, finishPromptWithoutStream, handleExtensionUiFrame, handleHostToolCall, handleHostUriRequest, loadSession, reloadActiveSessionHistory, mergeSubagents, onAgentEnd, openExtensionDialog, reconcileAgentState, refreshGoal, refreshLiveModelState, resetSubagentActivityState, applyAuthoritativeModel, setLiveToolResult, setCompacting, surfaceQuotaOnStream, updateQueuedMessages, applyQueueStateSnapshot]);
+  }, [addNotice, applyGoal, applySkillDiagnosticsSnapshot, applyThinking, applyLiveThinking, beginAuthoritativeModelSync, catchUp, clearLiveToolResults , connectEvents, endExtensionDialog, eventCoalescer, finishPromptWithoutStream, handleExtensionUiFrame, handleHostToolCall, handleHostUriRequest, loadSession, reloadActiveSessionHistory, mergeSubagents, onAgentEnd, openExtensionDialog, reconcileAgentState, refreshGoal, refreshLiveModelState, refreshSubagentRoster, resetSubagentActivityState, applyAuthoritativeModel, setLiveToolResult, setCompacting, surfaceQuotaOnStream, updateQueuedMessages, applyQueueStateSnapshot]);
   handleAgentEventRef.current = handleAgentEvent;
 
 
@@ -3958,7 +4303,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // the RPC error the direct send raises; an outbox entry cannot carry the
     // startup binding and would only surface a flat "Not sent" bubble).
     if (!isNew && session && !modelRestoreFailure) {
-      const held = await holdMessage(sessionIdRef.current ?? session.id, "prompt", message, images, uploads, uploadProofs);
+      const sid = sessionIdRef.current ?? session.id;
+      // Sending addresses the live conversation: leaving a read-only branch
+      // view first invalidates its fence and confirms the live thinking state.
+      if (catchUp.view().leafId) {
+        contextRequestSeqRef.current += 1;
+        catchUp.select({ leafId: null, includePreCompaction: catchUp.view().includePreCompaction });
+        branchRevisionRef.current += 1;
+        void confirmBranchLiveThinking(sid, true);
+      }
+      const held = await holdMessage(sid, "prompt", message, images, uploads, uploadProofs);
       return held ? { status: "accepted" } : { status: "rejected" };
     }
 
@@ -4165,7 +4519,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // the catch settled the UI); reconcile may treat idle as authoritative.
       promptDispatchPendingRef.current = false;
     }
-  }, [isNew, pooled, newSessionPoolId, newSessionProjectId, newSessionCwd, newSessionHostId, newSessionModel, session, ensureNewSession, ensureEventsConnected, promoteNewSession, onSessionCreated, waitForPromptSettlement, addNotice, holdMessage, modelRestoreFailure, refreshSubagentRoster, registerHostTools, registerHostUriSchemes, clearLiveToolResults]);
+  }, [catchUp, confirmBranchLiveThinking, eventCoalescer, isNew, pooled, newSessionPoolId, newSessionProjectId, newSessionCwd, newSessionHostId, newSessionModel, session, ensureNewSession, ensureEventsConnected, promoteNewSession, onSessionCreated, waitForPromptSettlement, addNotice, modelRestoreFailure, refreshSubagentRoster, registerHostTools, registerHostUriSchemes, clearLiveToolResults, holdMessage]);
 
   /** Abort the running agent and send the message as a fresh prompt
    * (abort_and_prompt). Only valid mid-run; the old turn's agent_end is
@@ -4568,6 +4922,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             // In-memory registry still applies for this page load.
           }
         }
+        // Same for the spawn toolset: the fork keeps the parent's tools.
+        if (sessionToolPreset) setSessionToolPreset(newSessionId, sessionToolPreset);
         onSessionForked?.(newSessionId);
       }
     } catch (e) {
@@ -4576,15 +4932,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       forkInFlightRef.current = false;
       setForkingEntryId(null);
     }
-  }, [onSessionForked]);
-
+  }, [advisorEnabled, sessionToolPreset, onSessionForked]);
 
   const handleLeafChange = useCallback(async (leafId: string | null) => {
     if (bashRunningRef.current || agentRunningRef.current || editInFlightRef.current) return;
+    atLivePositionRef.current = leafId === null;
     setActiveLeafId(leafId);
     const sid = sessionIdRef.current;
     if (!sid) return;
-    await loadContext(sid, leafId);
+    await loadContext(sid, leafId, false, true);
   }, [loadContext]);
 
   const handleModelChange = useCallback(async (provider: string, modelId: string) => {
@@ -4812,19 +5168,42 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, [addNotice, refreshLiveModelState, rejectIfExternallyRunning]);
 
-  /** Cycle to the next thinking level (⌘/Ctrl+Alt+T). */
-  const handleCycleThinkingLevel = useCallback(async () => {
+  // Hotkeys and picker commits share delivery, ownership and read-back rules.
+  const changeThinking = useCallback(async (level?: ThinkingLevelOption) => {
     if (rejectIfExternallyRunning()) return;
+    if (catchUp.view().leafId !== null || ensuringNewSessionRef.current || thinkingPendingRef.current || branchConfirmationRef.current !== null) return;
     const sid = sessionIdRef.current;
-    if (!sid) return;
-    try {
-      await sendAgentCommand(sid, { type: "cycle_thinking_level" });
-      void refreshLiveModelState(sid);
-    } catch (error) {
-      console.error("Failed to cycle thinking level:", error);
-      addNotice({ type: "error", message: error instanceof Error ? error.message : String(error) });
+    if (!sid) {
+      if (level !== undefined) setThinkingLevel(level);
+      return;
     }
-  }, [addNotice, refreshLiveModelState, rejectIfExternallyRunning]);
+    if (level !== undefined && configuredThinkingLevel === level) return;
+    const branch = branchRevisionRef.current;
+    const current = () => hookAliveRef.current && sessionIdRef.current === sid && branchRevisionRef.current === branch;
+    thinkingPendingRef.current = true;
+    setThinkingLevelPending(true);
+    thinkingModeSeqRef.current += 1;
+    authoritativeModelSeqRef.current += 1;
+    modelCommandPendingRef.current += 1;
+    try {
+      try {
+        await sendAgentCommand(sid, level === undefined ? { type: "cycle_thinking_level" } : { type: "set_thinking_level", level });
+      } catch (error) {
+        if (!current()) return;
+        if (!thinkingDeliveryUnknown(error)) {
+          addNotice({ type: "error", message: error instanceof Error ? error.message : String(error) });
+          return;
+        }
+        addNotice({ type: "warning", message: translate("agentSession.thinkingChangeUnconfirmed") });
+      }
+      if (current()) await refreshLiveModelState(sid, true);
+    } finally {
+      modelCommandPendingRef.current -= 1;
+      thinkingPendingRef.current = false;
+      if (hookAliveRef.current) setThinkingLevelPending(false);
+    }
+  }, [addNotice, catchUp, configuredThinkingLevel, refreshLiveModelState, rejectIfExternallyRunning]);
+  const handleCycleThinkingLevel = useCallback(() => changeThinking(), [changeThinking]);
 
   /** Stop an in-progress automatic retry from the retry banner. */
   const handleAbortRetry = useCallback(async () => {
@@ -5215,19 +5594,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, []);
 
-  const handleThinkingLevelChange = useCallback(async (level: ThinkingLevelOption) => {
-    if (rejectIfExternallyRunning()) return;
-    setThinkingLevel(level);
-    if (level === "auto") return; // "auto" leaves pi's current setting untouched
-    const sid = sessionIdRef.current ?? await ensuringNewSessionRef.current;
-    if (!sid) return;
-    try {
-      await sendAgentCommand(sid, { type: "set_thinking_level", level });
-      void refreshLiveModelState(sid);
-    } catch (e) {
-      console.error("Failed to set thinking level:", e);
-    }
-  }, [refreshLiveModelState, rejectIfExternallyRunning]);
 
   const handleToolPresetChange = useCallback(async (preset: ToolPreset) => {
     setToolPresetState(preset);
@@ -5783,12 +6149,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   return {
     // State
     data, loading, error, activeLeafId, messages, entryIds, showPreCompactionHistory, streamState,
-    agentRunning, turnStarting, historyToggling, modelNames, modelList, modelsLoading, modelError, modelThinkingLevels, modelThinkingLevelMaps, newSessionModel, toolPreset, thinkingLevel, fastModeEnabled, fastModeActive,
+    agentRunning, turnStarting, historyToggling, modelNames, modelList, modelsLoading, modelError, modelThinkingLevels, modelThinkingLevelMaps, newSessionModel, toolPreset, sessionToolPreset, thinkingLevel, fastModeEnabled, fastModeActive,
     // While a pick waits for its set_model reply, the reported support belongs
     // to the model the session is leaving: the Slow control would otherwise
     // offer /slow for a model that has none.
     slowModeSupported: modelSwitchesPending === 0 && slowModeSupported,
     slowModeEnabled, slowModeScope, usageLimit, autoRetryEnabled, interruptMode, autoCompactionEnabled, steeringMode, followUpMode,
+    configuredThinkingLevel: isNew && !sessionIdRef.current ? thinkingLevel : configuredThinkingLevel,
+    observedThinkingLevel, thinkingLevelPending, thinkingLevelDisabled: thinkingLevelPending || branchConfirmPending || catchUp.view().leafId !== null,
     liveModelMeta,
     retryInfo, contextUsage, systemPrompt, skillDiagnostics, forkingEntryId, editingEntryId, modelSwitching, modelRestoreFailure,
     isCompacting, compactError, compactResult, tokensPerSecond, currentModel, displayModel, isAutoModelSelection: !displayModel, sessionStats, agentPhase,
@@ -5809,7 +6177,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     handleCompact, handleHandoff, handleSteer, handleFollowUp, handlePromptWithStreamingBehavior, handleAbortCompaction,
     removeQueuedMessage, promoteQueuedToSteer,
     handleBuiltinSlashCommand, togglePreCompactionHistory,
-    handleToolPresetChange, handleThinkingLevelChange, loadSlashCommands, setActiveLeafId, setData, setMessages,
+    handleToolPresetChange, handleThinkingLevelChange: changeThinking, loadSlashCommands, setActiveLeafId, setData, setMessages,
     dispatch, setAgentRunning, setForkingEntryId,
     resolveUploadHost,
     btw, askBtw,

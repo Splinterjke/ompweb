@@ -19,7 +19,7 @@ import { isMessageOverflowing } from "@/lib/message-overflow";
 import { isEmptyThinkingBlock, isReplyBlock } from "@/lib/message-display";
 import { isPassiveToolContext } from "@/lib/passive-tool-context";
 import { splitPathTokens } from "@/lib/markdown-path-links";
-import { resolveLocalFileHref } from "@/lib/file-links";
+import { resolveLocalFileHref, stripLineSuffix } from "@/lib/file-links";
  import { Tooltip, Collapsible, CollapsibleTrigger } from "./ui/primitives";
 import { ConfirmDialog } from "./ui/field";
 import type { MessageTimeFormat } from "./AppShell";
@@ -55,6 +55,10 @@ const THINKING_FOLLOW_TOLERANCE_PX = 24;
 // Cap the user "sent" bubble's height so an abnormally long message does not
 // push the conversation off screen; overflow scrolls inside the bubble.
 const USER_BUBBLE_MAX_HEIGHT = 300;
+// A text-only user message collapses to a single-line preview by default (the
+// existing "Show full input" toggle expands it). Messages with images keep the
+// taller cap so their thumbnails stay visible while collapsed.
+const USER_BUBBLE_COLLAPSED_HEIGHT = "calc(var(--chat-user-font-size) * var(--chat-line-height) + 16px)";
 
 function formatMessageSize(chars: number): string {
   return chars >= 1_000_000 ? `${(chars / 1_000_000).toFixed(1)} MB` : `${Math.round(chars / 1_000)} KB`;
@@ -498,13 +502,19 @@ function UserMessageView({ message, cwd, onOpenFile, sessionId, entryId, onFork,
       ? []
       : message.content.filter((b): b is ImageContent => b.type === "image");
 
+  // Hoisted so bubble images can re-trigger it on load: image loading grows
+  // the bubble's scrollHeight without resizing the capped box, so the
+  // ResizeObserver below never fires for late-loading images.
+  const updateOverflow = useCallback(() => {
+    const element = cardRef.current;
+    if (element) setHasOverflow(isMessageOverflowing(element));
+  }, []);
   // The card is capped at USER_BUBBLE_MAX_HEIGHT and scrolls internally;
   // when the content exceeds the cap, offer a "show full input" toggle so
   // long messages can be read without scrolling inside the bubble.
   useLayoutEffect(() => {
     const element = cardRef.current;
     if (!element) return;
-    const updateOverflow = () => setHasOverflow(isMessageOverflowing(element));
     updateOverflow();
     element.addEventListener("scroll", updateOverflow, { passive: true });
     const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(updateOverflow) : null;
@@ -513,7 +523,7 @@ function UserMessageView({ message, cwd, onOpenFile, sessionId, entryId, onFork,
       element.removeEventListener("scroll", updateOverflow);
       observer?.disconnect();
     };
-  }, [content, imageBlocks.length]);
+  }, [content, imageBlocks.length, updateOverflow]);
 
   const time = formatTime(message.timestamp, locale, timeFormat);
   const canFork = !!entryId && !!onFork;
@@ -544,7 +554,7 @@ function UserMessageView({ message, cwd, onOpenFile, sessionId, entryId, onFork,
             lineHeight: 1.6,
             color: "var(--text)",
             wordBreak: "break-word",
-            maxHeight: expanded ? "none" : USER_BUBBLE_MAX_HEIGHT,
+            maxHeight: expanded ? "none" : imageBlocks.length > 0 ? USER_BUBBLE_MAX_HEIGHT : USER_BUBBLE_COLLAPSED_HEIGHT,
             overflowY: "auto",
           }}
         >
@@ -566,6 +576,7 @@ function UserMessageView({ message, cwd, onOpenFile, sessionId, entryId, onFork,
                     key={i}
                     src={src}
                     alt=""
+                    onLoad={updateOverflow}
                     style={{ maxWidth: 240, maxHeight: 240, borderRadius: 6, objectFit: "contain", display: "block", border: "1px solid color-mix(in srgb, var(--accent) 18%, transparent)" }}
                   />
                 );
@@ -1361,10 +1372,20 @@ const ToolCallBlock = memo(function ToolCallBlock({ block, result, duration, def
   // `history://`, `proc://`, `local://`, ... are resolved by omp, not files the viewer can open.
   const hasUrlScheme = rawFilePath !== null && /^[a-z][a-z0-9+.-]*:\/\//i.test(rawFilePath);
   const webUrl = hasUrlScheme && /^https?:\/\//i.test(rawFilePath) ? readTargetWebUrl(rawFilePath) : null;
-  // Strip only a trailing :<line> suffix. Splitting on the first ":" broke
-  // every Windows absolute path (C:\... -> "C") and POSIX filenames
-  // containing a colon; a drive-letter colon is never a line suffix.
-  const cleanFilePath = rawFilePath && !hasUrlScheme ? rawFilePath.replace(/:\d+$/, "") : null;
+  // Strip only a trailing :<line>, :<line>:<col> or :<start>-<end> suffix —
+  // and only for read rows. A read path can carry a line range
+  // (`file.rs:290-300`); a write/edit path is the literal file the tool
+  // wrote, so a colon filename such as `/tmp/report:2024-01` must reach
+  // onOpenFile unchanged. Splitting on the first ":" broke every Windows
+  // absolute path (C:\... -> "C") and POSIX filenames containing a colon; a
+  // drive-letter colon is never a line suffix. A range suffix used to reach
+  // this point verbatim and open a "Not found" file tab named
+  // `file.rs:290-300` (#584).
+  const rowToolName = block.toolName.toLowerCase();
+  const isReadRow = rowToolName === "read" || rowToolName === "file_read" || rowToolName.endsWith(".read") || rowToolName.endsWith("_read");
+  const cleanFilePath = rawFilePath && !hasUrlScheme
+    ? (isReadRow ? stripLineSuffix(rawFilePath) : rawFilePath)
+    : null;
   return (
     <div className="activity-row" data-activity-operation="true">
         <Collapsible open={expanded} onOpenChange={setUserToggled}>

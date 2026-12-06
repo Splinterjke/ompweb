@@ -362,6 +362,9 @@ async function fetchStub(url, init = {}) {
     return jsonResponse(200, {
       sessionId: sid, filePath: f.filePath ?? "/fixture/session.jsonl", tree: f.tree ?? [],
       leafId: f.leafId,
+      ...(new URL(u, "http://localhost").searchParams.get("meta") === "1" ? { info: {
+        configuredThinkingLevel: f.configuredThinkingLevel, observedThinkingLevel: f.observedThinkingLevel, thinkingLevel: f.thinkingLevel,
+      } } : {}),
       context: { todoPhases: [], thinkingLevel: "off", model: null, ...f },
     });
   }

@@ -9,6 +9,7 @@ npm start       # serve dist/ + the API, port 30177
 npm test        # bun test --parallel (Bun runs the node:test API too)
 npm run smoke   # start the built server and `ompweb host` (or a packed install: -- --package <dir>; a binary: -- --binary <path>) and check them
 npm run build:binary [-- --target bun-<os>-<arch>]   # build, then compile release/ompweb-<os>-<arch>/ and its .tar.gz/.zip (scripts/build-binary.ts)
+npm run fetch-omp   # download the pinned omp runner (live-agent features need it)
 npm run typecheck && npm run lint
 ```
 
@@ -26,6 +27,11 @@ brings its own), and `npm test` is upstream's **`bun test --parallel`** — Bun 
 (`tests/setup-dom.mjs`, extensionless `.tsx` imports) run under it; the `.tsx`-importing
 suites do NOT run under bare `node --experimental-strip-types --test`.
 The dev server needs the `omp` binary installed (on `PATH`, or set `OMP_WEB_OMP_BIN`).
+Upstream also ships a runner-fetch path: `npm run fetch-omp` downloads the runner the oh-my-pi
+fork builds and releases (`omp-runner.json` pins the release this checkout fetches), SHA-256-checked,
+to `<agent dir>/omp-web/omp/<version>/<pinned tag>/`, where the dev server, `ompweb host` and the
+tests find it (`npm run smoke`, `npm run build:binary` and CI download theirs to
+`release/runners/<tag>/`: `scripts/fetch-runner.ts`).
 All live-agent features go through it; session browsing works without it.
 
 ## Testing a dev instance (auth + prerequisites)
@@ -169,8 +175,9 @@ Rules:
 ## Architecture
 
 omp-web never imports `@oh-my-pi/*` or `@earendil-works/*` packages, even
-though the server now runs on Bun: live work goes through the installed `omp`
-child. See `DESIGN.md` for the full porting contract.
+though the server now runs on Bun: live work goes through the `ompweb-omp`
+child (upstream ships it as the oh-my-pi fork's `packages/ompweb-runner`, released as `ompweb-omp`, and `omp-runner.json` pins that
+release; this fork also builds its own from `runner/`, which wins resolution). See `DESIGN.md` for the full porting contract.
 
 ```
 Browser                Bun server (server/app.ts)        local `ompweb host` daemon      omp child process
@@ -213,9 +220,28 @@ Shared foundations in `lib/omp/`:
 
 - `paths.ts` — Node port of omp's directory resolution (`~/.omp/agent`,
   profiles, XDG, session dir slugs) and `sessionLocalRoot`, omp's `local://` root rule.
-- `omp-cli.ts` — locate/probe the installed `omp` binary (`resolveOmpBin`,
-  `getOmpVersion`).
-- `rpc-process.ts` — process + NDJSON protocol layer (`RpcProcess`).
+- `omp-cli.ts` — locate/probe the `ompweb-omp` binary (`resolveOmpBin`, `getOmpVersion`), and the two constants that tie this
+  ompweb to the fork's runner: `RUNNER_PROTOCOL` (the runner protocol this ompweb speaks; the runner prints its own with
+  `--runner-info` and in its release's `ompweb-omp.json`; bump it only with a change an older runner cannot speak) and
+  `OMP_RUNNER_PIN` (root `omp-runner.json` `{ repo, tag }`: the fork release this build fetches its runner from). Resolution:
+  `OMP_WEB_OMP_BIN`, else the source checkout's own build (`runner/`), else the runner "Update omp" pointed at (the pointer
+  `<agentDir>/omp-web/omp/<ompweb version>/current.json` `{ tag, path, sha256 }`, trusted only while `path` is that version's own
+  `<omp tag>/ompweb-omp[.exe]` and the file still has the recorded SHA-256; read on every call, hashed again only when the
+  pointer or file changes), else the fetched copy (`fetchedOmpBin`: beside a compiled binary, otherwise the pinned tag's
+  directory `<agentDir>/omp-web/omp/<version>/<pinned tag>/`, so a new pin never reuses an older runner).
+- `runner-fetch.ts` — `fetchOmpRunner`/`ensureOmpRunner`/`ompweb fetch-omp`: downloads `ompweb-omp-<platform>` from the fork
+  release this build pins (`downloadRunner`), checks it against that release's `ompweb-omp.sha256` and writes it atomically; a
+  release without the asset fails naming it. The web server and the daemon run it in the background at start when the runner
+  is missing. There are no runner npm packages. "Update omp" takes the same download and checks from the newest fork release
+  whose `ompweb-omp.json` names `RUNNER_PROTOCOL` and that attaches this platform's runner and the checksum listing
+  (`findRunnerRelease`: releases read newest first, 100 a page up to `RELEASE_PAGE_CAP` pages, each tag's protocol asked once;
+  `latestOmpRunnerRelease` caches the answer 5 min). `installOmpRunner` stages the download in a fresh `.staging-*` directory
+  beside the tag directories, probes it there (`--runner-info` protocol, `--smoke-test`) and only then renames it to
+  `<tag>/` and writes the pointer: any failure leaves the pointer and the selected runner as they were (a copy of the same tag
+  is set aside for the swap and put back if it fails; Windows refuses to move a running one). `sweepOmpRunners` runs at daemon
+  start, after the host control endpoint is acquired (`lib/hosts/host-cli.ts`: a second `ompweb host` must not sweep a running
+  daemon's runners) and removes every tag directory but the pointed and the pinned one, and unfinished stagings.
+- `rpc-process.ts` — process + NDJSON channel layer (`RpcProcess`; `rpc-*` names are historical, the wire is the `ompweb-omp` channel of `docs/specs/2026-11-12-omp-runner-design.md`).
 - `rpc-transport.ts` — `RpcTransport`: the byte pipe under `RpcProcess`
   (`spawnLocalRpcTransport` for a local child; `RemoteRpcTransport` in
   `lib/hosts/hub.ts` for a remote one).
@@ -243,9 +269,11 @@ app/
   client.tsx          browser entry: renders `LoginForm` on `/login`, else `AppShell` (a path check, no router)
   boot.ts             runs first in client.tsx: installs the sidebar history bridge before AppShell registers popstate listeners
 app/api/
-  sessions/route.ts               GET  list all sessions
+  sessions/route.ts               GET  list all sessions (+ pinnedSessionIds)
   sessions/search/route.ts        GET ?q= — NDJSON { scores } batches (titles + transcripts); closing the request stops the scan
-  sessions/[id]/route.ts          GET/PATCH/DELETE session
+  sessions/[id]/route.ts          GET/PATCH/DELETE session; GET ?meta=1 answers the navigation shape (tree + leaf, no transcript), ?includeState=alive the split liveness shape (`running` = a turn in flight, `alive` = the child exists; every other `includeState` value keeps the historical `running` = live-wrapper meaning)
+  sessions/[id]/context/route.ts  GET ?leafId= — context for a specific leaf; answers a strong ETag for the exact bytes and 304 on a matching If-None-Match
+  sessions/[id]/route.ts          GET/PATCH ({ name } rename, { pinned, pinBefore? } pin/move)/DELETE session
   sessions/[id]/context/route.ts  GET ?leafId= — context for a specific leaf
   sessions/[id]/matches/route.ts  GET ?q=&limit= — best `limit` search hits in the active conversation (best match, then newest); Load more asks for a longer prefix
   sessions/[id]/export/route.ts   GET exported HTML for a session
@@ -253,13 +281,14 @@ app/api/
   sessions/archive/route.ts         GET every host's archives (this machine read on main, linked hosts through `listArchives`, entries tagged `hostId`, offline/older hosts in `unavailableHosts`) | POST { key, hostId } restore on that host through a claim the daemon reserves, spends and can fence; 503 `host_sessions_unavailable` when any host's strict active-ID inventory is incomplete, 409 `archive_restore_unconfirmed` while an earlier restore of that id has an unknown outcome
   sessions/[id]/archive/route.ts    POST archive one session and its artifacts on the session's own host
   agent/new/route.ts              POST { cwd, message, toolNames?, provider?, modelId? }
-  agent/[id]/route.ts             GET state | POST any RPC command
+  agent/[id]/route.ts             GET state (?systemPrompt=0 drops the ~13 KB prompt from the poll) | POST any channel command
   events/route.ts                 GET multiplexed SSE | POST subscribe/unsubscribe channels (running/notifications/host-tools/session/file)
   events/link/route.ts            GET WebSocket upgrade: the browser link (lib/browser-link.ts), bound to the request's web session; gated like every API route, 426 without an upgrade
   transport-metrics/route.ts      GET { now } (the SSE clock probe) | POST { samples } → <agent dir>/omp-web/transport-metrics.jsonl
   hosts/route.ts                  GET hosts (this machine first) | POST { label } → token once + login command | PATCH { id, label?, allowAgentStart? } (`local`: label only, empty resets to "This machine") | DELETE ?id= revoke (registry first, then close the link); 503 if hosts.json is unreadable
   hosts/link/route.ts             GET WebSocket upgrade (the `ompweb host` daemon; bearer checked before the upgrade, skipped by the `proxy.ts` gate) | POST 426 for pre-WebSocket daemons
   notifications/devices/route.ts  GET VAPID key + subscribed | PUT { deviceId, prefs, subscription? }
+  notifications/answer/route.ts   POST { sessionId, requestId, response } answer a pending dialog from a notification (never spawns omp)
   notifications/presence/route.ts POST { clientId, deviceId, visible, sessionId, seq }
   notifications/test/route.ts     POST { deviceId } send a test push (502 on push-service refusal)
   notifications/history/route.ts  GET entries | PATCH { ids } mark read | DELETE ?id= remove one, ?all=1 clear
@@ -308,9 +337,15 @@ lib/
     daemon.ts          daemon side: `runHostDaemon` (reconnect, buffering, op dispatch, hello with each child's `{sessionId, cwd, pending}`; follows a `host.json` url or token change when a dial fails; loopback redials at most 3 s apart)
     pending-requests.ts daemon side: `PendingRequests`, a channel's still-open blocking requests and current session id for the hello
     registry.ts        `<agent dir>/omp-web/hosts.json`: create/update/revoke, token hashing and lookup; the `local` record (`rotateLocalHostToken`, `customLocalLabel`)
+    usage-sync.ts      main side of usage from linked hosts: `pullAllHostUsage` pulls each linked host's transcript stamps and records (`listUsageTranscripts`, `readUsageRecords`) into `usage.db` on `/api/usage`, 30 s TTL per host (a forced refresh reads every transcript again); a host's sync state follows its link status, its last sync time is kept in `usage.db`
     session-index.ts   sessions and projects across hosts, cached per host; `hostForSessionId`, `sessionSpawnTarget`, `invalidateLocalSessionLists`
-    update-types.ts    shared per-host software status and operation contract
-    updates.ts         daemon-side version checks, compatibility gate and durable update state
+    cluster.ts         pure cluster rules: `clusterOf` (= `pools[0]`), `isClusterMember`, `sharesCredentials`, `joinCluster`/`leaveCluster`, `clusterJoinBlock`, `ompSharesCredentials` (also the daemon's spawn check); browser-importable (Settings uses it)
+    cluster-config.ts  pure, daemon-safe: what a cluster member mirrors from the master (`MIRRORED`, `LOCAL_SETTINGS`, `CONFIG_LIMITS`), `buildManifest`, `stripLocalSettings`/`mergeLocalSettings`, `isManagedPath`, `ClusterConfigError`
+    cluster-config-server.ts main side: `currentClusterConfig` (the manifest cached per fingerprint, one build at a time, `omp plugin list` cached 120 s), `clusterConfigVersion`, `admitClusterMember`, `configErrorResponse`; used by the two `app/api/hosts/cluster-config/` routes and `hub.ts`
+    daemon-cluster-config.ts daemon side: `createClusterConfig` (`ensure`/`apply`/`restore`/`state`/`holds`/`stop`): download, verify, apply whole or not at all, the member's backup (`own-config/`), plugins, leaving; Node only, relative imports
+    host-bearer.ts     `hostFromBearer`: the host an `Authorization: Bearer <host token>` request names, or the 401/503 answer; used by `admitClusterMember`
+    update-types.ts    shared per-host software status and operation contract (targets `ompweb` and `omp`)
+    updates.ts         daemon-side version checks, compatibility gate and durable update state; the `omp` target (`evaluateOmpUpdate`, `startOmpUpdate`) runs in the daemon with no worker
     update-worker.ts   host-only install/restart helper; never starts or stops the web-server service
   provider-accounts.ts distinct omp accounts per provider from `omp usage` reports (Models → provider detail)
   agent-client.ts      agent commands from the tab: POST /api/agent/[id], or the worker's browser link in the `ws` transport; records each command's `action` sample
@@ -358,6 +393,8 @@ lib/
   session-content-search.ts  server: per-file transcript text cache (size+mtime) + searchSessions()
   session-search-matches.ts  shared types/constants of the sidebar's per-session search hits
   session-match-listing.ts   server: lists a session's search hits counted per rendered text node (remark parse)
+  session-pins.ts      pure pinned-session helpers: parse, pin/unpin, failed-toggle restore, Pinned-group partition (client + tests)
+  session-pin-registry.ts  on-disk pinned sessions (~/.omp/agent/omp-web/session-pins.json)
   session-resume.ts    mid-run session tracker (on-disk list) + resume prompt; resume orchestration lives in rpc-manager
   transport-metrics.ts transport samples → `<agent dir>/omp-web/transport-metrics.jsonl` (renamed to `.jsonl.1` above 20 MiB)
   transport-stats.ts   durations of transport samples (percentiles, per-metric derivation) shared by the worker's Connection tab stats and scripts/transport-metrics.ts
@@ -382,7 +419,7 @@ components/
   BtwPanel.tsx        /btw side-question panel (stream, cancel, copy, follow-up) + history dialog
   SessionSearchMatches.tsx  a search result's hits under its sidebar row (10 at a time + "Load more…")
   TodoList.tsx        todo phase grid with preview/show-all (used by ComposerPanels)
-  SubagentTranscriptDialog.tsx  task + final output summary dialog (wide, screen-adaptive)
+  SubagentTranscript.tsx  read-only conversation in the main pane; the parent ChatWindow stays mounted
   MessageView.tsx     renders one message (user/assistant/toolCall/toolResult)
   CommandPalette.tsx  ⌘K/Ctrl+K palette (cmdk): session switch, new session, theme
   ImageLightbox.tsx   click-to-preview lightbox for chat images (ClickableImage)
@@ -431,13 +468,15 @@ bin/
 scripts/
   build-client.ts     `npm run build`: bundles app/index.html into dist/ (Bun.build + tailwind-plugin.ts; fonts emitted as /assets files)
   tailwind-plugin.ts  bun-plugin-tailwind minus Tailwind's color-mix() polyfill (Bun 1.4.4 drops repeated @supports rules); build and dev
-  smoke.ts            `npm run smoke`: starts the built server (or `--binary <path>`) and `ompweb host` with a throwaway HOME; checks the SPA, an asset, the API, a session listed through the daemon and SSE
+  smoke.ts            `npm run smoke`: starts the built server (or `--binary <path>`, or `--package <dir>`) with a throwaway HOME and the runner of the pinned fork release (`pinnedRunner`, downloaded to `release/runners/`; `--omp <path>` names another; a binary with its own `ompweb-omp` beside it uses that), verifies automatic local-host startup, the SPA, assets, session access, a live session and SSE, then stops its own processes
   transport-metrics.ts `bun scripts/transport-metrics.ts [--since 2h|<ISO>] [--until <ISO>] [--client <id>] [--session <id>] [--file <path>]`: per-transport summary of the browser transport samples and per host and direction of the host link samples (`--session`: link samples of one session; default: the last 24 h of the agent dir's file)
   link-hol-probe.ts   `bun scripts/link-hol-probe.ts --host <id> --model <provider/modelId>`: head-of-line load on one host link (large prompts down, large session reads up, get_state beside them) for the link samples; usage at its top
-  build-binary.ts     `npm run build:binary`: compiles server/binary.ts (NODE_ENV define, no .env/bunfig autoload) into release/ompweb-<os>-<arch>/ beside dist/, public/, the KaTeX files and the licenses; archives it
-  licenses.ts         the release's `licenses/`: license files of every npm package the server and client bundles hold (Bun.build metafiles; build-client.ts writes build/client-packages.json) and `bun-LICENSE-<version>.md`, the vendored license of the embedded Bun runtime. Bumping Bun: vendor its LICENSE.md for the new version, or build-binary.ts stops
+  build-binary.ts     `npm run build:binary`: compiles server/binary.ts (NODE_ENV define, no .env/bunfig autoload) into release/ompweb-<os>-<arch>/ beside dist/, public/, the KaTeX files, the omp runner (`ompweb-omp`, downloaded by `fetch-runner.ts` from the fork release `omp-runner.json` pins; not with `--no-runner`, which releases use: their installs fetch it themselves) and the licenses; archives it
+  fetch-runner.ts     `bun scripts/fetch-runner.ts [--latest] [<os>-<arch> ...]`: downloads the pinned fork release's runner (default this machine's) into `release/runners/<tag>/`, SHA-256-checked, and prints its path; `pinnedRunner` is the one function build-binary.ts and smoke.ts call. `--latest` first rewrites `omp-runner.json` to the newest published fork release whose `ompweb-omp.json` names `RUNNER_PROTOCOL` and that attaches every platform's runner (never committed back, `GH_TOKEN` lifts the API rate limit)
+  licenses.ts         the release's `licenses/`: license files of every npm package the server and client bundles hold (Bun.build metafiles; build-client.ts writes build/client-packages.json) and `bun-LICENSE-<version>.md`, the vendored license of the embedded Bun runtime. Bumping Bun: vendor its LICENSE.md for the new version (build-binary.ts otherwise falls back to the newest vendored one with a warning, scripts/bun-license.ts)
 
 dist/                 build output (git-ignored, shipped in the package); the production server reads index.html and assets from here
+omp-runner.json       `{ repo, tag }`: the oh-my-pi fork release this ompweb build fetches its runner from (`OMP_RUNNER_PIN`, `lib/omp/omp-cli.ts`); shipped in the npm package and baked into the binary
 bunfig.toml           Bun dev-server bundling: tailwind plugin and the OMP_WEB_PUBLIC_* inlining
 ```
 
@@ -556,6 +595,7 @@ The table is static imports, not a runtime glob, so `bun build --compile` (`scri
   The daemon owns lifecycle, streaming snapshots and first-answer dialog settlement.
   Web callbacks choose the last-active eligible server and are not blindly retried.
   `channels_changed` discovers background runs; `sessions_changed` invalidates lists;
+  `omp_version` reports omp found after a hello that said none (the daemon retries the runner fetch and the read, 30 s doubling to 5 min);
   one link is the automatic notification publisher. v4–v6 links remain exclusive;
   cross-version attempts to share a session fail with `session_running_elsewhere`.
   Cross-server fences live in the daemon: a history edit takes the acknowledged
@@ -953,8 +993,11 @@ The table is static imports, not a runtime glob, so `bun build --compile` (`scri
   instead of lapsing a held row by its clock (later opens only read the version).
   Async restore streams archives with fixed 256 MiB compressed and
   expanded limits, rejecting unsupported IDs before archive consumption.
-- **Not yet remote:** Skills/Plugins/Agents/MCP settings; transcript search reads
-  this machine's files.
+- **Not yet remote:** Skills/Plugins/Agents/MCP settings for a host outside the cluster (cluster
+  members run this machine's, see "Cluster configuration").
+- **Transcript search is per host.** `/api/sessions/search` asks each linked daemon to score only
+  its own active conversations, then streams the score maps in sidebar host order. An offline,
+  failing or older daemon contributes no transcript scores; explicit title/name search still works.
 
 #### Local daemon (`docs/specs/2026-10-29-local-daemon-design.md`)
 - **Two services.** `ompweb` (web) and the daemon (`ompweb host`, `bin/omp-web-host.js`)
@@ -1142,7 +1185,7 @@ The table is static imports, not a runtime glob, so `bun build --compile` (`scri
 ### Editing and branching — don't confuse them
 - **Fork** ("Fork a new session from this point" button, `messageView.newSessionTitle`, on user and assistant messages; only offered while the session is idle — ChatWindow gates it on `!sessionBusy && !isNew`): creates a new independent `.jsonl` file via omp's `branch` RPC. Shown as a child in the sidebar tree via `parentSession` header field. `branch` only takes a user entry and keeps the history *before* it, so `lib/chat-fork.ts` maps rows: a user prompt forks at itself and its returned text prefills the fork's composer (edit-and-resend, text only — attached images are not restored); an assistant reply forks at the next user prompt so the reply is kept; the newest reply falls back to its own prompt with the prefill. Rows that would edit the very first prompt (an empty fork) offer no fork.
   The button only opens a `ConfirmDialog` (`ForkSessionButton`); `onFork` runs on confirm, so a stray tap while scrolling never forks.
-- **Edit** (`edit_message`, user-message button): moves the live conversation's history to before that user entry; it is not a read-only historical view or an explicit Fork. `edit_message` is a native runner command (`runner/src/commands/session.ts`): the runner performs the tree navigation and appends the `omp-web-history-navigation` entry itself, and the command's reply `{sessionId, cancelled, leafId}` is the confirmation — there is no extension, no internal slash-prompt and no correlated notification. Node never rewrites the JSONL.
+- **Edit** (`edit_message`, user-message button): moves the live conversation's history to before that user entry; it is not a read-only historical view or an explicit Fork. `edit_message` is a native runner command (`runner/src/commands/session.ts`; upstream carries the same command as `packages/ompweb-runner/src/commands/session.ts` in the oh-my-pi fork): the runner calls omp's `navigateTree(entryId, { summarize: false })`, performs the tree navigation and appends the non-message `omp-web-history-navigation` entry itself, and the command's reply `{sessionId, cancelled, leafId}` is the confirmation — there is no extension, no internal slash-prompt and no correlated notification. The web server never imports the Bun-only SDK or rewrites the JSONL.
   - The button only opens a `ConfirmDialog` in `UserMessageView`; `onEdit` runs on confirm, so a stray tap never rewinds the live session.
   - Require authoritative `get_state.isSettled === true` and reject pending background work; runtimes without settlement reporting fail explicitly. Preserve run/edit fencing, including rename and automatic-title fallbacks, and do not report success after an observed edit-time native persistence error.
   - `SessionEditResult` remains `{ sessionId: string, cancelled: boolean, leafId: string | null }`. The returned ID identifies the confirmed post-edit conversation. Single-owner Edit keeps ID/file; a non-owner's native copy-on-write relocation is expected. Server persistence notices feed `applyIdentity` and registry aliases; the HTTP result drives client identity adoption (there is no public identity-change frame). Reload the confirmed target before text prefill, reject unrelated switches, and preserve the original file and old branches.
@@ -1352,13 +1395,47 @@ end to end:
   dropped or reordered. Merged frames keep the latest frame's sequence and emit
   time and carry `web.first`, their first piece's sequence. Deltas of different
   blocks never merge past each other: that would break the sequence order.
+- Tool snapshots (`event-stream-hub.ts`, session channel): omp sends the whole
+  accumulated output on every `tool_execution_update`, so the newest snapshot per
+  `toolCallId` is held **outside** the ordered message queue and written at most
+  once per `TOOL_UPDATE_FRAME_MIN_INTERVAL_MS` of that tool. A tool frame needs
+  no position among the deltas: the browser takes the newest snapshot per
+  `toolCallId` into its live-tool map (`liveToolResults`, committed results
+  always win) and coalesces display updates in
+  `lib/message-update-coalescer.ts`, never by `messageSequence`
+  (`hooks/useAgentSession.ts`). Three consequences, all
+  required: a message delta neither waits for a held snapshot nor releases one
+  (otherwise a bash tool printing during a streaming turn got one snapshot per
+  delta, i.e. no cap at all); a tool that has never been written has no window,
+  so its first snapshot is never delayed behind another tool's hold; and the
+  ordering guarantee is per domain, not globally by `web.sequence`. Message
+  deltas stay ordered and lossless among themselves, each tool's own frames stay
+  monotonic, and a boundary frame follows the frames emitted before it. Across
+  domains an older sequence may arrive later: another tool's newly written
+  snapshot can carry a lower sequence than a held one, and message@3 can precede
+  tool@2. That is safe because the consumer keeps separate floors; it is not a
+  replay or reordering defect. Where several held snapshots become releasable
+  together they are written in their own emission order.
+  The "at most once per second" holds only between consecutive
+  `tool_execution_update` frames of the same tool. Every other session frame —
+  the same or another tool's `tool_execution_start`/`end`, `btw_delta`,
+  `message_end`, … — is a boundary that merges every held snapshot into the
+  queue ahead of itself in emission order; the forced drain then writes the whole
+  queue regardless of backpressure, so the boundary never overtakes the output it
+  ends. A burst of boundary frames therefore releases snapshots at the
+  pre-throttle rate, bounded by how many boundary frames arrive; no snapshot is
+  dropped or reordered. The throttle is not an unconditional one-per-second cap.
+  A written snapshot is stamped with its write time, not the emit time: the
+  deliberate hold must not appear as network latency in Connection diagnostics.
 - Browser (`lib/message-update-coalescer.ts`, mounted by `useAgentSession`):
   applies each delta on arrival and dispatches the whole message at display
   rate, so the hook only ever sees whole messages. A delta with no base is
   held and triggers a catch-up: `useAgentSession` fetches
   `GET /api/agent/[sid]` and `seed`s the coalescer from its `stream` — the
   snapshot's `cursor.sequence` says exactly which held deltas it already
-  holds (older ones drop, newer ones replay onto it). A snapshot whose
+  holds (older ones drop, newer ones replay onto it); seed re-bases the
+  coalescer whenever it is applied, and otherwise completes held deltas newer
+  than it when it is not older than them. A snapshot whose
   `cursor.streamId` differs from the stream the tab is watching is discarded
   (a respawned wrapper renumbers from zero; the next delta asks again).
   `lib/message-update-coalescer.test.mjs` pins the seed semantics.
@@ -1720,6 +1797,21 @@ stored `omp-web:submit-during-run` choice overrides it.
   CLOSED = fatal (e.g. 409 for a wrapper-less session; the chat hook then
   retries with backoff). Dead tabs are detected with a lifetime Web Lock —
   MessagePort has no close event.
+- **Native-client handshake and keep-alive.** `GET /api/app-info` (behind the
+  normal `/api` auth gate) answers `{ name, version, api: 1, capabilities }`
+  with `Cache-Control: no-store`: package identity and which server-side
+  features exist, never a credential or configuration value. A capability is
+  added only together with its implementation, so a client may branch on it
+  instead of probing for 404s. Today it carries `heartbeatParam`.
+  `GET /api/events?heartbeat=<seconds>` sets that one connection's keep-alive
+  (an idle stream gets a `:` comment frame): an integer in 15..110, otherwise
+  the 30 s default — out-of-range values fall back to the default, they are
+  not clamped to the nearest bound. The interval is per connection; other
+  connections and the browser link's own 15 s ping are unchanged. A value
+  above the reverse proxy's read timeout (nginx defaults to 60 s) disconnects
+  an idle stream before its first keep-alive, so a client selecting 110 s
+  needs a proxy read timeout above 110 s (see the README's reverse-proxy
+  section); the 30 s default needs one above 30 s.
 - Channels (`lib/event-stream-hub.ts`): `running` (sidebar badges +
   session-list hints + boot epoch + chat-event-action broadcasts + the
   externally-running heartbeat), `notifications` (one tab's toasts and in-page
@@ -1855,6 +1947,7 @@ stored `omp-web:submit-during-run` choice overrides it.
 
 ### Running state + reconciliation
 - The sidebar subscribes to the `running` channel, backed by `subscribeRunningSessions()` in `lib/rpc-manager.ts`, so running badges update without polling.
+- `runningSessions` entries carry `awaitingInput` while the wrapper's `pendingUiRequests` is non-empty. Every removal broadcasts a running change (`forgetPendingUiRequest` per dialog, `clearPendingUiRequests` for reload/destroy), so a new path that drops dialogs must go through one of them or the sidebar keeps the mark.
 - An open chat subscribes to `running` too: when its session shows up there while the chat has no `session` stream (the run started after the chat loaded: another tab or device, or a send from a chat instance the user switched away from), it reads `GET /api/agent/[id]` and attaches exactly as on load (`attachLiveRun`). Without it the chat stayed idle beside a running badge until a reload. A lookup that reports `external: true` goes to `enterExternalMode` instead — an externally-held file is never attached over RPC (that would fork it).
   - The lookup waits for the chat's own work: its mount load while in flight (a stream attached before that load lands would make its `agent_start` drop the load), a stream of its own still connecting (its readiness wait can still fail and close it), and a local send, `!` command, Edit or manual compaction until it settles. The frame is kept meanwhile, and the operation's release rechecks it (`runningRecheckRef`). A local operation that starts during the lookup makes its answer stale (one generation per operation kind). A failed lookup is retried after 1, 2 and 4 s.
   - Compaction state has one owner at a time. A manual compaction this tab sends holds it until its command settles (`localCompactionsRef`): omp may not have the command yet, so an idle snapshot cannot release it; when it settles during an auto-compaction (`autoCompactingRef`), the control stays with the auto-compaction. Native snapshots (state polls, attach, mount) apply only if no compaction started or ended since they were requested (`compactionGenRef`); `setCompacting` keeps `isCompactingRef` and the rendered state together.
@@ -2030,7 +2123,7 @@ stored `omp-web:submit-during-run` choice overrides it.
   `/api/git/status` per row).
 - Subagent chips carry live state (pulsing dot while `started`, check/alert/ban
   for terminal states) fed by the same `subagent_lifecycle`/`subagent_progress`
-  SSE frames; clicking a chip opens the transcript dialog. Non-running
+  SSE frames; clicking a chip opens the child view, and only the open child appears under its parent in the sidebar. Non-running
   subagents (terminal or history) nest under a collapsible `Completed (N)`
   group inside the hub, re-collapsing on every mount (not persisted).
   `TodoList` keeps a non-collapsible default (`collapsible` prop) for SSR tests.
@@ -2131,25 +2224,44 @@ stored `omp-web:submit-during-run` choice overrides it.
   composer chips surface the current activity + telemetry line; retry
   (`⟳ retrying N/M`) takes precedence over the tool line. `subagent_event`
   frames also feed a bounded per-subagent activity buffer shown in the
-  transcript dialog.
+  child transcript.
 - **Roster hydration**: `get_subagents` snapshots (which carry progress)
-  rehydrate the roster after SSE reconnect (`refreshSubagentRoster`, wired
-  into mount, send, and the reconcile poll). Terminal subagents vanish from
-  the RPC registry — history fills that gap.
+  rehydrate the roster after every event-stream reconnect (`refreshSubagentRoster`,
+  wired into mount, send, and the reconcile poll), even when the same stream has
+  carried later prompt runs. Running/pending progress for an unknown child also
+  requests the registry; never fabricate a roster entry from a possibly late
+  progress frame. Concurrent reads share one in-flight request per session/run/
+  roster generation, and both merging and pruning reject a stale generation.
+  Terminal subagents vanish from the live registry — history fills that gap.
 - **On-disk history** (`lib/subagent-history.ts`, `/api/sessions/[id]/subagents*`):
   omp persists each subagent's transcript to the parent session's sibling
   artifacts dir (`<session-dir>/<subagent-id>.jsonl`) and the parent file's
   task toolResults keep `progress[]`/`results[]` snapshots. omp-web recovers
   the roster from disk (`extractSubagentHistory`, result fields win over the
   mid-run snapshot), so past/finished runs show in the composer panel after a
-  reload. The transcript route pages the sibling file byte-wise (mirroring
-  `get_subagent_messages`, which is RPC-registry-gated and refuses files it
-  doesn't know). The dialog reads only the final output — `<id>.md` via
-  `?mode=completion` (bounded tail read that also works for transcripts
-  beyond the 16MB paging cap) with a live `get_subagents` snapshot fallback
-  for header enrichment; it never pages the raw transcript. Subagent ids are
-  `[A-Za-z0-9_-]{1,80}` — the route validates before joining to confine reads
-  to the sibling dir.
+  reload. The host-backed transcript route pages the sibling file byte-wise
+  without waiting for a live process. The reader pages that route and reads
+  `<id>.md` via `?mode=completion`, including for transcripts beyond the
+  16MB paging cap. `?session=…&host=…&subagent=…` addresses a child view,
+  never a standalone session. Subagent ids are
+  `[A-Za-z0-9_-]+` segments joined by `.`, because omp names a nested spawn
+  `Parent.Child` (`SUBAGENT_ID_RE` in `lib/subagent-types.ts`, which also
+  keeps `/`, `\` and `..` out of the joined path). The transcript route caps
+  them at 100 characters and validates before joining to confine reads to the
+  sibling dir.
+- **`agent://` links** (`lib/agent-links.ts`): `MarkdownBody` linkifies bare
+  handles and inline code that is exactly a handle (remark plugin), keeps the
+  `agent:` protocol through rehype-sanitize and `urlTransform`, and opens
+  the handle through `AgentLinkContext`, which `ChatWindow` provides with
+  `agentLinkTarget` (dotted nested id first, then the base id; unknown ids
+  open a disk-backed stub). Without a provider the handle renders as plain
+  text. The plugin runs after `remarkGithubRefs` (so `agent://Foo#12` is not an
+  issue link) and never links omp's write-only `agent://all`. Because the
+  shared sanitizer admits `agent:`, every `ReactMarkdown` host must drop
+  rejected hrefs (`defaultUrlTransform(url) || undefined`) — a blank `href=""`
+  links to omp-web itself; `FileViewer` does this.
+  Tool rows (`ToolCallBlock` in `MessageView`) open an `agent://` `path`
+  through the same context.
 - **In-message task summary** (`components/MessageView.tsx` TaskResultPanel):
   the session reader allowlists a SIZE-BOUNDED subset of `task` toolResult
   details (telemetry only — no `output`/`stderr`, long text truncated to
@@ -2160,6 +2272,15 @@ stored `omp-web:submit-during-run` choice overrides it.
   count (`inflightTaskDetails`/`extractedToolData.task` progress), and the
   `⤴` async marker (live `detached` flag or history `details.async`
   presence). Shared formatters live in `lib/subagent-format.ts`.
+- **Wire diet** (`lib/subagent-stream.ts`, `SubagentStreamLimiter` in `AgentSessionWrapper.handleFrame`):
+  omp mirrors every child event and snapshots progress every ~150 ms per child, ~430 KiB/s per open
+  session with ten children. Before `emit`, `subagent_event` is cut to what `parseSubagentActivityEvent`
+  reads (child id, tool name/intent/arg keys, a 140-char label); streaming child events
+  (`message_update`, `tool_stream_update`, `tool_execution_update`) pass at most once a second per child;
+  `subagent_progress` is newest-wins once a second per child (terminal at once). `subagent_lifecycle`
+  and `agent_end` flush the held progress first, so a snapshot never lands after the change that
+  supersedes it; `dispose` drops it. A new consumer of a child event's fields must extend
+  `slimInnerEvent`, or it reads nothing. Transcripts come from disk, never from these frames.
 - **Async-result job rows** (`CustomMessageView` in `components/MessageView.tsx`):
   omp ≥ 19.1 attaches machine-readable job metadata to `async-result` custom
   messages (`details.jobs[{jobId, status, agentId, label, durationMs}]`, older
@@ -2234,6 +2355,59 @@ stored `omp-web:submit-during-run` choice overrides it.
   Both write paths run through `handleUpdateProjectPresentation` /
   `commitAddProject`; `PATCH /api/projects` forwards `launchConfig` alongside the
   alias/presentation keys.
+
+### Pinned sessions (`lib/session-pins.ts`, `lib/session-pin-registry.ts`)
+- Pins are an ordered list of session ids in `~/.omp/agent/omp-web/session-pins.json`
+  (temp-file + rename), never a field in the session file: omp owns that file.
+  Server-side so every browser and device sees the same pins.
+- `GET /api/sessions` carries `pinnedSessionIds` (pin file read on every
+  request, filtered to listed sessions), so a pin from another device shows on
+  the next poll and the ETag changes with it. `PATCH /api/sessions/[id]`
+  `{ pinned }` pins (append) or unpins; `{ pinned: true, pinBefore }` places the
+  pin just before pinned session `pinBefore` (null, or a session no longer
+  pinned: last), moving it if already pinned, so a drag never writes the whole
+  list over another device's pins. Pinning needs the session on any host or
+  live, unpinning always succeeds so stale pins stay clearable. `DELETE` and
+  archive drop the pin, so a session restored from the archive comes back unpinned.
+- The pin file belongs to the web server, not a host: one ordered list across
+  hosts, and pinning never reaches the daemon. A pin on an unreachable host stays
+  in the file; it shows again while the host's last list or the host itself lists it.
+  A pinned remote row archives on its host like any session, which drops the pin.
+- With a remote host linked (host groups shown), the Pinned group still sits
+  above every host group and mixes hosts, so each pinned row names its host
+  after the title (`hostNodes`, built like a cluster member's project `node`:
+  `hostName`, status text while not online, `hostUnavailableReason`), dimmed
+  and described while that host's link is down. A single-host list names none.
+- A conversation omp moves to a new session id (a second process wrote its
+  file; rpc-manager `onSessionMove`, subscribed in `instrumentation.node.ts`)
+  keeps its pin in place under the new id (`moveSessionPin`); a branch, new or
+  switch is another conversation and keeps nothing.
+- At rest the sidebar shows a **Pinned** group above the workspaces (pin order,
+  flat rows; collapsed state in `localStorage` `omp-web:pinned-sessions-collapsed`)
+  and leaves pinned sessions out of their workspace's tree and activity counts,
+  so the group renders whenever the workspace rows do (also under a refresh
+  error banner, which keeps the last list). Pinned rows get the same row props
+  (unread, running, waiting for input, recently completed) as workspace rows.
+  While a search or the running filter is active, pinned sessions stay in their
+  workspaces so results read as one ranked list. Pin/Unpin is one click on the
+  row (`.session-item-pin-button`, shown in place of the timestamp on hover or
+  keyboard focus, pointer devices only) and sits first in the session context
+  menu (shortcut P); waiting-for-input and unsent-draft marks stay beside the title.
+- Session rows drag (`SESSION_DRAG_TYPE`, the id; never `text/plain`, so a row
+  does not drop as text into the composer) onto the Pinned group: a pinned row
+  makes the session take that row's place (`pinBeforeForDrop`: after the target
+  when a pinned session moves down, before it otherwise), the header pins it
+  last. With nothing pinned, the group shows as a "Drop here to pin" zone while
+  a session drag is under way (state set a tick after `dragstart`, which must
+  not change the DOM in Chrome). Drag is off while filtering (no Pinned group
+  then). Pinned rows' menus add Move up/down, the keyboard and touch path.
+- Every pin write (toggle, drop, move) goes through `writeSessionPin`: optimistic,
+  and reverted on failure (a failed write leaves the server ETag unchanged, so a
+  refresh alone would not). The revert (`restoreSessionPin` after removing the
+  session) undoes only that session, back in its old place, and reads the list
+  from a ref mirrored on every write, never from a state updater. The failed
+  write then refetches the list without `If-None-Match`, so the server's pins
+  win if another device changed the same pin meanwhile.
 
 ### Clone a repository as a new workspace (`/api/projects/clone`)
 - The Add-workspace `DirectoryPicker` takes an optional Git URL; "Clone here"
@@ -2349,7 +2523,7 @@ stored `omp-web:submit-during-run` choice overrides it.
   `invalidateSessionFileListCache()` — never add a session-mutation path that
   forgets this. Regression test: `session-reader.test.mjs`.
 - A mutation that main triggers calls `invalidateLocalSessionLists()`: it clears main's per-host entry and sends the daemon `invalidateSessionLists` (the daemon runs the invalidation above). A route that changes this machine's session files and does not call it leaves the sidebar stale for up to 30 s.
-- **Still read on main, from this machine's own files:** transcript search (`session-content-search.ts`, `/api/sessions/search`), the session watcher (`session-watcher.ts`), this machine's archive list/restore (linked hosts' go through their daemons), import, usage (`usage-db.ts`), subagent history and local file-reference readers. Their main-side session caches are invalidated separately. Workspace shell-output authorization and bytes now come from the owning daemon; new remote-capable readers must use the host seam.
+- **Still read on main, from this machine's own files:** transcript search (`session-content-search.ts`, `/api/sessions/search`), the session watcher (`session-watcher.ts`), this machine's archive list/restore (linked hosts' go through their daemons), import, this machine's usage (`usage-db.ts`; linked hosts' usage comes through `lib/hosts/usage-sync.ts`), subagent history and local file-reference readers. Their main-side session caches are invalidated separately. Workspace shell-output authorization and bytes now come from the owning daemon; new remote-capable readers must use the host seam.
 
 ### Copilot-style diff viewer (`lib/diff-model.ts`, `components/diff/DiffViewer.tsx`)
 - All three diff surfaces (the Git Graph panel's diff pane, the right panel's
@@ -2564,10 +2738,15 @@ stored `omp-web:submit-during-run` choice overrides it.
 ### Updates: web server versus host software
 - Automatic in-app self-updating of the web server has been removed in favor of explicit user notifications and manual terminal commands. **Settings → System** owns the web server's own application update and settings only.
 - `GET /api/app-update` queries the npm registry for `@Splinterjke/ompweb` updates, detects the install manager (`bun` vs `npm` via `detectInstallMethod`), and returns `updateAvailable` plus the exact terminal command (e.g. `npm install -g @Splinterjke/ompweb` or `bun add -g @Splinterjke/ompweb`). A binary install links the release download page instead.
-- **Settings → Hosts** owns each machine's ompweb daemon and OMP runtime, including **This machine** (`components/HostUpdates.tsx`). `GET /api/hosts/[id]/updates` checks on that daemon; `POST {target, version}` starts its update. Offline hosts and older daemons return explicit failures, never fall back to checking or updating the web server.
+- **Settings → Hosts** owns each machine's ompweb daemon and OMP runtime, including **This machine** (`components/HostUpdates.tsx`). `GET /api/hosts/[id]/updates` checks on that daemon; `POST {target, version}` starts its update. Offline hosts and older daemons return explicit failures, never fall back to checking or updating the web server. Normal `POST {target:"ompweb",version}` does not interrupt activity. `force:true` requires distinct GUI confirmation and may end sessions/subagents; machine-readable `canForceUpdate` and blockers govern the action, never English message parsing. Force does not waive integrity, ownership, process identity, disabled updates, local drains or service permissions.
+- **Update omp** (`POST {target:"omp",version}`, no `force`; same auth/origin checks and `OMP_WEB_DISABLE_AUTOUPDATE` gate). Between ompweb releases a host gets a newer omp from the fork's releases: `checkUpdates` reports `omp: { currentVersion, availableVersion, updateAvailable, canUpdate, blockedReason, blockers, operation, runnerChannel: true }` (a daemon without `runnerChannel` reports only a version, and the hub keeps just that). The source is the newest published release of `omp-runner.json`'s repo that attaches this platform's runner and whose `ompweb-omp.json` names this ompweb's `RUNNER_PROTOCOL` (`findRunnerRelease`: 100 releases a page, at most `RELEASE_PAGE_CAP` pages, so a release that speaks another protocol is skipped, never offered).
 - The hub supplies its supported protocol range to the `checkUpdates`/`updateSoftware` host ops (`lib/hosts/updates.ts`, `lib/hosts/update-types.ts`). Both the hub and the daemon (`lib/hosts/update-worker.ts` is the host-side install/restart helper) reject an unknown or incompatible candidate protocol before installing ompweb; the update stays visible with a blocked reason. OMP runtime updates do not change the link protocol.
 - A daemon update is refused while it owns session processes (subagents included); the daemon also refuses new spawns while an update is running. Check completion through the durable operation state after reconnect, not the POST's acceptance alone. An OMP update leaves already-running sessions on their loaded runtime.
 - `POST /api/omp-update` (`action: "restart" | "repair" | "stop-instance"`) is the sessions/instances maintenance API (the diagnostics panel and the `session_split` repair): restart stops stale local listeners and re-wraps sessions, repair only clears the error ring, stop-instance closes one other local port's listener. It no longer accepts `check`/`update` — a server-side omp install would overwrite the pinned `ompweb-omp` runner every session spawns (omp ships with the release's runner now, as upstream); per-host software stays Settings → Hosts. The settings UI and AppShell never used it as a global update control.
+- **Recovery plane.** Modern candidates may acknowledge an approved future server protocol through an operation-bound preflight nonce and maintenance receipt. Legacy recovery admits only a fixed bootstrap on one operation-bound runner channel, never general old application traffic. Windows uses native process/service/task handling. Old daemons copy only `update-worker.ts`; its startup must work without sibling modules and load shared lifecycle code from verified sources before replacing an install.
+- **Completion and rollback.** `upgrade-plan.ts`, `self-update.ts` and `server-update-worker.ts` persist progress; POST acceptance and shell output are not success. Verify the expected release, live process identity and operation/boot receipt after reconnect. Retain the prior install until healthy, and report partial recovery explicitly. See `docs/superpowers/specs/2026-11-14-coordinated-gui-upgrades-design.md` when changing upgrade or bootstrap contracts.
+- **Published-release proof.** `lib/old-server-upgrade.integration.test.mjs` (`OMPWEB_OLD_SERVER_E2E=1`, Linux CI) installs npm 0.6.0, 0.7.0 and 0.7.1 with real npm, updates each through its own GUI (`POST /api/app-update` prepare/commit) to this checkout, then recovers it. The old servers never send their launcher the arm message, so on a plain unsupervised `ompweb` the worker's SIGTERM ends the launcher with the server, nobody answers its restart request, and it reports success with nothing running: the user runs `ompweb` again. That code is the old install's own `bin/omp-web-update-worker.js` and `bin/omp-web.js`; current code cannot change it. An old daemon only upgrades through Settings → Hosts Force (`forceMethod:"recovery"`).
+- `/api/omp-update` keeps `restart`, `repair` and `stop-instance`; the settings UI and AppShell no longer use it as a global update control or send a server-wide session restart after a host update.
 - Notifications in `AppShell` and the settings cards present the web-server update notification alongside the copyable terminal update command.
 
 ### Auth and model config
@@ -2976,8 +3155,13 @@ stored `omp-web:submit-during-run` choice overrides it.
   leak it); else if a visible tab with an open stream exists, `whenActive:
   "toast"` devices get a toast on their active tabs only; else push (subscribed
   devices) or in-page `showNotification` (tabs with an open stream).
-- The server decides before pushing: iOS revokes push permission for pushes
-  that display nothing, so `public/sw.js` always shows what it receives.
+- The server decides before pushing: a push that displays nothing is a silent
+  push, and iOS revokes the permission for one while Chromium and Firefox
+  substitute a generic card and eventually mute the origin. `public/sw.js`
+  therefore always shows what it receives, and a settled dialog is retracted on
+  the tab streams only (`{type: "notification-dismiss", tag, sessionId,
+  requestId}`) — never by a push. A device that is not reachable keeps the
+  stale card until the next `input` push replaces it by tag or the app syncs.
 - Notifications have their own `notifications` channel (`clientId` = the
   tab's notification client id), opened by `useNotifications` in `AppShell`,
   so a tab stays reachable on every view, Settings included. A tab on

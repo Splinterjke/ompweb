@@ -163,20 +163,6 @@ function goalContinuationModes(value: unknown): string[] | undefined {
   return kept.length === value.length ? Array.from(new Set(kept)) : undefined;
 }
 
-/** Strips values that cannot exist in a freshly created document (undefined,
- * and null, which only means "delete the key"). */
-function filterNullish(value: unknown): unknown {
-  if (Array.isArray(value)) return value.filter((item) => item != null).map(filterNullish);
-  if (isRecord(value)) {
-    const out: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value)) {
-      if (item != null) out[key] = filterNullish(item);
-    }
-    return out;
-  }
-  return value;
-}
-
 function readDocument() {
   const path = configPath();
   const doc = parseDocument(existsSync(path) ? readFileSync(path, "utf8") : "");
@@ -356,6 +342,89 @@ function modelRolesRecord(value: unknown): Record<string, string> | undefined {
   return Object.keys(out).length ? out : undefined;
 }
 
+/**
+ * The only keys writeNativeSettings may write, per section — mirroring the
+ * read allowlist in readNativeSettings. Validation below type-checks known
+ * keys but used to loop every key of these sections straight into the
+ * document, so an unvalidated key (e.g. `mcp.evilKey`) persisted into omp's
+ * config.yml. Unknown keys are rejected, never silently written.
+ * `tools` (nested `approval`), `bash` (nested `autoBackground`) and the
+ * `generateImage` → `generate_image` rename are filtered explicitly in
+ * filteredSettings instead of here.
+ */
+const SECTION_KEYS: Record<string, readonly string[]> = {
+  advisor: ["enabled", "subagents", "syncBacklog", "immuneTurns"],
+  retry: ["enabled", "maxRetries", "modelFallback", "fallbackRevertPolicy", "fallbackOn", "fallbackChains"],
+  compaction: [
+    "enabled", "midTurnEnabled", "methodOrder", "autoContinue", "keepRecentTokens",
+    "thresholdPercent", "thresholdTokens", "reserveTokens", "asyncEnabled", "remoteStreamingV2Enabled",
+    "remoteEndpoint", "v2RetainedMessageBudget", "idleEnabled", "idleThresholdTokens", "idleTimeoutSeconds",
+    "supersedeReads", "dropUseless", "handoffSaveToDisk", "modelThresholds", "experimentalContextManagement",
+  ],
+  branchSummary: ["enabled", "reserveTokens"],
+  memory: ["backend"],
+  autolearn: ["enabled", "autoContinue", "minToolCalls"],
+  mnemopi: ["scoping", "autoRecall", "autoRetain", "noEmbeddings"],
+  mcp: ["enableProjectConfig", "renderMarkdownResults", "notifications", "notificationDebounceMs"],
+  providers: ["autoThinkingSource", "cacheWarming", "tinyModelDevice", "tinyModelDtype"],
+  goal: ["continuationModes"],
+  title: ["generator", "icons", "refreshOnReplan"],
+  skills: ["enableCodexUser", "enableAgentsUser", "enableClaudeUser", "enableClaudeProject", "showStartupDiagnostics"],
+  computer: ["enabled"],
+  security: ["enabled"],
+  github: ["enabled"],
+  contextPromotion: ["enabled"],
+  snapcompact: ["toolResults"],
+  edit: ["mode"],
+  composer: ["shape"],
+  dev: ["autoqaConsent"],
+  task: ["speculativeLaunch"],
+  telemetry: ["otlpExportEnabled"],
+};
+
+function assertSectionKeys(section: string, value: unknown): void {
+  if (value === undefined) return;
+  const allowed = new Set(SECTION_KEYS[section]);
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    if (!allowed.has(key)) throw new Error(`Unsupported ${section} setting: ${key}`);
+  }
+}
+
+/** Copy of `settings` containing only keys writeNativeSettings may persist. */
+function filteredSettings(settings: NativeSettings): NativeSettings {
+  const out: Record<string, unknown> = {};
+  // A null is a delete and cannot exist in an empty document, so nulls drop out.
+  for (const key of ["defaultThinkingLevel", "hideThinkingBlock", "externalThinking", "textVerbosity", "personality", "enabledModels", "disabledProviders", "modelProviderOrder", "modelRoles", "colorBlindMode", "symbolPreset"] as const) {
+    if (settings[key] !== undefined && settings[key] !== null) out[key] = settings[key];
+  }
+  for (const section of Object.keys(SECTION_KEYS)) {
+    const value = (settings as Record<string, unknown>)[section];
+    if (!isRecord(value)) continue;
+    const allowed = new Set(SECTION_KEYS[section]);
+    const kept = Object.fromEntries(Object.entries(value).filter(([key, inner]) => allowed.has(key) && inner !== null));
+    if (Object.keys(kept).length > 0) out[section] = kept;
+  }
+  if (settings.tools) {
+    const approval = isRecord(settings.tools.approval) ? settings.tools.approval : undefined;
+    const tools: Record<string, unknown> = {
+      ...(settings.tools.approvalMode !== undefined ? { approvalMode: settings.tools.approvalMode } : {}),
+      ...(settings.tools.artifactMaxBytes !== undefined ? { artifactMaxBytes: settings.tools.artifactMaxBytes } : {}),
+      ...(approval && (approval.bash !== undefined || approval.extension !== undefined) ? { approval: {
+        ...(approval.bash !== undefined ? { bash: approval.bash } : {}),
+        ...(approval.extension !== undefined ? { extension: approval.extension } : {}),
+      } } : {}),
+    };
+    if (Object.keys(tools).length > 0) out.tools = tools;
+  }
+  if (settings.bash?.autoBackground?.enabled !== undefined) {
+    out.bash = { autoBackground: { enabled: settings.bash.autoBackground.enabled } };
+  }
+  // The YAML key differs from the settings name for this field; map it so the
+  // very first write matches OMP's schema.
+  if (settings.generateImage?.enabled !== undefined) out.generate_image = { enabled: settings.generateImage.enabled };
+  return out as NativeSettings;
+}
+
 /** Validates and applies a reviewed subset of OMP's global config schema. */
 export function writeNativeSettings(settings: NativeSettings): void {
   if (!isRecord(settings)) throw new Error("Settings must be an object");
@@ -485,25 +554,19 @@ export function writeNativeSettings(settings: NativeSettings): void {
   for (const [key, values] of Object.entries({ enabledModels: settings.enabledModels, disabledProviders: settings.disabledProviders, modelProviderOrder: settings.modelProviderOrder })) {
     if (values !== undefined && (!Array.isArray(values) || values.some((value) => typeof value !== "string" || !value.trim()))) throw new Error(`${key} must contain non-empty strings`);
   }
+  for (const section of Object.keys(SECTION_KEYS)) {
+    assertSectionKeys(section, (settings as Record<string, unknown>)[section]);
+  }
 
   const { path, doc } = readDocument();
   mkdirSync(dirname(path), { recursive: true });
   if (doc.contents === null) {
-    // The YAML key differs from the settings name for one field; map it
-    // before serializing so the very first write matches OMP's schema.
-    // nulls mean "delete" and cannot exist in an empty document — drop them.
-    const { generateImage, compaction: compactionForWrite, branchSummary: branchSummaryForWrite, ...rest } = settings;
-    const mapped = filterNullish({
-      ...rest,
-      ...(generateImage !== undefined ? { generate_image: generateImage } : {}),
-      ...(compactionForWrite !== undefined ? { compaction: compactionForWrite } : {}),
-      ...(branchSummaryForWrite !== undefined ? { branchSummary: branchSummaryForWrite } : {}),
-    }) as Record<string, unknown>;
-    for (const key of Object.keys(mapped)) {
-      if (mapped[key] === null || mapped[key] === undefined) delete mapped[key];
-    }
     const temp = `${path}.tmp-${process.pid}-${Date.now()}`;
-    writeFileSync(temp, stringify(mapped), "utf8");
+    // An empty document used to stringify the caller's object verbatim,
+    // persisting every unknown key with it; write only the allowlisted copy
+    // (which also drops nulls — a delete cannot exist in an empty document —
+    // and maps `generateImage` onto its OMP YAML key).
+    writeFileSync(temp, stringify(filteredSettings(settings)), "utf8");
     renameSync(temp, path);
     return;
   }

@@ -10,6 +10,7 @@ import { formatAgentEnvText, parseAgentEnvText, type AgentEnvErrorLabels } from 
 import { isRecord } from "@/lib/type-guards";
 import { ThemedSelect } from "@/components/ui/primitives";
 import { toast } from "@/components/ui/toast";
+import { isAgentToolChainDepth, MAX_AGENT_TOOL_CHAIN_DEPTH, MIN_AGENT_TOOL_CHAIN_DEPTH } from "@/lib/agent-tool-limits";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useMotionPrefs } from "@/hooks/useMotionPrefs";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/primitives";
@@ -334,6 +335,8 @@ const SETTING_INDEX: SettingIndexEntry[] = [
   { id: "compaction-methods", tab: "intelligence", sectionKey: "settingsConfig.contextCompaction", labelKey: "settingsConfig.compactionMethods", descKey: "settingsConfig.compactionMethodsDesc", fallbackSection: "Context Compaction", fallbackLabel: "Compaction Method Order", fallbackDesc: "Preferred fallback order for automatic context maintenance.", scope: "Native OMP" },
   { id: "compaction-threshold", tab: "intelligence", sectionKey: "settingsConfig.contextCompaction", labelKey: "settingsConfig.compactionThreshold", descKey: "settingsConfig.compactionThresholdDesc", fallbackSection: "Context Compaction", fallbackLabel: "Compaction Threshold", fallbackDesc: "Percent of the context window that triggers automatic compaction.", scope: "Native OMP" },
   { id: "compact-mid-turn", tab: "intelligence", sectionKey: "settingsConfig.contextCompaction", labelKey: "settingsConfig.compactMidTurn", descKey: "settingsConfig.compactMidTurnDesc", fallbackSection: "Context Compaction", fallbackLabel: "Compact Mid-Turn", fallbackDesc: "Check context limits between tool execution steps.", scope: "Native OMP" },
+  // Advisor
+  { id: "advisor-enabled", tab: "intelligence", sectionKey: "settingsConfig.advisor", labelKey: "settingsConfig.advisorEnabled", descKey: "settingsConfig.advisorEnabledDesc", fallbackSection: "Advisor", fallbackLabel: "Enable Advisor", fallbackDesc: "New sessions start with Advisor on. The advisor reviews the work independently without changing code.", scope: "Native OMP" },
   // Memory & Auto-Learn
   { id: "memory-backend", tab: "intelligence", sectionKey: "settingsConfig.memoryAutoLearn", labelKey: "settingsConfig.memoryBackend", descKey: "settingsConfig.memoryBackendDesc", fallbackSection: "Memory & Auto-Learn", fallbackLabel: "Memory Backend", fallbackDesc: "Where durable knowledge is stored across sessions.", scope: "Native OMP" },
   { id: "enable-auto-learn", tab: "intelligence", sectionKey: "settingsConfig.memoryAutoLearn", labelKey: "settingsConfig.enableAutoLearn", descKey: "settingsConfig.enableAutoLearnDesc", fallbackSection: "Memory & Auto-Learn", fallbackLabel: "Enable Auto-Learn", fallbackDesc: "Capture reusable lessons after completed runs.", scope: "Native OMP" },
@@ -356,6 +359,7 @@ const SETTING_INDEX: SettingIndexEntry[] = [
   // System & Updates
   { id: "auto-resume-sessions", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.autoResumeSessions", descKey: "settingsConfig.autoResumeSessionsDesc", fallbackSection: "System", fallbackLabel: "Resume running sessions after a restart", fallbackDesc: "When omp-web restarts while agents are working, restart those sessions and ask each agent to continue the same task from the persisted session context without repeating completed side effects. Work in progress at the moment of the restart, such as a running command, is lost.", scope: "UI" },
   { id: "agent-tools-cross-session", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.agentTools", descKey: "settingsConfig.agentToolsDesc", fallbackSection: "System", fallbackLabel: "Agent tools (cross-session)", fallbackDesc: "Allow cross-session tools and GitHub tools for watching and reading issues and pull requests, writing comments and threads, and managing Actions workflow runs. Requires the GitHub CLI (gh) installed and logged in on this server." },
+  { id: "agent-tool-chain-depth", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.agentToolChainDepth", descKey: "settingsConfig.agentToolChainDepthDesc", fallbackSection: "System", fallbackLabel: "Agent-to-agent chain limit", fallbackDesc: "How many times sessions may pass a message on to each other with new_session or send_to_session before the chain is stopped as a loop. A message you send to a session starts its count again. 0 turns the limit off; the rate limit of 20 calls a minute per session still applies." },
   { id: "github-writes-unasked", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.githubWritesUnasked", descKey: "settingsConfig.githubWritesUnaskedDesc", fallbackSection: "System", fallbackLabel: "Allow agent GitHub writes without asking", fallbackDesc: "Let agents post comments, reply in review threads and resolve threads through this server's gh login without a confirmation each time. Off: each of those comment and thread writes asks in the session first." },
   { id: "github-actions-dispatch", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.githubActionsDispatch", descKey: "settingsConfig.githubActionsDispatchDesc", fallbackSection: "System", fallbackLabel: "Dispatch workflows", fallbackDesc: "Choose whether agents may start GitHub Actions workflows." },
   { id: "github-actions-cancel", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.githubActionsCancel", descKey: "settingsConfig.githubActionsCancelDesc", fallbackSection: "System", fallbackLabel: "Cancel workflow runs", fallbackDesc: "Choose whether agents may cancel running GitHub Actions workflows." },
@@ -446,6 +450,10 @@ function SettingsSubsection({ title, description, isMobile, first = false, child
 function AutoResumeSessionsSetting() {
   const { t } = useI18n();
   const [enabled, setEnabled] = useState<boolean | null>(null);
+  // While a save is in flight the toggle is disabled, like the notification
+  // toggles below: two overlapping PUTs can resolve out of order and leave
+  // the UI showing the opposite of the server value.
+  const [saving, setSaving] = useState(false);
   useEffect(() => {
     let alive = true;
     fetch("/api/web-settings")
@@ -455,8 +463,10 @@ function AutoResumeSessionsSetting() {
     return () => { alive = false; };
   }, []);
   const change = async (next: boolean) => {
+    if (saving) return;
     const previous = enabled;
     setEnabled(next);
+    setSaving(true);
     try {
       const res = await fetch("/api/web-settings", {
         method: "PUT",
@@ -467,11 +477,13 @@ function AutoResumeSessionsSetting() {
     } catch (error) {
       setEnabled(previous);
       toast.error(t("settingsConfig.autoResumeSessionsSaveFailed"), error instanceof Error ? error.message : String(error));
+    } finally {
+      setSaving(false);
     }
   };
   return (
     <NativeSetting searchId="auto-resume-sessions" label={t("settingsConfig.autoResumeSessions")} description={t("settingsConfig.autoResumeSessionsDesc")}>
-      <ToggleSwitch checked={enabled === true} disabled={enabled === null} onChange={(next) => void change(next)} />
+      <ToggleSwitch checked={enabled === true} disabled={enabled === null || saving} onChange={(next) => void change(next)} />
     </NativeSetting>
   );
 }
@@ -481,6 +493,13 @@ function AutoResumeSessionsSetting() {
 function AgentToolsSetting() {
   const { t } = useI18n();
   const [enabled, setEnabled] = useState<boolean | null>(null);
+  // While a save is in flight the toggle is disabled, like the notification
+  // toggles below: two overlapping PUTs can resolve out of order and leave
+  // the UI showing the opposite of the server value. This one is a security
+  // boundary — a user who believes they turned cross-session agent tools off
+  // while the server left them on has silently granted agents those tools —
+  // so a second click must wait for the first save to settle.
+  const [saving, setSaving] = useState(false);
   useEffect(() => {
     let alive = true;
     fetch("/api/web-settings")
@@ -490,8 +509,10 @@ function AgentToolsSetting() {
     return () => { alive = false; };
   }, []);
   const change = async (next: boolean) => {
+    if (saving) return;
     const previous = enabled;
     setEnabled(next);
+    setSaving(true);
     try {
       const res = await fetch("/api/web-settings", {
         method: "PUT",
@@ -502,11 +523,13 @@ function AgentToolsSetting() {
     } catch (error) {
       setEnabled(previous);
       toast.error(t("settingsConfig.agentToolsSaveFailed"), error instanceof Error ? error.message : String(error));
+    } finally {
+      setSaving(false);
     }
   };
   return (
     <NativeSetting searchId="agent-tools-cross-session" label={t("settingsConfig.agentTools")} description={t("settingsConfig.agentToolsDesc")}>
-      <ToggleSwitch checked={enabled === true} disabled={enabled === null} onChange={(next) => void change(next)} />
+      <ToggleSwitch checked={enabled === true} disabled={enabled === null || saving} onChange={(next) => void change(next)} />
     </NativeSetting>
   );
 }
@@ -663,6 +686,100 @@ function GithubActionsPermissionsSetting() {
       />
     </NativeSetting>
   ));
+}
+
+/** Server-side omp-web setting (lib/web-settings.ts agentToolChainDepth): the cross-session loop cap (#591), 0 for none. */
+function AgentToolChainDepthSetting() {
+  const { t } = useI18n();
+  // The saved value; undefined until loaded.
+  const [saved, setSaved] = useState<number | undefined>(undefined);
+  // What the field shows while it is being edited; saved on blur or Enter.
+  const [draft, setDraft] = useState("");
+  // Blocks a second change until the save lands: two PUTs in flight could finish out of order.
+  const [saving, setSaving] = useState(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  // The server's value, or undefined (the field stays disabled) when it cannot be read.
+  const load = async (): Promise<number | undefined> => {
+    try {
+      const res = await fetch("/api/web-settings");
+      const data = res.ok ? (await res.json()) as { agentToolChainDepth?: number } : null;
+      return typeof data?.agentToolChainDepth === "number" ? data.agentToolChainDepth : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const show = (value: number | undefined) => {
+    if (!mounted.current) return;
+    setSaved(value);
+    setDraft(value === undefined ? "" : String(value));
+  };
+  useEffect(() => {
+    void load().then((value) => { if (value !== undefined) show(value); });
+  }, []);
+  const commit = async () => {
+    if (saved === undefined || saving) return;
+    const next = draft.trim() === "" ? Number.NaN : Number(draft);
+    // An out-of-range or fractional entry goes back to the saved value rather than reaching the server.
+    if (!isAgentToolChainDepth(next)) {
+      setDraft(String(saved));
+      return;
+    }
+    if (next === saved) {
+      setDraft(String(saved));
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await fetch("/api/web-settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agentToolChainDepth: next }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setSaved(next);
+      setDraft(String(next));
+    } catch (error) {
+      toast.error(t("settingsConfig.agentToolChainDepthSaveFailed"), error instanceof Error ? error.message : String(error));
+      // The PUT may have been saved before its answer was lost: show what the server holds, not the old value.
+      show(await load());
+    } finally {
+      if (mounted.current) setSaving(false);
+    }
+  };
+  return (
+    <NativeSetting searchId="agent-tool-chain-depth" label={t("settingsConfig.agentToolChainDepth")} description={t("settingsConfig.agentToolChainDepthDesc")}>
+      <input
+        type="number"
+        inputMode="numeric"
+        min={MIN_AGENT_TOOL_CHAIN_DEPTH}
+        max={MAX_AGENT_TOOL_CHAIN_DEPTH}
+        step={1}
+        aria-label={t("settingsConfig.agentToolChainDepth")}
+        value={draft}
+        disabled={saved === undefined || saving}
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={() => void commit()}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") event.currentTarget.blur();
+          if (event.key === "Escape" && saved !== undefined) setDraft(String(saved));
+        }}
+        style={{
+          width: 80,
+          height: "var(--control-height)",
+          padding: "0 10px",
+          border: "1px solid var(--border)",
+          borderRadius: "var(--radius-control)",
+          background: "var(--bg)",
+          color: "var(--text)",
+          fontSize: "var(--text-sm)",
+        }}
+      />
+    </NativeSetting>
+  );
 }
 
 const UPLOAD_RETENTION_CHOICES: readonly (number | null)[] = [null, 7, 30, 90];
@@ -2236,6 +2353,20 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                   </div>
                 </section>
 
+                {/* Advisor Section */}
+                <section style={{ display: "flex", flexDirection: "column", gap: 10, borderTop: "1px solid var(--border)", paddingTop: 18, width: "100%" }}>
+                  <div className="settings-section-title" style={{ fontSize: 13.5, fontWeight: 600, margin: 0 }}>{t("settingsConfig.advisor")}</div>
+                  <p style={{ margin: 0, color: "var(--text-muted)", fontSize: 12.5, lineHeight: 1.45 }}>{t("settingsConfig.advisorDesc")}</p>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 4, width: "100%" }}>
+                    <NativeSetting searchId="advisor-enabled" label={t("settingsConfig.advisorEnabled")} description={t("settingsConfig.advisorEnabledDesc")} scope="Native OMP">
+                      <ToggleSwitch
+                        checked={nativeSettings?.advisor?.enabled ?? false}
+                        onChange={(checked) => patchSection("advisor", { enabled: checked })}
+                      />
+                    </NativeSetting>
+                  </div>
+                </section>
+
                 {/* Memory & Auto-Learn Section */}
                 <section style={{ display: "flex", flexDirection: "column", gap: 10, borderTop: "1px solid var(--border)", paddingTop: 16 }}>
                   <div style={{ fontSize: "calc(13px * var(--ui-font-scale-lg, 1))", fontWeight: 600 }}>{t("settingsConfig.memoryAutoLearn")}</div>
@@ -2362,7 +2493,7 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                     </NativeSetting>
                   </div>
                 )}
-                {panelsUnavailable ? remoteUnavailable : <McpConfig cwd={panelCwd} sessionId={sessionId} liveOnly={remoteHost} />}
+                {panelsUnavailable ? remoteUnavailable : <McpConfig key={panelCwd ?? ""} cwd={panelCwd} sessionId={sessionId} liveOnly={remoteHost} />}
                 {!cwd && <p style={{ margin: 0, color: "var(--text-muted)", fontSize: 12 }}>{t("settingsConfig.selectWorkspaceForMcp")}</p>}
               </div>
             )}
@@ -2471,6 +2602,8 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                 <AutoResumeSessionsSetting />
 
                 <AgentToolsSetting />
+
+                <AgentToolChainDepthSetting />
 
                 <GithubWritesSetting />
 

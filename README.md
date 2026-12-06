@@ -75,6 +75,11 @@ ompweb provides a browser workspace for your local omp runtime: session browsing
 | Mobile: Rosé Pine<br>![](screenshots/screenshot-theme-rose-pine-mobile.png) | Mobile: Rosé Pine Dawn<br>![](screenshots/screenshot-theme-rose-pine-dawn-mobile.png) |
 </details>
 
+## Requirements
+
+- Nothing else for omp: ompweb runs its own [omp](https://github.com/can1357/oh-my-pi) build, `ompweb-omp`, which reads your `~/.omp` settings, auth and sessions. It is built and released by the [oh-my-pi fork](https://github.com/ompweb-dev/oh-my-pi/releases), not by ompweb. Every install (npm, npx or the single binary) downloads the `ompweb-omp` of the fork release its ompweb version pins (`omp-runner.json`) the first time it starts, checks its SHA-256 and keeps it (beside the single binary, otherwise in `~/.omp/agent/omp-web/omp/<version>/<release tag>/`); `ompweb fetch-omp` does the same on demand. Sessions start once it is there. It exists for linux-x64, linux-arm64, darwin-x64, darwin-arm64 and windows-x64; on any other platform (Linux on musl, Windows on Arm, FreeBSD) ompweb cannot start sessions. A machine that cannot reach GitHub needs `OMP_WEB_OMP_BIN` pointing at a copy of that release's `ompweb-omp-<os>-<arch>`
+- Node.js `>= 24`. The server runs on [Bun](https://bun.sh), which installs automatically as a dependency of the npm package (a Bun on your `PATH` is used if the bundled one is missing)
+
 ## 🐳 Running in Docker
 
 It can also run inside Docker (Linux): the `docker-compose.yaml` at the repository root builds the image, mounts the repository, and maps the launcher ports. Start it with a single command:
@@ -251,14 +256,132 @@ session you are viewing. Clicking a notification opens its session.
 Completion notifications use omp's `prompt_result` and `session_settled` RPC
 frames (omp 18.3.1 or later).
 
-## Two services: the web server and the local daemon
+## GitHub agent tools
+
+With **Agent tools** enabled and `gh` logged in on the web server, agents can
+watch pull requests, issues and specific GitHub Actions runs. Pass a run URL such
+as `https://github.com/OWNER/REPO/actions/runs/ID` to `watch_github`; status and
+attempt changes arrive in the session, followed by the final conclusion. The
+watch ends after completion. Runs that already completed are not registered.
+Watches survive server restarts and use the existing 20-watch limit per session.
+
+Automatic updates contain metadata only, not workflow names, job names or logs.
+Use `github_read` with the same URL for run details (`include: ["summary"]`) or
+jobs (`include: ["checks"]`), and `unwatch_github` to stop watching. Run comments,
+other read parts, and subscriptions to future runs of a workflow are not supported.
+Remote sessions use the same per-repository read confirmation as PRs and issues.
+
+For manual runs, use `github_workflow_list` to discover workflows and
+`github_workflow_read` with a branch or tag to inspect dispatch inputs.
+`github_workflow_dispatch` takes `repo`, `workflow`, `ref` and optional `inputs`,
+and returns the exact created run ID and URL. Pass that URL to `watch_github`.
+`github_run_list` finds existing runs; `github_run_cancel` requests cancellation;
+`github_run_rerun` requests all or failed jobs, or a specific job and its dependents.
+A rerun retains its run ID: read until the new attempt appears before watching it.
+
+Settings → System controls dispatch, cancellation and rerun independently:
+**Blocked**, **Ask each time** (default), or **Allow without asking**.
+The comment-writing switch does not authorize these operations. These controls
+limit agent actions through omp-web, not the server account's GitHub privileges.
+GitHub refusals retain the reported reason and available permission, SSO or
+rate-limit evidence; a 403 alone is not treated as a missing token scope.
+Fine-grained credentials need Actions write for these mutations; classic/OAuth
+credentials use `repo`. The classic `workflow` scope is for editing workflow
+files, not dispatching them. omp-web does not change credentials automatically.
+
+Mutation requests are recorded before sending and are never automatically
+replayed after an uncertain result. Inspect the existing runs before issuing a
+new dispatch or rerun. Confirmation inputs and explicit workflow reads are not
+secret channels: do not pass credentials as workflow inputs.
+
+## Quick Start
+
+**Run directly without installing:**
+
+```bash
+npx @Splinterjke/ompweb@latest
+```
+
+or
+```bash
+nix run github:ompweb-dev/ompweb
+```
+
+**Or install globally:**
+
+```bash
+npm install -g @Splinterjke/ompweb
+ompweb
+```
+
+**Or download the single binary** (no Node or npm): see [Single binary](#single-binary).
+
+Open [http://127.0.0.1:30177](http://127.0.0.1:30177) in your browser.
+
+### CLI Options
+
+```bash
+ompweb --port 8080                         # Custom port
+ompweb --hostname 0.0.0.0                  # Listen on network
+ompweb hash-password                       # Print the value for OMP_WEB_PASSWORD_HASH
+ompweb fetch-omp                           # Download the pinned ompweb-omp from its fork release (SHA-256-checked) if it is missing
+ompweb preflight                           # Start the session omp once (as a new session would) and wait for its hello; exit 1 says why it failed
+ompweb --no-open                           # Don't auto-open the browser
+ompweb --help                              # Show help
+ompweb --version                           # Show version
+```
+
+### Password protection
+
+omp-web **never passes a plaintext password to the server**, because every
+`omp` session inherits the server's environment: an agent running `env` would
+print the password into its session file and send it to the model provider.
+`--password` stops `ompweb` at startup. An `OMP_WEB_PASSWORD` still works for
+now: `ompweb` hashes it at startup, keeps it out of the server's environment,
+and logs a warning with the hash to put in `OMP_WEB_PASSWORD_HASH` instead.
+Switch soon: agents can still read the plaintext from the `ompweb` launcher
+process, and each start makes a new hash, so every restart signs all browsers
+out. Setting both variables stops `ompweb`; remove `OMP_WEB_PASSWORD`.
+
+Generate a hash instead and give that to the server:
+
+```bash
+ompweb hash-password                       # asks twice, input hidden
+echo "a-long-random-password" | ompweb hash-password   # or pipe it in
+
+OMP_WEB_PASSWORD_HASH='scrypt$15$8$1$…' ompweb
+```
+
+`ompweb hash-password` reads the password from stdin — never from a command
+line argument — so it stays out of your shell history and out of `ps` output.
+The hash is scrypt (N = 2^15, r = 8, p = 1) with a fresh 16-byte salt, printed
+in the self-describing form `scrypt$<ln>$<r>$<p>$<salt>$<digest>`. Anyone who
+reads the hash cannot sign in with it, and it cannot be turned back into the
+password.
+
+Sessions are not signed with the password hash. A random signing key is created
+on first start in `~/.omp/agent/omp-web/web-auth-secret.json` (mode `0600`) and
+mixed with the hash, so changing the password still signs everyone out while the
+stored hash alone is never enough to forge a session.
+
+### Behind a reverse proxy
+
+Forward WebSocket upgrades on `/api/events/link` (browsers), `/api/hosts/link` (application traffic) and `/api/hosts/maintenance` (host management and recovery); without the browser upgrade, the browser falls back to server-sent events after a few seconds. In nginx that means `proxy_http_version 1.1;`, `proxy_set_header Upgrade $http_upgrade;`, `proxy_set_header Connection "upgrade";`, and a `proxy_read_timeout` well above 30 s.
+
+Hosts that [use the server's provider logins](#use-the-servers-provider-logins-on-a-host) also call `/api/hosts/broker/`, authenticated by their host token. That path must reach ompweb without the proxy's own authentication (a proxy login page or `auth_request` would block the daemon), without response buffering (it carries a long-lived event stream; in nginx, `proxy_buffering off;`) and without redirects.
+
+Cluster members also fetch this machine's omp configuration from `/api/hosts/cluster-config/manifest` and `/api/hosts/cluster-config/file/<hash>` (exactly these two paths, `<hash>` being 64 hexadecimal digits), authenticated by their host token and answering members only. Unlike the broker's prefix, they must be reachable at exactly these paths, without the proxy's own authentication and without redirects.
+
+A server-sent-events client keeps its stream alive with a comment frame every 30 s by default; `GET /api/events?heartbeat=<seconds>` (15 to 110) chooses another interval for that connection. A value outside that range falls back to the 30 s default. The proxy's read timeout must stay above the interval the client asks for: nginx's default `proxy_read_timeout` is 60 s, so a client selecting 110 s needs a timeout above 110 s (for example `proxy_read_timeout 120s;`), or the proxy drops the idle stream before its first keep-alive. `GET /api/app-info` tells a native client whether the server supports the query.
+
+### Two services: the web server and the local daemon
 
 ompweb runs this machine's `omp` sessions through a small daemon, `ompweb host`,
 linked to the web server over loopback.
 
-**Running ompweb** (`ompweb` in a terminal, or `npx @kahme247/ompweb@latest`) does
+**Running ompweb** (`ompweb` in a terminal, or `npx @Splinterjke/ompweb@latest`) does
 not start the daemon itself, so nothing runs `ompweb host`: keep `ompweb host`
-(with npx: `npx @kahme247/ompweb@latest host`) running in a second terminal.
+(with npx: `npx @Splinterjke/ompweb@latest host`) running in a second terminal.
 Without it "This machine" stays offline. The web server writes
 the daemon's link when it starts, so start the web server first.
 
@@ -278,6 +401,118 @@ the daemon's link when it starts, so start the web server first.
 - **Development:** `npm run dev` does not take the daemon: only the production web
   server writes the daemon's `host.json`, so "This machine" shows offline in dev
   and the daemon stays linked to your installed ompweb.
+
+
+### Cluster members use this machine's omp configuration
+
+A cluster session can run on any member, and each member runs it with this machine's omp
+configuration: the models, MCP servers, skills, task agents, rules and plugins do not depend on
+the member chosen. A change made here, in Settings or on disk, reaches the members within about
+a minute without any action on them, and before every session start on a member. A host outside
+the cluster keeps its own configuration, managed on that machine.
+
+- **What is mirrored:** from this machine's omp agent directory (`~/.omp/agent`): `config.yml`
+  (without the keys below), `models.yml`, `mcp.json`, `.mcp.json`, `AGENTS.md`, `RULES.md`,
+  `SYSTEM.md`, `APPEND_SYSTEM.md`, `TITLE_SYSTEM.md`, `secrets.yml`, `.env`, and the directories
+  `skills/`, `agents/`, `rules/`, `instructions/`, `commands/`, `prompts/`, `hooks/`,
+  `extensions/` and `tools/`. Also `~/.agents/skills/` (where Settings installs skills), the
+  agent environment variables of **Settings → System**, and the set of installed plugins with
+  whether each is enabled. A mirrored directory becomes equal to this machine's: a file that
+  exists only on the member is removed from it. `node_modules` and `.git` directories are left
+  out. The member's backup holds only what the host had when it joined; a file added or edited
+  on the member afterwards is deleted at the next apply, not backed up.
+- **What is not mirrored:** `lsp.json`, `ssh.json`, themes, key bindings, sessions, history,
+  `agent.db`, caches and `secret-placeholder.key`; configuration inside a repository (`.omp/`
+  travels with the checkout); named omp profiles (a cluster project that names a profile runs
+  with that profile's own files on each member); and programs: an MCP server's command, a
+  language server or a local model engine that exists only on this machine is not installed on
+  members.
+- **Settings that stay the member's own:** `shellPath`, `python.interpreter`, `browser.*`,
+  `worktree.base`, `plan.autosaveDir`, `shellMinimizer.settingsPath`, `mnemopi.dbPath`,
+  `workspace.additionalDirectories`, `skills.customDirectories`, `extensions`, `images.urls.*`,
+  `providers.tinyModelDevice`, `providers.tinyModelDtype`, `tts.*`, `stt.*`, `tui.*`,
+  `terminal.*`, `lsp.*` and `auth.broker.*`. A member keeps its own value for each of them as
+  it was when the host joined, or none; a change made on the member afterwards is reset at the
+  next apply.
+- **Limits:** a file over 5 MiB, a configuration over 50 MiB in all, or so many files that their
+  list is over 5 MiB, is not mirrored at all: this machine serves no configuration, a cluster
+  session start on a member is refused (409 `cluster_config_invalid`), placement skips every
+  member, and **Settings → Hosts** names the file that is over, or says there are too many
+  files. A `config.yml` that is not a YAML map or a file that cannot be read does
+  the same. Each download a member makes (the list of files, and each file) must finish within
+  30 s, body included; a 5 MiB file needs roughly 1.4 Mbit/s, and a member on a slower link
+  does not update.
+- **When a member applies it:** after joining; when it is behind this machine's version
+  (checked every 30 s and at each cluster session start on a member; a new version found
+  either way is sent to every member at once); and before every session start on the member, which waits for it. The
+  files are written whole or not at all: a failure leaves the previous version in place. Every
+  cluster session start carries this machine's version, and a start that must run on that
+  member (a resumed session, a project pinned to its node) is refused with the reason when the
+  files cannot be applied; new cluster sessions are placed only on members that have this
+  machine's current configuration and plugins. A session recovered after a daemon restart, or
+  started by another ompweb server, runs on whatever is on the member's disk at that moment.
+  Sessions already running are not restarted. The applied files are readable by the daemon's
+  user only.
+- **Plugins:** after the files, the member runs `omp plugin` itself to install what it lacks
+  (this needs `bun` and network access on the member), uninstall what this machine does not
+  have, and match each plugin's enabled state. npm plugins
+  are pinned to this machine's version; a marketplace plugin has no version pin in omp, so one
+  already installed counts as matching. A session start does not wait for its own version's
+  plugins, but a start that needs a new version waits behind a plugin job that is still running
+  (up to 5 minutes for each install). A new version with the same plugins keeps the member
+  current while its plugins are checked again. A failed install
+  leaves the member not current, so placement skips it; it is retried about every 30 s and
+  Settings shows omp's message.
+- **Joining:** needs link protocol 10 on the host. Before the first apply, the host's own
+  version of every mirrored file and directory moves to `<agent dir>/omp-web/own-config/` on
+  the host, with its plugin list and agent environment variables; the join dialog says the host
+  receives this machine's configuration, API keys and environment values included, in place of
+  its own until it leaves. A host holds one ompweb server's configuration at
+  a time: a host already in another server's cluster cannot join (409 `host_in_other_cluster`)
+  and must leave that cluster first. If the host also runs sessions for another ompweb server
+  (as a standalone host there), they run on this server's configuration for as long as the host
+  is a member here.
+- **Changes made on a member** to a mirrored file are overwritten at the next apply; change the
+  configuration here. An apply is refused when `~/.agents` is a symbolic link on the member:
+  replace it with a real directory. The
+  mirrored directories, the staging area and the backup must be on one filesystem.
+- **Leaving:** the daemon removes the mirrored files, moves its backup into place, puts back
+  its agent environment variables, and reinstalls its own plugins as far as omp allows. Its own
+  `config.yml` is its own file again. If putting its configuration back fails, Settings says so
+  and the restore is retried while the host is linked, also for a host that was offline when it
+  left. A member that is revoked gets its own omp configuration back from its daemon: at once if
+  the daemon is connected, otherwise the next time it reaches this machine (and is refused). A session start
+  that races a leave is refused. This machine is the master: nothing is
+  mirrored to it and nothing of it is backed up.
+- **Settings:** each member's line in **Settings → Hosts** shows *same as the master*,
+  *updating…*, *failed* with the reason, *held by another ompweb server*, or that the host needs
+  an update, and the MCP server commands in the mirrored files that are not installed there.
+  When this machine's configuration cannot be mirrored, one message names the file, and no
+  member line says *updating…*. For a session or project of the cluster, the Models, settings, MCP, Skills, Plugins and Agents
+  screens say that changes apply to every member, and so does **Settings → System** next to the
+  agent environment variables. For a session on another member they act on
+  this machine's user-level configuration, which the member runs; that session's and project's
+  own configuration is not shown there. MCP shows that session's live status, read from the
+  process where it runs, and cannot change it; MCP toggles, reload and Skills diagnostics for
+  the session are not available there.
+- **API:** `GET /api/plugins`, `POST /api/plugins`, `GET /api/skills`, `POST /api/skills/check`
+  and `POST /api/skills/update` accept a request without `cwd` and then act on the user level
+  only (a project-scope change still needs a `cwd`). `GET /api/mcp?sessionId=…&attach=1` reads
+  the live MCP status of a session that is already running and never starts one.
+- **Security:** the configuration contains secrets: API keys in `models.yml` and `.env`, MCP
+  server environments and headers, tokens in `config.yml` and the values in `secrets.yml`. They
+  are written to every member's disk, readable by the daemon's user only; a member can already
+  read this machine's provider logins, and this adds the rest. Hooks, extensions, custom tools
+  and plugins are code: this machine's code runs on every member; this machine can already
+  start omp with full tool access there. Nothing flows the other way:
+  a member cannot change this machine's configuration, and the routes only serve members,
+  checked on every request, and stop answering a host the moment it leaves or is revoked.
+- **Differences that remain:** a provider in `models.yml` that points at this machine's own
+  address (for example `http://127.0.0.1:11434`) points at the member's own address there, so a
+  local engine has to run on each member or be given an address they can all reach. An API key
+  written as an environment-variable name or as a `!command` resolves on the member: the
+  variable or command must exist there (variables set in Settings → System or in the mirrored
+  `.env` do). MCP servers started by a command need that command on each member.
 
 ## 🖥️ Run sessions on another machine
 
@@ -401,6 +636,22 @@ Notes:
   or reboots, run `ompweb host` under a supervisor of your choice that restarts it
   after failure.
 
+
+### Use the server's provider logins on a host
+
+By default a host uses its own omp logins. Turn on **Use this server's provider logins** for a host in **Settings → Hosts** and the sessions started there use the logins stored on the ompweb server instead, so you log in to a provider once. The setting is per host and off by default; turning it on asks for confirmation. This machine does not have it, because it already uses the server's logins.
+
+- **What is shared:** the provider logins stored on the server (OAuth logins and stored API keys). The server runs `omp auth-broker serve` for this and starts it on the first request; it stops after 5 minutes without one.
+- **When a change reaches a host:** every omp process started after a login or logout on the server uses it. A running process picks it up the next time it is used, because omp stops listening for updates after 20 seconds without activity and resumes on its next use. A running process keeps the access tokens and API keys it has already loaded until it ends.
+- **What is not shared:** custom providers in `models.yml`, API keys set through environment variables (a host's own environment keys still apply there), and omp settings. A cluster member does get these from this machine: see [Cluster members use this machine's omp configuration](#cluster-members-use-this-machines-omp-configuration).
+- **Requirements:** the server's own `omp` must provide `omp auth-broker`. The host's daemon must speak link protocol 9 and its `omp` must be 15.13.1 or newer; otherwise starting a session on that host is refused with a message naming what to update. It never falls back to the host's own stored logins. Joining a session that is already running is not refused. The setting applies to omp processes started after you change it.
+- **What the host can read:** the current access token of every OAuth login and every stored API key, in full. A process running as the daemon's user can do the same. OAuth refresh tokens never leave the server machine, and the host cannot add or replace a login. It can mark a login disabled or rate-limited for every machine.
+- **Turning it off:** turning sharing off, or revoking the host, aborts the host's open requests to the server and refuses later ones. Access tokens the host already read stay valid until they expire, and API keys until you rotate them at the provider.
+- **Dependence on the server:** a running session asks the server whenever an access token needs a refresh, so it fails to authenticate once its token expires while the server is unreachable. An `omp` you run yourself in the host's terminal is unaffected.
+- **Troubleshooting:** when sessions on a sharing host fail at startup, check the server log for `[omp-web] broker` lines and that the reverse proxy lets `/api/hosts/broker/` through.
+
+The host token is not put in an omp process's environment. The daemon listens on a loopback port with a secret it generates at each start, gives omp that address and secret, and forwards the requests to the server with the host token.
+
 ### Keep a host running as a service
 
 These run the [single binary](#single-binary) in host mode. On Linux and Windows a
@@ -512,6 +763,24 @@ Stop it with `Stop-ScheduledTask ompweb-host`, then end the running host with
 (only this release's `ompweb.exe`; adjust the path as for `$dir`). Remove it with
 `Unregister-ScheduledTask ompweb-host`.
 
+## Features
+
+- **Interactive Chat**: Real-time streaming conversation with your local `omp` agent — tool calls, thinking levels, token counts, cost, context gauge, queue controls, and interrupt & retry.
+- **Message Copy**: Copy user messages and completed assistant replies as rendered plain text or original Markdown using the buttons below each message. Thinking, tool output, and message controls are excluded. Oversized messages that use the raw-text viewer copy their full source in either format.
+- **Queue Deletion Confirmation**: Preview and confirm before cancelling queued follow-ups or steered messages in OMP. Requires native `remove_queued_message` support; already-delivered messages cannot be recalled.
+- **Session Management**: Browse past conversations by project, fork sessions, branch within a session, archive/restore, import session files, and deep-link via URL.
+- **Draft Recovery**: Unsent text stays scoped to its conversation or new-session workspace and is restored after Back/Forward navigation or reload in the same tab when browser storage is available (up to 50 drafts). Images and file attachments remain in memory only.
+- **Live Plans & Subagents**: Collapsible panels pinned above the composer track live todo phases and running subagents (status, tool, retries, tokens/cost, nested tasks). A subagent opens like a session, with its transcript and history recovery.
+- **Tool Preset Picker**: Choose the toolset for new sessions in the composer — `none` / `default` (`read,bash,edit,write`) / `full` (all tools including subagents). Persists to localStorage.
+- **File Explorer & Previews**: Browse workspaces side-by-side with chat; preview code, markdown, Mermaid, images, audio, PDFs, and diffs with allow-listed access.
+- **Git Worktree Support**: Create, switch, and manage Git worktrees directly from the sidebar; sessions and file roots stay grouped by project.
+- **Remote Hosts**: Link other machines (for example a MacBook) and run sessions there from one ompweb. The sidebar groups sessions by host. See [Run sessions on another machine](#run-sessions-on-another-machine).
+- **Usage & Analytics**: Dashboard in **Settings → Usage** for tokens, costs, cache savings, and breakdowns by provider / model / day / project with SQLite persistence.
+- **Notifications**: Desktop and mobile (PWA) notifications for finished tasks, questions waiting for an answer, failed runs, and automatic model switches, with Web Push when served over HTTPS. See [Notifications](#notifications).
+- **Web-based Settings**: Interface & Behavior, Safety & Approvals, AI Model Defaults, API Keys & Providers, Usage, Agent & Intelligence (advisor, memory, compaction), Agents, Extensions & Tools (MCP, skills, plugins), Hosts, Notifications, Skill Hub, Remote Access, OMP Native settings, Diagnostics & Recovery, System.
+- **Slash Commands & Shortcuts**: Quick prompts (`/plan`, `/review`, `/fix`, `/test`, etc.), `⌘K` / `Ctrl+K` palette, and model/reasoning cycling.
+- **UI Themes & Localization**: 40 bundled themes (light/dark, warm paper, `omp` midnight and friends) selectable from the Theme Palette with per-theme mobile previews, chat font size & interface scale, with full English, Chinese (简体中文), Japanese (日本語) and Russian (Русский) translations.
+
 ## 🛠️ Environment variables
 
 | Variable | Description | Default / Example |
@@ -524,7 +793,7 @@ Stop it with `Stop-ScheduledTask ompweb-host`, then end the running host with
 | `OMP_WEB_NO_OPEN` | Skip opening browser automatically | `0` (`1` to skip) |
 | `OMP_WEB_DISABLE_AUTOUPDATE` | Set to `1` to disable update checks and in-app updates; restart after changing | `0` |
 | `OMP_WEB_NAME` | Name shown in browser tabs and installed-app names. `url`, `host` or `domain` (any case) uses the hostname the browser connected to, without port; localhost and IP addresses keep `omp web`. Any other value is used as-is. Restart after changing | `omp web` |
-| `OMP_WEB_OMP_BIN` | Path to `omp` binary if not on `PATH` | _auto-detected_ |
+| `OMP_WEB_OMP_BIN` | Path to an `ompweb-omp` build to use instead of the fetched one: a copy of the fork release's `ompweb-omp-<os>-<arch>` on a machine that cannot reach GitHub, or this checkout's own `runner/` build. A stock `omp` does not work: it does not speak ompweb's channel | _the fetched `ompweb-omp`_ |
 | `PI_CODING_AGENT_DIR` | Custom omp agent directory | `~/.omp/agent` |
 | `OMP_WEB_STT_ENDPOINT` | OpenAI-compatible transcription endpoint URL. Leave unset to transcribe with `OMP_WEB_STT_MODEL` through omp's own credentials | _None_ |
 | `OMP_WEB_STT_KEY` | Optional API key for the STT endpoint | _None_ |
@@ -534,6 +803,22 @@ Stop it with `Stop-ScheduledTask ompweb-host`, then end the running host with
 
 **`OMP_WEB_NAME` and installed apps.** An installed app (PWA) is usually named after the page it was installed from. If you later change `OMP_WEB_NAME`, or reach omp-web through a different address while `OMP_WEB_NAME` is `url`, `host` or `domain`, your operating system may rename the installed app as well. Leave `OMP_WEB_NAME` empty, or set a name that identifies this omp-web server whatever domain name or address is used to reach it.
 
+## Development
+
+```bash
+git clone https://github.com/Splinterjke/ompweb.git
+cd ompweb
+npm install
+npm run fetch-omp   # ompweb's omp runner (from the fork release omp-runner.json pins), where the dev server finds it
+npm run dev
+```
+
+The dev server runs at [http://127.0.0.1:30178](http://127.0.0.1:30178). It needs
+the runner `npm run fetch-omp` downloaded (once per pin); `npm run smoke` and `npm run build:binary` download theirs themselves.
+
+A dev server does not take over the local daemon: only the production web
+server writes the daemon's `host.json`, so "This machine" shows offline in dev
+and the daemon stays linked to your installed ompweb.
 
 `npm run dev` runs the server with Bun hot reload. `npm run build` bundles the browser app into `dist/`, and `npm start` serves it on port 30177 (`npm run smoke` checks the result). `npm run dev:lan` binds the dev server to all interfaces. `npm run build:binary` builds the [single binary](#single-binary) for this machine into `release/` (`-- --target bun-linux-arm64` and the like for another platform; `npm run smoke -- --binary release/ompweb-linux-x64/ompweb` checks it).
 

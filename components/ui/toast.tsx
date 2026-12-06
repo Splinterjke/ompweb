@@ -15,6 +15,7 @@ import { Toast } from "@base-ui/react/toast";
 import { AlertCircle, Check, Info, X } from "lucide-react";
 import { useRef, useState } from "react";
 import { useIsMobile } from "@/hooks/useIsMobile";
+import { useI18n } from "@/lib/i18n";
 import type React from "react";
 
 type ToastKind = "success" | "error" | "info";
@@ -144,10 +145,29 @@ export function clampDescriptionStyle(expanded: boolean): React.CSSProperties {
  */
 export function ClampedDescription({ children }: { children: React.ReactNode }) {
   const [expanded, setExpanded] = useState(false);
+  // Keyboard-operable, but deliberately NOT a <button>: base-ui's ToastRoot
+  // skips swipe gestures that start on a button (or [role="button"]), so a
+  // button here would silently break swipe-to-dismiss starting on the
+  // description — most of the card. A focusable span with Enter/Space
+  // handling gives keyboard users the same expand affordance, and the card's
+  // and notification row's click guards (which already skip [aria-expanded]
+  // targets) keep treating it as expandable text rather than the card/row
+  // action.
+  // The tooltip content stays non-empty in both states on purpose: the fork's
+  // Tooltip bails out to the bare child on falsy content, and that swaps the
+  // span for a different element — the keyboard affordance below would lose
+  // focus on every toggle (and upstream's keyboard-operability test asserts
+  // one stable element).
   return (
-        <Tooltip content={expanded ? undefined : "Click to expand"}>
+    <Tooltip content={expanded ? "Click to collapse" : "Click to expand"}>
       <span
+        tabIndex={0}
         onClick={() => setExpanded((v) => !v)}
+        onKeyDown={(event) => {
+          if (event.key !== "Enter" && event.key !== " ") return;
+          event.preventDefault();
+          setExpanded((v) => !v);
+        }}
         aria-expanded={expanded}
         aria-label={expanded ? undefined : "Click to expand"}
         style={clampDescriptionStyle(expanded)}
@@ -277,6 +297,8 @@ export function detailNode(detail: string): React.ReactNode {
 }
 
 function Toaster() {
+  // Aliased: the toasts.map() below binds each toast item as `t`.
+  const { t: tr } = useI18n();
   const { toasts } = Toast.useToastManager<ToastData>();
   const clickGuard = useDragClickGuard();
   const swipe = useRef<{ id: number; tracker: SwipeTracker } | null>(null);
@@ -392,7 +414,7 @@ function Toaster() {
             </Toast.Content>
             <Toast.Close
               className="toast-close-button"
-              aria-label="Dismiss"
+              aria-label={tr("toast.dismiss")}
               style={dismissButtonStyle}
             >
               <X size={12} strokeWidth={2} aria-hidden />

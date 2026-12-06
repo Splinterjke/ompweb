@@ -13,6 +13,7 @@
 export interface NavigationEntry {
   /** Session id, or null for the new-chat (composer) view. */
   sessionId: string | null;
+  subagentId?: string;
   /** The view's cwd — the session's cwd, or the new-chat cwd. */
   cwd: string | null;
   /** Host of the session or new-chat cwd; absent for this machine. */
@@ -46,7 +47,7 @@ export function createNavigationHistory(): NavigationHistory {
  */
 export function navigationEntriesEqual(a: NavigationEntry, b: NavigationEntry): boolean {
   if (a.sessionId !== b.sessionId) return false;
-  if (a.sessionId !== null) return (a.hostId ?? "local") === (b.hostId ?? "local");
+  if (a.sessionId !== null) return (a.hostId ?? "local") === (b.hostId ?? "local") && a.subagentId === b.subagentId;
   if (a.poolId || b.poolId) return a.poolId === b.poolId && a.projectId === b.projectId && a.creationId === b.creationId;
   return (a.cwd ?? null) === (b.cwd ?? null) && a.hostId === b.hostId;
 }

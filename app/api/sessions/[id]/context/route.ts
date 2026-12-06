@@ -1,9 +1,28 @@
 import { loadSessionFile } from "@/lib/omp/session-files";
 import { buildSessionContext, resolveSessionPath } from "@/lib/session-reader";
 import { getLeafEntryId } from "@/lib/omp/session-files";
-import { apiErrorResponse, opErrorResponse, resolveSessionHostOr404 } from "@/lib/api-utils";
+import { apiErrorResponse, ifNoneMatchSatisfied, opErrorResponse, resolveSessionHostOr404, strongEtag } from "@/lib/api-utils";
 import { LOCAL_HOST_ID } from "@/lib/hosts/registry";
 import { getRpcSession } from "@/lib/rpc-manager";
+
+/**
+ * Serialize once, key the validator on those exact bytes: the ETag cannot
+ * disagree with the body, and it covers everything that shapes it (branch,
+ * options, live stream snapshot) without this route needing the file's
+ * identity — which a remote host would not expose to this process.
+ */
+function jsonBodyResponse(req: Request, body: unknown, cacheControl: "no-store" | null = null): Response {
+  const text = JSON.stringify(body);
+  const etag = strongEtag(text);
+  const headers: Record<string, string> = { ETag: etag };
+  if (cacheControl) headers["Cache-Control"] = cacheControl;
+  if (ifNoneMatchSatisfied(req.headers.get("if-none-match"), etag)) {
+    return new Response(null, { status: 304, headers });
+  }
+  return new Response(text, {
+    headers: { "Content-Type": "application/json", "Content-Length": String(Buffer.byteLength(text)), ...headers },
+  });
+}
 
 export async function GET(
   req: Request,
@@ -30,7 +49,7 @@ export async function GET(
     const live = getRpcSession(id);
     if (live?.isAlive() && !(await live.host.sessionFileExists(live.sessionFile))) {
       const context = buildSessionContext([], null, { deferThinking, deferToolResultImages, includePreCompaction });
-      return Response.json({ context, leafId: null });
+      return jsonBodyResponse(req, { context, leafId: null }, "no-store");
     }
 
     // Another host owns the file: the host facade reads it there and answers
@@ -44,7 +63,7 @@ export async function GET(
         includePreCompaction,
       });
       if (!result.ok) return opErrorResponse(result);
-      return Response.json({ context: (result.value as { context?: unknown }).context, leafId: leafId ?? null });
+      return jsonBodyResponse(req, { context: (result.value as { context?: unknown }).context, leafId: leafId ?? null });
     }
 
     const filePath = await resolveSessionPath(id);
@@ -78,7 +97,7 @@ export async function GET(
     const resolvedLeafId =
       leafId && entries.some((e) => e.id === leafId) ? leafId : getLeafEntryId(entries);
 
-    return Response.json({ context, leafId: resolvedLeafId });
+    return jsonBodyResponse(req, { context, leafId: resolvedLeafId });
   } catch (error) {
     return apiErrorResponse(error);
   }

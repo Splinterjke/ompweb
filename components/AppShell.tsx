@@ -18,6 +18,7 @@ import { toast } from "./ui/toast";
 import { notificationHistory, useUnreadNotificationCount } from "@/lib/notification-history";
 import { ThemedSelect } from "./ui/primitives";
 import { ChatWindow } from "./ChatWindow";
+import { SessionTabs, type SessionTab } from "./SessionTabs";
 import { useConnectionDiagnosticsEnabled } from "@/lib/connection-diagnostics-prefs";
 import { ConnectionDiagnosticsPanel } from "./ConnectionDiagnostics";
 import { NotificationBell } from "./NotificationBell";
@@ -50,7 +51,9 @@ import { TitleCardBadge } from "./TitleCardBadge";
 import { normalizeLocalPath } from "@/lib/file-links";
 import type { WorkspaceFileSource } from "@/lib/workspace-types";
 import { buildAtMentionText, buildFileAtMentionsText, buildFileLineMentionText } from "@/lib/file-fuzzy";
-import { findSessionTarget, getInitialNavigation, sameSessionTarget, sessionNavigationUrl } from "@/lib/initial-navigation";
+import { findSessionTarget, getInitialNavigation, initialSessionMatches, sameSessionTarget, sessionNavigationUrl } from "@/lib/initial-navigation";
+import type { SubagentInfo } from "@/lib/subagent-types";
+import { agentLinkTarget } from "@/lib/agent-links";
 import { comparableProjectPath } from "@/lib/comparable-path";
 import { showBrowserNotification } from "@/lib/browser-notifications";
 import { foldedHostProjectKey, hostProjectKey, LOCAL_HOST_ID, remoteHostId, projectIdentity, projectTargetId } from "@/lib/project-ordering";
@@ -62,9 +65,9 @@ import { useNotifications } from "@/hooks/useNotifications";
 import type { CrossSessionHostToolCall, ManagedProject, SessionInfo, SessionTreeNode } from "@/lib/types";
 import type { ChatInputHandle } from "./ChatInput";
 import type { SessionStatsInfo } from "@/lib/pi-types";
-import type { SubagentInfo } from "@/hooks/useAgentSession";
 import { runHostTool } from "@/hooks/useAgentSession";
 import { sendAgentCommand } from "@/lib/agent-client";
+import { clearDraft } from "@/lib/draft-store";
 import { openEventStream } from "@/lib/event-stream";
 import { randomUUID } from "@/lib/random-uuid";
 import type { SettingsTab } from "./SettingsTabs";
@@ -208,6 +211,22 @@ function UpdateToastTitle() {
   const { t } = useI18n();
   return t("appShell.appUpdateAvailable");
 }
+const SESSION_TABS_STORAGE_KEY = "omp-web:session-tabs";
+
+/** Tabs the user left open, restored across reloads; validated, never trusted blindly. */
+function loadSessionTabs(): SessionTab[] {
+  try {
+    const raw = window.localStorage.getItem(SESSION_TABS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((entry): entry is SessionTab => typeof entry === "object" && entry !== null
+      && typeof (entry as SessionTab).id === "string" && (entry as SessionTab).id.length > 0
+      && ((entry as SessionTab).hostId === undefined || typeof (entry as SessionTab).hostId === "string"));
+  } catch {
+    return [];
+  }
+}
 
 
 type SessionCopyField = "file" | "id";
@@ -225,6 +244,39 @@ export function AppShell({ appName }: { appName: string }) {
   const { t, locale } = useI18n();
   const isMobile = useIsMobile();
   const [selectedSession, setSelectedSession] = useState<SessionInfo | null>(null);
+  const currentNavigation = useMemo(() => getInitialNavigation(searchParams), [searchParams]);
+  const childId = selectedSession && initialSessionMatches(selectedSession, currentNavigation) ? currentNavigation.subagentId : undefined;
+  const [roster, setRoster] = useState<{ parent: SessionInfo; agents: SubagentInfo[]; shape: string } | null>(null);
+  const onSubagentsChange = useCallback((agents: SubagentInfo[] | null) => {
+    setSubagents(agents);
+    // null = the chat unmounted (hook cleanup): keep the last roster, the
+    // Agents panel still shows the run's children and history rehydrates it.
+    if (!agents || !selectedSession) return;
+    const shape = agents.map((agent) => `${agent.id}:${agent.status}:${agent.source}`).join();
+    setRoster((prev) => prev?.parent === selectedSession && prev.shape === shape ? prev : { parent: selectedSession, agents, shape });
+  }, [selectedSession]);
+  const openChild = useMemo(() => childId
+    ? agentLinkTarget([childId], roster && selectedSession && sameSessionTarget(roster.parent, selectedSession) ? roster.agents : [])
+    : undefined, [childId, roster, selectedSession]);
+  // Sessions opened in tabs above the chat: every visited session joins, in
+  // visit order; closing a tab only forgets it here, never deletes it.
+  const [openSessionTabs, setOpenSessionTabs] = useState<SessionTab[]>(() => loadSessionTabs());
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SESSION_TABS_STORAGE_KEY, JSON.stringify(openSessionTabs));
+    } catch {
+      // Tabs still work for this page load without persistence.
+    }
+  }, [openSessionTabs]);
+  useEffect(() => {
+    const id = selectedSession?.id;
+    if (!id) return;
+    const hostId = selectedSession?.hostId;
+    setOpenSessionTabs((prev) => {
+      if (prev.some((tab) => tab.id === id && (tab.hostId ?? "local") === (hostId ?? "local"))) return prev;
+      return [...prev, { id, ...(hostId ? { hostId } : {}) }];
+    });
+  }, [selectedSession?.id, selectedSession?.hostId]);
   // The transient identity belongs to one intentional new chat, not one request attempt.
   const [newSessionCwd, setNewSessionCwd] = useState<string | null>(null);
   // Host of newSessionCwd; undefined is this machine. Every host-aware state
@@ -296,13 +348,15 @@ export function AppShell({ appName }: { appName: string }) {
   const [neverFoldActivity, setNeverFoldActivity] = useState(false);
   const [showToolCallsUnfolded, setShowToolCallsUnfolded] = useState(false);
   const [hideThinkingBlock, setHideThinkingBlock] = useState(false);
+  // Global omp `advisor.enabled`: brand-new chats start with Advisor on.
+  const [advisorDefault, setAdvisorDefault] = useState(false);
   useEffect(() => {
     // omp's own setting, so the transcript hides thinking when the TUI does.
     // Re-read on focus: the TUI or another tab may have changed it.
     const load = () => {
       fetch("/api/omp-settings")
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data: { hideThinkingBlock?: boolean } | null) => { if (data) setHideThinkingBlock(data.hideThinkingBlock === true); })
+        .then((response) => (response.ok ? response.json() : null))
+        .then((data: { settings?: { hideThinkingBlock?: boolean; advisor?: { enabled?: boolean } } } | null) => { if (data) { setHideThinkingBlock(data.settings?.hideThinkingBlock === true); setAdvisorDefault(data.settings?.advisor?.enabled === true); } })
         .catch(() => {});
     };
     load();
@@ -926,11 +980,15 @@ export function AppShell({ appName }: { appName: string }) {
     activeSelectedSessionId ? { id: activeSelectedSessionId, hostId: activeSelectedSessionHostId } : null,
   );
   const activeSettingsTabRef = useRef(settingsTab);
+  const childIdRef = useRef(childId);
+  const archiveRetryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(archiveRetryTimerRef.current), []);
   useLayoutEffect(() => {
     activeSessionIdRef.current = activeSelectedSessionId;
     activeSessionTargetRef.current = activeSelectedSessionId ? { id: activeSelectedSessionId, hostId: activeSelectedSessionHostId } : null;
     activeSettingsTabRef.current = settingsTab;
-  }, [activeSelectedSessionId, activeSelectedSessionHostId, settingsTab]);
+    childIdRef.current = childId;
+  }, [activeSelectedSessionId, activeSelectedSessionHostId, settingsTab, childId]);
   const handleSessionStatsChange = useCallback((stats: SessionStatsInfo | null) => {
     setSessionStats(stats);
   }, []);
@@ -980,14 +1038,6 @@ export function AppShell({ appName }: { appName: string }) {
     });
   }, [activeTopPanel, systemPrompt, systemPromptLoading, toggleTopPanel]);
 
-
-  // The composer's SubagentHub row selection lands in the same right-panel
-  // Agents surface as AgentsPanel's selection (detail view + workbench tab).
-  const handleSubagentSelect = useCallback((subagent: SubagentInfo) => {
-    setSelectedSubagent(subagent);
-    setWorkbenchRequestedView({ view: "agents", nonce: Date.now() });
-    setRightPanelOpen(true);
-  }, []);
 
   const handleSidebarToggle = useCallback(() => {
     if (isMobile) setActiveTopPanel(null);
@@ -1291,18 +1341,23 @@ export function AppShell({ appName }: { appName: string }) {
 
   // Same @mention format as the chat input's @ autocomplete, so the agent's
   // read tool resolves it the same way (it strips the @ prefix).
+  const insertMention = useCallback((text: string) => {
+    if (childId && selectedSession) router.replace(sessionNavigationUrl(selectedSession));
+    chatInputRef.current?.insertText(text);
+  }, [childId, selectedSession, router]);
+
   const handleAtMention = useCallback((relativePath: string, isDir: boolean) => {
-    chatInputRef.current?.insertText(buildAtMentionText(relativePath, isDir));
-  }, []);
+    insertMention(buildAtMentionText(relativePath, isDir));
+  }, [insertMention]);
 
   const handleAtMentions = useCallback((relativePaths: string[]) => {
     const mentions = buildFileAtMentionsText(relativePaths);
-    if (mentions) chatInputRef.current?.insertText(mentions);
-  }, []);
+    if (mentions) insertMention(mentions);
+  }, [insertMention]);
 
   const handleFileLineMention = useCallback((relativePath: string, startLine: number, endLine: number) => {
-    chatInputRef.current?.insertText(buildFileLineMentionText(relativePath, startLine, endLine));
-  }, []);
+    insertMention(buildFileLineMentionText(relativePath, startLine, endLine));
+  }, [insertMention]);
 
   const initialSessionId = initialNavigation.sessionId;
   const [activeCwd, setActiveCwd] = useState<string | null>(null);
@@ -1451,7 +1506,7 @@ export function AppShell({ appName }: { appName: string }) {
       .catch(() => {});
   }, []);
 
-  const handleSelectSession = useCallback((session: SessionInfo, isRestore = false) => {
+  const handleSelectSession = useCallback((session: SessionInfo, isRestore = false, subagentId?: string) => {
     // Re-picking the already-open session (sidebar double-click, palette
     // re-select, notification click) must not bump sessionKey: that remounts
     // ChatWindow, reconnects SSE, and drops the mid-run streaming view.
@@ -1460,9 +1515,15 @@ export function AppShell({ appName }: { appName: string }) {
     // without remounting the chat or disturbing its draft.
     if (isMobile && !isRestore) {
       setSidebarOpen(false);
-      requestAnimationFrame(() => chatInputRef.current?.focus());
+      if (!subagentId) requestAnimationFrame(() => chatInputRef.current?.focus());
     }
-    if (!isRestore && selectedSession && sameSessionTarget(session, selectedSession)) return;
+    if (!isRestore && selectedSession && sameSessionTarget(session, selectedSession)) {
+      if (childId !== subagentId) {
+        setActiveTopPanel(null);
+        router.replace(sessionNavigationUrl(session, subagentId));
+      }
+      return;
+    }
     setNewSessionCwd(null);
     setNewSessionPoolProject(null);
     setSelectedSession(session);
@@ -1475,6 +1536,15 @@ export function AppShell({ appName }: { appName: string }) {
       setSidebarOpen(false);
       requestAnimationFrame(() => chatInputRef.current?.focus());
     }
+    if (subagentId) setActiveTopPanel(null);
+    if (isRestore) {
+      // Suppress the redundant sessionKey bump that would come from the
+      // onCwdChange effect firing after setSelectedCwd in the sidebar. We
+      // arm the expected cwd (compared in handleCwdChange) rather than a
+      // sticky flag so a missed notification can't suppress the next
+      // genuine project switch.
+      armCwdSuppression(session.cwd);
+    }
     // The sidebar sets selectedCwd BEFORE calling onSelectSession, and its
     // change effect fires after this callback. Without suppressing it, a
     // cross-project click first selects the session, then handleCwdChange
@@ -1486,9 +1556,26 @@ export function AppShell({ appName }: { appName: string }) {
     hydrateSelectedSession(session.id);
     // Skip router.replace when restoring from the URL: the param is already correct.
     if (!isRestore) {
-      router.replace(sessionNavigationUrl(session));
+      router.replace(sessionNavigationUrl(session, subagentId));
     }
-  }, [router, isMobile, selectedSession, hydrateSelectedSession, armCwdSuppression]);
+  }, [router, isMobile, selectedSession, childId, hydrateSelectedSession, armCwdSuppression]);
+
+  const selectChild = useCallback((subagent: SubagentInfo | null) => {
+    if (!selectedSession) return;
+    setActiveTopPanel(null);
+    setSettingsTab(null);
+    if (isMobile) setSidebarOpen(false);
+    router.replace(sessionNavigationUrl(selectedSession, subagent?.id));
+  }, [selectedSession, isMobile, router]);
+
+  // Close one session tab: forget it here only, never delete the session.
+  // Closing the selected tab shows its neighbour (picked by SessionTabs), or
+  // the empty state when it was the last tab.
+  const handleCloseSessionTab = useCallback((tab: SessionTab, next: SessionInfo | null) => {
+    setOpenSessionTabs((prev) => prev.filter((entry) => !(entry.id === tab.id && (entry.hostId ?? "local") === (tab.hostId ?? "local"))));
+    if (next) handleSelectSession(next);
+    else if (selectedSession?.id === tab.id) setSelectedSession(null);
+  }, [handleSelectSession, selectedSession?.id]);
 
   const [usageDashboardOpen, setUsageDashboardOpen] = useState(false);
   const [usageDashboardTab, setUsageDashboardTab] = useState<"limits" | "models" | "projects" | "logs">("limits");
@@ -1562,13 +1649,14 @@ export function AppShell({ appName }: { appName: string }) {
     navViewVersionRef.current += 1;
     recordNavigationView({
       sessionId: navSessionId,
+      ...(childId ? { subagentId: childId } : {}),
       cwd: navSessionId ? navSessionCwd : newSessionCwd,
       ...(navHostId ? { hostId: navHostId } : {}),
       ...(!navSessionId && newSessionPoolProject ? { poolId: newSessionPoolProject.poolId, projectId: newSessionPoolProject.projectId } : {}),
       ...(!navSessionId ? { creationId: newSessionCreationId } : {}),
       ...(!navSessionId && newSessionPoolProject && newSessionCreation.initialization ? { initialization: newSessionCreation.initialization } : {}),
     });
-  }, [navSessionId, navSessionCwd, navHostId, newSessionCwd, newSessionPoolProject, newSessionCreation, newSessionCreationId, recordNavigationView]);
+  }, [navSessionId, navSessionCwd, navHostId, childId, newSessionCwd, newSessionPoolProject, newSessionCreation, newSessionCreationId, recordNavigationView]);
 
   // Resolves a history entry's session id against the live list. `null`
   // means the id is gone (entry should be dropped); "unavailable" means the
@@ -1614,7 +1702,7 @@ export function AppShell({ appName }: { appName: string }) {
         // Mobile: the workbench is full-width there, so a chat switch would
         // otherwise land behind it (see rightPanelOpen width in the render).
         if (isMobile) setRightPanelOpen(false);
-        handleSelectSession(session, false);
+        handleSelectSession(session, false, entry.subagentId);
         return;
       }
       if (direction === -1) navigationHistory.dropPeekedBack();
@@ -1672,8 +1760,8 @@ export function AppShell({ appName }: { appName: string }) {
     hydrateSelectedSession(newId, hostId);
     // This is the same conversation. Preserve ChatWindow's run/edit fences
     // and its mounted composer, including unfinished attachments and audio.
-    router.replace(sessionNavigationUrl({ id: newId, hostId }));
-  }, [router, hydrateSelectedSession, activeSelectedSessionHostId]);
+    router.replace(sessionNavigationUrl({ id: newId, hostId }, childId));
+  }, [router, hydrateSelectedSession, activeSelectedSessionHostId, childId]);
 
   const handleAgentEnd = useCallback(() => {
     setRefreshKey((k) => k + 1);
@@ -1705,8 +1793,8 @@ export function AppShell({ appName }: { appName: string }) {
       .catch(() => window.location.assign(sessionUrl));
   }, [handleSelectSession, isMobile]);
 
-  // Full-page Settings hides the chat, so its session counts as not viewed.
-  useNotifications({ sessionId: settingsTab ? null : selectedSession?.id ?? null, locale, onOpenSession: openSessionById });
+  // Full-page Settings and a subagent view hide the chat, so its session counts as not viewed.
+  useNotifications({ sessionId: settingsTab || childId ? null : selectedSession?.id ?? null, locale, onOpenSession: openSessionById });
   // Chat event actions of the "notification" type fire server-side (even with
   // no tab open); the running stream relays the frame here. Clicking the
   // notification selects the originating session (fetched by id, like the
@@ -1732,7 +1820,6 @@ export function AppShell({ appName }: { appName: string }) {
     },
     [handleSelectSession],
   );
-
 
   const handleAutoName = useCallback(async () => {
     if (!activeSelectedSessionId || autoNameStatus.kind === "naming") return;
@@ -1814,6 +1901,10 @@ export function AppShell({ appName }: { appName: string }) {
   }, []);
 
   const handleSessionDeleted = useCallback((sessionId: string) => {
+    // The composer for this session can never be reopened, so its draft would
+    // otherwise keep the exit guard armed for unreachable content.
+    clearDraft(sessionId);
+    setOpenSessionTabs((prev) => prev.filter((tab) => tab.id !== sessionId));
     setRefreshKey((k) => k + 1);
     if (selectedSession?.id === sessionId) {
       const cwd = selectedSession.cwd;
@@ -1906,8 +1997,8 @@ export function AppShell({ appName }: { appName: string }) {
     if (pendingCrossHostToolsRef.current.has(key)) return;
     const controller = new AbortController();
     pendingCrossHostToolsRef.current.set(key, controller);
-    // Full-page Settings hides the chat, so its session counts as not viewed.
-    const viewing = () => call.sessionId === activeSessionIdRef.current && !activeSettingsTabRef.current;
+    // Full-page Settings and a shown subagent hide the chat, so its session counts as not viewed.
+    const viewing = () => call.sessionId === activeSessionIdRef.current && !activeSettingsTabRef.current && !childIdRef.current;
 
     try {
       const { text, isError } = await runHostTool(call.toolName, call.arguments, {
@@ -2033,11 +2124,15 @@ export function AppShell({ appName }: { appName: string }) {
 
   const handleViewFullHistory = useCallback(() => {
     if (!selectedSession) return;
-    window.open(
-      `/api/sessions/${encodeURIComponent(selectedSession.id)}/export?inline=1`,
-      "_blank",
-      "noopener,noreferrer",
-    );
+    // Exports are always served as attachments (stored-XSS hardening: omp
+    // embeds transcript HTML unescaped), so download the file instead of
+    // opening it in a tab.
+    const link = document.createElement("a");
+    link.href = `/api/sessions/${encodeURIComponent(selectedSession.id)}/export`;
+    link.download = "";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
   }, [selectedSession]);
 
   // Show chat area if a session is selected, or if we have a cwd to start a new session in
@@ -2249,6 +2344,8 @@ export function AppShell({ appName }: { appName: string }) {
       />
       <SessionSidebar
         selectedSessionId={selectedSession?.id ?? null}
+        subagent={openChild}
+        onSelectSubagent={selectChild}
         optimisticSession={selectedSession?.path === "" ? selectedSession : null}
         onSelectSession={handleSelectSession}
         onNewSession={handleNewSession}
@@ -2780,7 +2877,7 @@ export function AppShell({ appName }: { appName: string }) {
                     {sessionCard ? sessionCard.title : sessionTitle}
                   </span>
                   </Tooltip>
-                  {selectedSession && (
+                  {selectedSession && !childId && (
                     <Tooltip content={wandTooltip}>
                     <button
                     type="button"
@@ -3070,11 +3167,24 @@ export function AppShell({ appName }: { appName: string }) {
         {/* Backend health banner: appears only when the omp backend is
             abnormal, with refresh/restart actions + inline diagnostics. */}
         <BackendHealthBanner />
-        <div style={{ flex: 1, overflow: "hidden", position: "relative" }}>
+        {/* Chat content: flex column so the chat fills only the space left
+            below SessionTabs (h-full pushed the composer off-screen). */}
+        <div style={{ flex: 1, minHeight: 0, overflow: "hidden", position: "relative", display: "flex", flexDirection: "column" }}>
+          {openSessionTabs.length > 0 && (
+            <SessionTabs
+              tabs={openSessionTabs}
+              selectedId={selectedSession?.id ?? null}
+              onSelect={handleSelectSession}
+              onClose={handleCloseSessionTab}
+            />
+          )}
           {showChat ? (
             <ChatWindow
               key={sessionKey}
               session={selectedSession}
+              selectedSubagentId={childId}
+              onSelectSubagent={selectChild}
+              onSubagentsChange={onSubagentsChange}
               newSessionCwd={effectivePoolProject ? null : effectiveNewSessionCwd}
               newSessionHostId={newSessionHost}
               newSessionCreationId={effectivePoolProject ? newSessionCreationId : undefined}
@@ -3200,7 +3310,6 @@ export function AppShell({ appName }: { appName: string }) {
               contextRingMobile={contextRingMobile}
               showJumpToBottomButton={showJumpToBottomButton}
               onOpenGitTab={handleOpenGitTab}
-              onSubagentsChange={setSubagents}
               toolCallsDefaultCollapsed={toolCallsDefaultCollapsed}
               hideToolActivity={hideToolActivity}
               showGoalTokenBudget={showGoalTokenBudget}
@@ -3217,7 +3326,7 @@ export function AppShell({ appName }: { appName: string }) {
               liveStatusPlacement={liveStatusPlacement}
               composerAccentBg={composerAccentBg}
               onOpenPlan={() => selectedSession && handleOpenPlan(selectedSession.id)}
-              onSelectSubagent={handleSubagentSelect}
+              advisorDefault={advisorDefault}
               searchQuery={chatSearchQuery}
               searchTarget={searchMatchTarget && searchMatchTarget.sessionId === selectedSession?.id ? searchMatchTarget : null}
               onSearchTargetHandled={clearSearchMatchTarget}

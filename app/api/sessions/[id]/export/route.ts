@@ -18,10 +18,9 @@ function encodeHeaderValue(value: string): string {
   );
 }
 
-function getContentDisposition(fileName: string, inline: boolean): string {
+function getContentDisposition(fileName: string): string {
   const fallback = fileName.replace(/[^\x20-\x7E]|["\\;\r\n]/g, "_") || "session.html";
-  const disposition = inline ? "inline" : "attachment";
-  return `${disposition}; filename="${fallback}"; filename*=UTF-8''${encodeHeaderValue(fileName)}`;
+  return `attachment; filename="${fallback}"; filename*=UTF-8''${encodeHeaderValue(fileName)}`;
 }
 
 /**
@@ -49,7 +48,6 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
-  const inline = new URL(req.url).searchParams.get("inline") === "1";
 
   try {
     const resolved = await resolveSessionHostOr404(id);
@@ -75,7 +73,10 @@ export async function GET(
         return new Response(html, {
           headers: {
             "Content-Type": "text/html; charset=utf-8",
-            "Content-Disposition": getContentDisposition(fileName, inline),
+            // Attachment-only here too: the exported HTML carries unescaped
+            // transcript text, so inline rendering is XSS regardless of which
+            // host's omp rendered it (see the remote-host branch below).
+            "Content-Disposition": getContentDisposition(fileName),
             "Cache-Control": "no-cache",
           },
         });
@@ -88,11 +89,21 @@ export async function GET(
     // untrusted, so it is never served inline on this origin.
     const result = await resolved.host.sessionOps.exportSession(id);
     if (!result.ok) return opErrorResponse(result);
-
+    // Attachment-only, even when ?inline=1 is requested: omp embeds
+    // transcript text into the exported HTML without escaping it, so an
+    // attacker-influenced message (event-handler attributes survive
+    // innerHTML parsing) would execute in omp-web's origin if the export
+    // were rendered inline — with the owner's cookies and same-origin API
+    // access. That holds for this machine's daemon too, not just remote
+    // hosts: the HTML is the exporter's output either way. A route-level
+    // sandboxed CSP cannot fix this: finalizeResponse (server/http.ts)
+    // overwrites a handler's security headers with the global CSP, whose
+    // `script-src` includes `unsafe-inline`. Downloading keeps the feature
+    // working without ever rendering untrusted HTML as omp-web.
     return new Response(result.value.html, {
       headers: {
         "Content-Type": "text/html; charset=utf-8",
-        "Content-Disposition": getContentDisposition(result.value.fileName, false),
+        "Content-Disposition": getContentDisposition(result.value.fileName),
         "Cache-Control": "no-cache",
       },
     });

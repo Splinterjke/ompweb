@@ -531,7 +531,9 @@ export function SubagentHub({
   const runningCount = running.length;
   // When nothing is running the header reports finished agents instead,
   // so a finished run reads "4 / 4 complete" rather than "0 / 4 busy".
-  const finishedCount = completed.length;
+  // Only status === "completed" counts: the `completed` bucket above also
+  // holds failed/aborted runs, and "4 / 4 complete" must not claim those (#352).
+  const finishedCount = subagents.filter((subagent) => subagent.status === "completed").length;
   const allFinished = runningCount === 0;
   // Not persisted: finished runs pile up, so the group re-collapses on every mount.
   const [completedExpanded, setCompletedExpanded] = useState(defaultExpanded);

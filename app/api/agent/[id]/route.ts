@@ -41,16 +41,25 @@ export async function POST(
 
 // GET /api/agent/[id] - Get current agent state
 export async function GET(
-  _req: Request,
+  req: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
+  // Default stays the full shape; `?systemPrompt=0` drops the ~13 KB prompt
+  // from the 15 s state poll. Any other value (including "1") keeps it.
+  const includeSystemPrompt = new URL(req.url).searchParams.get("systemPrompt") !== "0";
 
   try {
     const session = getRpcSession(id);
     if (session?.isAlive()) {
       try {
-        const state = await session.send({ type: "get_state" }) as { isPromptRunning?: boolean; isStreaming?: boolean; isBashRunning?: boolean; isCompacting?: boolean } | undefined;
+        // Through the wrapper's command path, not a dedicated method: that is
+        // the contract every wrapper fake implements, and `dispatchCommand`
+        // already honors `systemPrompt: false`.
+        const state = await session.send({
+          type: "get_state",
+          ...(includeSystemPrompt ? {} : { systemPrompt: false }),
+        }) as { isPromptRunning?: boolean; isStreaming?: boolean; isBashRunning?: boolean; isCompacting?: boolean } | undefined;
         // Idle web process + another live omp holding the same session file
         // (terminal run / survivor of a restart): the external process drives
         // the turn, so report it as externally running. Mirrors /state.

@@ -40,8 +40,13 @@ function comparableWorkspaceKey(value: string): string {
 }
 
 export function workspaceKeyOf(workspace: { cwd?: string; path?: string; projectRoot?: string; projectKey?: string; poolId?: string; projectId?: string }): string {
-  if (workspace.poolId && workspace.projectId) return workspace.projectKey ?? `pool:${workspace.poolId}:${workspace.projectId}`;
-  return workspace.projectKey ?? workspace.projectRoot ?? workspace.cwd ?? workspace.path ?? "";
+  if (workspace.poolId && workspace.projectId) {
+    // Empty strings count as missing, not as a key: hand-edited or partially
+    // written session headers can carry "" where a field is absent, and ??
+    // would keep the empty string, grouping the session under no project.
+    return workspace.projectKey || `pool:${workspace.poolId}:${workspace.projectId}`;
+  }
+  return workspace.projectKey || workspace.projectRoot || workspace.cwd || workspace.path || "";
 }
 
 export function getLastOpenSession(workspace: string, storage: StorageLike | null = browserStorage()): string | null {

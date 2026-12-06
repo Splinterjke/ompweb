@@ -6,6 +6,8 @@ import type { AgentMessage, AssistantContentBlock, AssistantMessage } from "@/li
 import { useI18n } from "@/lib/i18n";
 import { planTurnSegments, type ActivityPiece, type PlanOptions, type TranscriptSegment } from "@/lib/chat-segments";
 import { Tooltip } from "./ui/primitives";
+import { formatTokens } from "@/lib/subagent-format";
+import { formatTurnDuration, summarizeTurnStats, type TurnStats } from "@/lib/turn-stats";
 
 /** Renders one committed message, optionally as a partial/overridden view under its own key prefix. */
 export type RenderMessage = (idx: number, options?: { attachRef?: boolean; keyPrefix?: string; messageOverride?: AgentMessage; showTimestamp?: boolean; sourceBlockIndices?: number[] }) => ReactNode;
@@ -81,10 +83,24 @@ export function renderActivityPieces(messages: AgentMessage[], pieces: ActivityP
   });
 }
 
-function ProcessDetailsGroup({ messageCount, toolCallCount, expanded, onToggle, children }: { messageCount: number; toolCallCount: number; expanded: boolean; onToggle: (expanded: boolean) => void; children: ReactNode }) {
+function ProcessDetailsGroup({ messageCount, toolCallCount, turnStats, expanded, onToggle, children }: { messageCount: number; toolCallCount: number; turnStats?: TurnStats | null; expanded: boolean; onToggle: (expanded: boolean) => void; children: ReactNode }) {
   const { t, tn } = useI18n();
-  const parts = [t("chatWindow.processDetails"), tn("chatWindow.messageCount", messageCount)];
+  // A finished turn folds to one summary row ("Completed N steps · M tool
+  // calls"); the final reply stays expanded above it. Live turns stay flat.
+  const parts = [tn("chatWindow.completedSteps", messageCount)];
   if (toolCallCount > 0) parts.push(tn("chatWindow.toolCallCount", toolCallCount));
+  // First slice of #392: the turn's duration and token totals ride on the
+  // same summary line. Either part is omitted when its data is unavailable,
+  // so a missing timestamp or missing usage never renders as zero.
+  const duration = formatTurnDuration(turnStats?.durationMs ?? null);
+  if (duration) parts.push(duration);
+  if (turnStats && turnStats.inputTokens !== null) {
+    parts.push(t("chatWindow.turnTokens", {
+      input: formatTokens(turnStats.inputTokens) ?? "0",
+      output: formatTokens(turnStats.outputTokens ?? 0) ?? "0",
+      cached: formatTokens(turnStats.cacheReadTokens ?? 0) ?? "0",
+    }));
+  }
 
   return (
     <div style={{ marginBottom: 4 }}>
@@ -145,6 +161,9 @@ export function renderTranscriptGroupRow({
   messages, userIdx, plan, renderMessage, entryKey, messageRefs, visibleRefIndexByMessage, isExpanded, onToggle,
 }: TranscriptGroupRowContext): ReactNode[] {
   const nodes: ReactNode[] = [renderMessage(userIdx)];
+  // Per-turn duration/token totals for the Process details summary (#392):
+  // one aggregate for the whole turn, shown on each of its folded rows.
+  const turnStats = summarizeTurnStats(messages, userIdx, plan.endIdx);
   const attached = new Set<number>();
   plan.segments.forEach((segment, segmentIdx) => {
     if (segment.kind === "text") {
@@ -175,6 +194,7 @@ export function renderTranscriptGroupRow({
         <ProcessDetailsGroup
           messageCount={segment.stepCount}
           toolCallCount={segment.toolCallCount}
+          turnStats={turnStats}
           expanded={isExpanded(foldKey)}
           onToggle={(next) => onToggle(foldKey, next)}
         >

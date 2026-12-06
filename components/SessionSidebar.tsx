@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useEffect, useId, useLayoutEffect, useState, useCallback, useRef, useMemo, useDeferredValue, useSyncExternalStore, type CSSProperties, type Dispatch, type ReactNode, type Ref, type RefObject, type SetStateAction } from "react";
+import { createContext, memo, useEffect, useId, useLayoutEffect, useState, useCallback, useRef, useMemo, use, useDeferredValue, useSyncExternalStore, type CSSProperties, type DragEvent as ReactDragEvent, type Dispatch, type ReactNode, type Ref, type RefObject, type SetStateAction } from "react";
 import { createPortal } from "react-dom";
 import { Popover } from "@base-ui/react/popover";
 import type { AgentMessage, ExitedRpcSession, ManagedProject, ProjectLaunchConfig, RunningSessionMeta, SessionInfo } from "@/lib/types";
@@ -27,10 +27,12 @@ import { LOCAL_HOST_ID, foldedHostProjectKey, groupProjectsByHost, groupSessions
 import { isLinkUp, type HostStatus } from "@/lib/hosts/host";
 import { useHostRows } from "@/hooks/useHostRows";
 import { HOST_STATUS_COLOR, hostName, hostStatusText } from "./host-status";
+import { partitionPinnedSessions, pinBeforeForDrop, restoreSessionPin, withSessionPinned, withSessionPinPlaced } from "@/lib/session-pins";
 import { comparableProjectPath } from "@/lib/comparable-path";
 import { initialSessionMatches } from "@/lib/initial-navigation";
+import { isImeConfirmEnter } from "@/lib/ime-enter";
 import { SessionSearchMatches, type SearchMatchTarget } from "./SessionSearchMatches";
-import { compileSearchQuery, FIRST_MESSAGE_WEIGHT, scoreSearchFields, searchField, TITLE_WEIGHT } from "@/lib/session-search";
+import { compileSearchQuery, scoreSearchFields, searchField, TITLE_WEIGHT } from "@/lib/session-search";
 import { AlertTriangle, Archive, ArrowDownUp, ArrowLeft, ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, Clock, FileUp, Folder, FolderTree, GitBranch, Loader2, MessageCircleQuestion, MoreHorizontal, PanelsTopLeft, Pencil, Pin, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, Smartphone, Trash2, Upload, X } from "lucide-react";
 import { openEventStream } from "@/lib/event-stream";
 import {
@@ -53,6 +55,9 @@ import { readStoredSectionHeight, useAdjacentSectionResize, SECTION_MIN_HEIGHT, 
 import { useGitStats, type CwdGitStats } from "@/hooks/useGitStatus";
 import { parseTitleCard } from "@/lib/title-card";
 import { TitleCardBadge } from "./TitleCardBadge";
+import { loadPinnedSessionsCollapsed, savePinnedSessionsCollapsed } from "./SessionSidebar-helpers";
+import type { SubagentInfo } from "@/lib/subagent-types";
+import { SubagentStatusIcon } from "./SubagentStatusIcon";
 
 declare global {
   interface Window {
@@ -65,7 +70,7 @@ declare global {
   }
 }
 
-interface Props {
+interface Props extends SubagentRowsProps {
   selectedSessionId: string | null;
   /** The active session can exist in memory before its JSONL file is flushed. */
   optimisticSession?: SessionInfo | null;
@@ -791,9 +796,20 @@ function OmpWebTitle({ onMobileClick }: { onMobileClick?: () => void }) {
     </span>
   );
 }
-export function SessionSidebar({ selectedSessionId, optimisticSession, optimisticRename, onSelectSession, onNewSession, initialSessionId, initialSessionHostId, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, selectedCwd: selectedCwdProp, selectedHostId: selectedHostIdProp, selectedLogicalProjectKey, onCwdChange, onWorkspaceOptionsChange, onWorktreeContextChange, addProjectOpen, addProjectHostId = LOCAL_HOST_ID, setAddProjectOpen, onOpenFile, explorerRefreshKey, onExplorerRefresh, explorerRefreshing, onExplorerRefreshDone, onAtMention, onAtMentions, onOpenSettings, onOpenRemote, onOpenArchive, navigation, onServerRestarted, onUiUpdated, onChatEventAction, onOpenGitGraph, updateAvailable, settingsOpen, onBrandClick, gitStatsPlacement = "inline", workspaceGitGraphButton = "auto", onClose, onSearchQueryChange, onOpenSearchMatch }: Props) {
+export function SessionSidebar({ selectedSessionId, subagent, onSelectSubagent, optimisticSession, optimisticRename, onSelectSession, onNewSession, initialSessionId, initialSessionHostId, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, selectedCwd: selectedCwdProp, selectedHostId: selectedHostIdProp, selectedLogicalProjectKey, onCwdChange, onWorkspaceOptionsChange, onWorktreeContextChange, addProjectOpen, addProjectHostId = LOCAL_HOST_ID, setAddProjectOpen, onOpenFile, explorerRefreshKey, onExplorerRefresh, explorerRefreshing, onExplorerRefreshDone, onAtMention, onAtMentions, onOpenSettings, onOpenRemote, onOpenArchive, navigation, onServerRestarted, onUiUpdated, onChatEventAction, onOpenGitGraph, updateAvailable, settingsOpen, onBrandClick, gitStatsPlacement = "inline", workspaceGitGraphButton = "auto", onClose, onSearchQueryChange, onOpenSearchMatch }: Props) {
+  const subagentRows = useMemo(() => ({ subagent, onSelectSubagent }), [subagent, onSelectSubagent]);
+  const viewedSessionId = subagent ? null : selectedSessionId;
   const { t } = useI18n();
   const [allSessions, setAllSessions] = useState<SessionInfo[]>([]);
+  // Pinned session ids in sidebar order (server-side, shared by every device).
+  // The ref mirrors every write so the optimistic toggle can read the current
+  // list outside a state updater; write only through commitPinnedSessionIds.
+  const [pinnedSessionIds, setPinnedSessionIds] = useState<readonly string[]>([]);
+  const pinnedSessionIdsRef = useRef<readonly string[]>([]);
+  const commitPinnedSessionIds = useCallback((next: readonly string[]) => {
+    pinnedSessionIdsRef.current = next;
+    setPinnedSessionIds(next);
+  }, []);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selectedCwd, setSelectedCwd] = useState<string | null>(null);
@@ -835,6 +851,11 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
   const [projects, setProjects] = useState<ManagedProject[]>([]);
   const selectedPoolProject = projects.find((project) => project.poolId && projectIdentity(project) === selectedPoolKey);
   const [draggedProject, setDraggedProject] = useState<ManagedProject | null>(null);
+  // A session row is being dragged: an empty Pinned group shows as a drop zone.
+  // Set a tick after dragstart (DOM changes inside dragstart can abort the
+  // drag in Chrome); the ref lets a drag that ended first cancel it.
+  const [sessionDragActive, setSessionDragActive] = useState(false);
+  const sessionDragRef = useRef(false);
   const [projectsError, setProjectsError] = useState<string | null>(null);
   const [addProjectBusy, setAddProjectBusy] = useState(false);
   const [addProjectError, setAddProjectError] = useState<string | null>(null);
@@ -1072,6 +1093,8 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
   // The sidebar is server-rendered: start at "none" and read storage after mount.
   const [projectSortMode, setProjectSortMode] = useState<ProjectSortMode>("none");
   useEffect(() => setProjectSortMode(loadProjectSortMode()), []);
+  const [pinnedCollapsed, setPinnedCollapsed] = useState(false);
+  useEffect(() => setPinnedCollapsed(loadPinnedSessionsCollapsed()), []);
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
   const sortButtonRef = useRef<HTMLButtonElement>(null);
   const closeSortMenu = useCallback(() => setSortMenuOpen(false), []);
@@ -1104,8 +1127,11 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const etag = res.headers.get("ETag");
       if (etag) sessionsEtagRef.current = etag;
-      const data = await res.json() as { sessions: SessionInfo[]; runningSessionIds?: string[]; runningSessionMeta?: RunningSessionMeta[]; runningSessions?: Array<LivePlace & { id: string }> };
+      const data = await res.json() as { sessions: SessionInfo[]; runningSessionIds?: string[]; runningSessionMeta?: RunningSessionMeta[]; runningSessions?: Array<LivePlace & { id: string }>; pinnedSessionIds?: string[] };
       setAllSessions(data.sessions);
+      const pins = data.pinnedSessionIds ?? [];
+      const currentPins = pinnedSessionIdsRef.current;
+      if (currentPins.length !== pins.length || currentPins.some((id, index) => id !== pins[index])) commitPinnedSessionIds(pins);
       if (data.runningSessions) {
         for (const rs of data.runningSessions) {
           if (rs.id && rs.cwd) knownRunningPlacesRef.current.set(rs.id, rs);
@@ -1143,7 +1169,7 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
     } finally {
       if (showLoading) setLoading(false);
     }
-  }, [t, applyRunningIds]);
+  }, [t, applyRunningIds, commitPinnedSessionIds]);
 
   const initialLoadDone = useRef(false);
   useEffect(() => {
@@ -1151,6 +1177,24 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
     initialLoadDone.current = true;
     loadSessions(isFirst);
   }, [loadSessions, refreshKey]);
+
+  // Long-idle recovery: while the tab is hidden the live-event stream can die
+  // (laptop sleep, network change, tab freeze) and its reconnect carries no
+  // list invalidation. Refresh whenever the user comes back or the network
+  // returns, so the list (and its pins) is never left stale. The ETag makes
+  // these refreshes cheap: an unchanged list answers 304.
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void loadSessions(false);
+    };
+    const onOnline = () => void loadSessions(false);
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("online", onOnline);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("online", onOnline);
+    };
+  }, [loadSessions]);
 
   const loadProjects = useCallback(async () => {
     try {
@@ -1334,10 +1378,18 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
     };
   }, [loadSessions, scheduleRefresh, markExternallyRunning, applyRunningIds, onServerRestarted, onUiUpdated, onChatEventAction]);
 
+  // The green check ("finished in the background, not opened yet") comes from
+  // this running-to-idle comparison, per browser. Two known boundaries:
+  // - A run that starts and finishes while every tab of this browser is closed
+  //   is never seen leaving the running set, so it gets no check.
+  // - When omp moves a running conversation to a new session id, the running
+  //   channel lists only the new id, so (by reading the code) the old id can
+  //   read as finished here and its preserved file get a check. Telling a move
+  //   from a finish needs the channel to carry the move, which it does not.
   useEffect(() => {
     const previous = previousRunningSessionIdsRef.current;
     const allCompleted = [...previous].filter((id) => !runningSessionIds.has(id));
-    const completedInBackground = allCompleted.filter((id) => id !== selectedSessionId);
+    const completedInBackground = allCompleted.filter((id) => id !== viewedSessionId);
     const newlyRunning = [...runningSessionIds].filter((id) => !previous.has(id));
 
     if (allCompleted.length > 0 || newlyRunning.length > 0) {
@@ -1371,17 +1423,32 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
     }
 
     previousRunningSessionIdsRef.current = runningSessionIds;
-  }, [runningSessionIds, selectedSessionId, loadSessions, recentRunsLimit]);
+  }, [runningSessionIds, viewedSessionId, loadSessions, recentRunsLimit]);
 
   useEffect(() => {
-    if (!selectedSessionId) return;
+    if (!viewedSessionId) return;
     setUnreadSessionIds((prev) => {
-      if (!prev.has(selectedSessionId)) return prev;
+      if (!prev.has(viewedSessionId)) return prev;
       const next = new Set(prev);
-      next.delete(selectedSessionId);
+      next.delete(viewedSessionId);
       return next;
     });
-  }, [selectedSessionId]);
+  }, [viewedSessionId]);
+  // Keep this browser's other tabs in step: opening a finished session in one
+  // tab clears its check everywhere. The session open in this tab counts as
+  // seen, so it never adopts a check (dropping it is written back).
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== UNREAD_SESSIONS_STORAGE_KEY) return;
+      const stored = loadUnreadSessionIds();
+      // Write the drop back here: when this tab's set already equals the rest,
+      // no state change would reach the persistence effect.
+      if (viewedSessionId && stored.delete(viewedSessionId)) saveUnreadSessionIds(stored);
+      setUnreadSessionIds((prev) => (prev.size === stored.size && [...stored].every((id) => prev.has(id)) ? prev : stored));
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [viewedSessionId]);
 
   useEffect(() => {
     if (explorerRefreshKey !== undefined) setExplorerKey((k) => k + 1);
@@ -1760,15 +1827,6 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
   useEffect(() => {
     onWorkspaceOptionsChange?.(sortedProjects, selectedProject, selectedCwd, selectedHostId);
   }, [onWorkspaceOptionsChange, sortedProjects, selectedProject, selectedCwd, selectedHostId]);
-  const sessionsByProject = useMemo(
-    () => groupSessionsByProject(sortedProjects, visibleSessions),
-    [sortedProjects, visibleSessions],
-  );
-  const projectActivity = useMemo(
-    () => projectActivityCounts(visibleSessions, runningSessionIds, unreadSessionIds, exitedSessions.keys()),
-    [visibleSessions, runningSessionIds, unreadSessionIds, exitedSessions],
-  );
-
   // Client-side filtering (Workspaces header: search + "running only").
   // While a filter is active, workspaces with no matching sessions are hidden
   // so the list reads as a genuine result set; at rest every workspace stays.
@@ -1778,6 +1836,40 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const trimmedSearchQuery = deferredSearchQuery.trim();
   const filtersActive = searchOpen || runningOnly || trimmedSearchQuery.length > 0;
+  // At rest, pinned sessions leave their workspace for the Pinned group; while
+  // filtering they stay in place so results read as one ranked list.
+  const pinnedSessionSet = useMemo(() => new Set(pinnedSessionIds), [pinnedSessionIds]);
+  const parentSessionIds = useMemo(
+    () => new Set(visibleSessions.flatMap((session) => (session.parentSessionId ? [session.parentSessionId] : []))),
+    [visibleSessions],
+  );
+  const { pinned: pinnedSessions, rest: workspaceSessions } = useMemo(
+    () => (filtersActive ? { pinned: NO_SESSIONS, rest: visibleSessions } : partitionPinnedSessions(visibleSessions, pinnedSessionIds)),
+    [filtersActive, visibleSessions, pinnedSessionIds],
+  );
+  // The Pinned group sits above the host groups, so with a remote host linked
+  // each pinned row names the host its session lives on (and dims while that
+  // host cannot be used), like a cluster member's project row.
+  const pinnedHostNodes = useMemo(() => {
+    const nodes = new Map<string, HostNodeLabel>();
+    if (!showHostGroups) return nodes;
+    for (const session of pinnedSessions) {
+      const host = hosts?.find((candidate) => candidate.id === hostOf(session));
+      if (!host) continue;
+      const unavailable = hostUnavailableReason(host.id);
+      nodes.set(session.id, { label: hostName(t, host), statusText: unavailable ? hostStatusText(t, host) : null, unavailableReason: unavailable });
+    }
+    return nodes;
+  }, [showHostGroups, pinnedSessions, hosts, hostUnavailableReason, t]);
+  const sessionsByProject = useMemo(
+    () => groupSessionsByProject(sortedProjects, workspaceSessions),
+    [sortedProjects, workspaceSessions],
+  );
+  const projectActivity = useMemo(
+    () => projectActivityCounts(workspaceSessions, runningSessionIds, unreadSessionIds, exitedSessions.keys()),
+    [workspaceSessions, runningSessionIds, unreadSessionIds, exitedSessions],
+  );
+
   // Transcript matches stream from the server; title matches are scored locally
   // so results appear on the first keystroke and never wait on a full scan.
   // Stop (or a new query) aborts the stream; hits found so far stay.
@@ -1854,10 +1946,10 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
       }
       const scores = new Map<string, number>();
       for (const s of list) {
-        // Server scores cover the same title fields plus the transcript; a
-        // session newer than the server's answer falls back to its title.
+        // Server scores cover the title plus the active transcript; a session
+        // newer than the server's answer falls back to its title.
         const score = serverScores?.[s.id]
-          ?? scoreSearchFields([searchField(s.name ?? "", TITLE_WEIGHT), searchField(s.firstMessage, FIRST_MESSAGE_WEIGHT)], query);
+          ?? scoreSearchFields([searchField(s.name ?? "", TITLE_WEIGHT)], query);
         if (score !== null) scores.set(s.id, score);
       }
       list = list.filter((s) => scores.has(s.id));
@@ -2177,8 +2269,58 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
     }
   }, [pools, sortedProjects, handleUpdateProjectPresentation]);
 
-  // The local portal menus have no container-level close handler (rows close
-  // their own items), so the item click closes the menu and returns focus.
+  /** Write one pin change: the list shows `next` at once and reverts if the
+   *  server refuses. */
+  const writeSessionPin = useCallback(async (sessionId: string, next: readonly string[], body: { pinned: boolean; pinBefore?: string | null }) => {
+    const before = pinnedSessionIdsRef.current;
+    commitPinnedSessionIds(next);
+    try {
+      const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    } catch {
+      // Undo this change at once (keeping any other change made meanwhile, and
+      // putting a failed unpin or move back in its old place), then let the
+      // server decide: another device may have changed the same pin, and a
+      // refresh committed since then would answer 304 to a conditional
+      // request, so this one goes without the ETag.
+      commitPinnedSessionIds(restoreSessionPin(withSessionPinned(pinnedSessionIdsRef.current, sessionId, false), before, sessionId));
+      toast.error(t("sessionSidebar.pinFailed"));
+      sessionsEtagRef.current = null;
+      void loadSessions();
+      return;
+    }
+    void loadSessions();
+  }, [commitPinnedSessionIds, loadSessions, t]);
+
+  /** Pin a session to the end of the Pinned group, or unpin it. */
+  const handleToggleSessionPin = useCallback((session: SessionInfo, pinned: boolean) => {
+    void writeSessionPin(session.id, withSessionPinned(pinnedSessionIdsRef.current, session.id, pinned), { pinned });
+  }, [writeSessionPin]);
+
+  /** A session dropped on the Pinned group (or moved with Move up/down): on a
+   *  pinned row it goes above or below that row, where the drop line showed;
+   *  on the header or the empty drop zone (null) it goes last. */
+  const handleDropSession = useCallback((draggedId: string, target: { id: string; side: "before" | "after" } | null) => {
+    const pins = pinnedSessionIdsRef.current;
+    if (target?.id === draggedId) return;
+    const pinBefore = target === null ? null : pinBeforeForDrop(pins, draggedId, target.id, target.side);
+    const next = withSessionPinPlaced(pins, draggedId, pinBefore);
+    if (next === pins) return;
+    void writeSessionPin(draggedId, next, { pinned: true, pinBefore });
+  }, [writeSessionPin]);
+
+  const togglePinnedCollapsed = useCallback(() => {
+    setPinnedCollapsed((collapsed) => {
+      savePinnedSessionsCollapsed(!collapsed);
+      return !collapsed;
+    });
+  }, []);
+
+  // The menu closes itself on a menu item click and returns focus to the trigger.
   const chooseProjectSortMode = useCallback((mode: ProjectSortMode) => {
     setProjectSortMode(mode);
     saveProjectSortMode(mode);
@@ -2875,6 +3017,15 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
       {workspacesOpen && (
         <div
           ref={listRef}
+          onDragStart={(event) => {
+            if (!isSessionDrag(event)) return;
+            sessionDragRef.current = true;
+            window.setTimeout(() => { if (sessionDragRef.current) setSessionDragActive(true); }, 0);
+          }}
+          onDragEnd={() => {
+            sessionDragRef.current = false;
+            setSessionDragActive(false);
+          }}
           style={{
             flex: "1 1 0",
             transition: "flex var(--dur-med) var(--ease-out-warm)",
@@ -2908,6 +3059,30 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
             <div style={{ padding: "14px 4px", color: "var(--text-dim)", fontSize: "calc(11.5px * var(--ui-font-scale-sm, 1))", lineHeight: 1.5 }}>
               {t("sessionSidebar.noMatches")}
             </div>
+          )}
+
+          <SubagentRowsContext.Provider value={subagentRows}>
+          {!loading && (pinnedSessions.length > 0 || (sessionDragActive && !filtersActive)) && (
+            <PinnedSessionsGroup
+              sessions={pinnedSessions}
+              collapsed={pinnedCollapsed}
+              onToggleCollapsed={togglePinnedCollapsed}
+              selectedSessionId={selectedSessionId}
+              runningSessionIds={runningSessionIds}
+              awaitingInputIds={awaitingInputIds}
+              unreadSessionIds={unreadSessionIds}
+              recentlyCompletedIds={effectiveRecentCompletedSet}
+              exitedSessions={exitedSessions}
+              relativeTimeNow={relativeTimeNow}
+              onSelectSession={handleSelectSessionFromList}
+              onRenamed={loadSessions}
+              onSessionDeleted={handleSessionDeleted}
+              pinnedSessionIds={pinnedSessionSet}
+              onToggleSessionPin={handleToggleSessionPin}
+              parentSessionIds={parentSessionIds}
+              onDropSession={handleDropSession}
+              hostNodes={pinnedHostNodes}
+            />
           )}
 
           {groupProjectsByHost(visibleProjectEntries, hostList, pools).map(({ host, projects: entries }) => {
@@ -2946,8 +3121,8 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
                   runningSessionIds={runningSessionIds}
                   awaitingInputIds={awaitingInputIds}
                   unreadSessionIds={unreadSessionIds}
-                  exitedSessions={exitedSessions}
                   recentlyCompletedIds={effectiveRecentCompletedSet}
+                  exitedSessions={exitedSessions}
                   relativeTimeNow={relativeTimeNow}
                   onActivate={activateProject}
                   onToggleExpand={toggleProjectExpanded}
@@ -2979,6 +3154,10 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
                   gitStats={gitStatsByPath}
                   gitStatsPlacement={gitStatsPlacement}
                   workspaceGitGraphButton={workspaceGitGraphButton}
+                  pinnedSessionIds={pinnedSessionSet}
+                  onToggleSessionPin={handleToggleSessionPin}
+                  parentSessionIds={parentSessionIds}
+                  sessionDragEnabled={!filtersActive}
                 />
               );
             });
@@ -3006,6 +3185,7 @@ export function SessionSidebar({ selectedSessionId, optimisticSession, optimisti
               </HostGroup>
             );
           })}
+          </SubagentRowsContext.Provider>
         </div>
       )}
 
@@ -3291,6 +3471,228 @@ const ARCHIVE_OLDER_THAN_BUCKETS = Object.keys(ARCHIVE_OLDER_THAN_BUCKET_MS) as 
 /** One host's workspaces: a collapsible header (name, status dot) around the
  *  usual project list. An unreachable host keeps its last list, dimmed, with
  *  the reason in a tooltip; adding a workspace there is disabled. */
+/** Drag payload of a session row: its id. A private type, so a dragged session
+ *  never drops as text into the composer or another app. */
+const SESSION_DRAG_TYPE = "application/x-ompweb-session";
+
+/** Whether a drag carries a session row; until the drop only its types are readable. */
+function isSessionDrag(event: ReactDragEvent): boolean {
+  return Array.from(event.dataTransfer.types).includes(SESSION_DRAG_TYPE);
+}
+
+/** A drag leaving for one of the element's own children is not a leave. */
+function leftDropTarget(event: ReactDragEvent): boolean {
+  return !(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget));
+}
+
+const DROP_TARGET_OUTLINE = { outline: "1px solid var(--accent)", outlineOffset: -1 } as const;
+
+/** Where a session dragged over a pinned row lands: above it or below it. */
+type PinDropSide = "before" | "after";
+
+/** The upper half of the row puts the dragged session above it, the lower half below. */
+function pinDropSide(event: ReactDragEvent): PinDropSide {
+  const box = event.currentTarget.getBoundingClientRect();
+  return event.clientY < box.top + box.height / 2 ? "before" : "after";
+}
+
+/** The insertion line on the row's top or bottom edge, where the session will go. */
+const PIN_DROP_LINE = {
+  before: { boxShadow: "inset 0 2px 0 var(--accent)" },
+  after: { boxShadow: "inset 0 -2px 0 var(--accent)" },
+} as const;
+
+/** A row's host, named beside it where the list mixes hosts: its name, its status while not online and, while its link is down, why it cannot be used. */
+interface HostNodeLabel {
+  label: string;
+  statusText?: string | null;
+  unavailableReason?: string | null;
+}
+
+/** Deadline for an archive request, error body included: a stalled answer
+ *  would otherwise leave the row dimmed with no failure toast. */
+const ARCHIVE_TIMEOUT_MS = 15_000;
+
+interface SubagentRowsProps {
+  subagent?: SubagentInfo;
+  onSelectSubagent?: (subagent: SubagentInfo) => void;
+}
+
+const SubagentRowsContext = createContext<SubagentRowsProps | null>(null);
+
+function SubagentRow({ subagent, onSelectSubagent, depth }: Required<SubagentRowsProps> & { depth: number }) {
+  const { t } = useI18n();
+  return (
+    <div style={{ marginInlineStart: 34 + depth * 14 }}>
+      <button
+        type="button"
+        className="session-item-row session-item-button sidebar-subagent"
+        aria-label={`${subagent.id} · ${t("subagentTranscript.title")} · ${t(`chatWindow.subagentState.${subagent.status}`)}`}
+        aria-current="true"
+        title={subagent.task ?? subagent.description}
+        onClick={() => onSelectSubagent(subagent)}
+      >
+        <SubagentStatusIcon status={subagent.status} live={subagent.source !== "history"} />
+        <span className="truncate">{subagent.id}</span>
+      </button>
+    </div>
+  );
+}
+
+interface PinnedSessionsGroupProps {
+  /** Pinned sessions in pin order; empty only while a session drag shows the
+   *  group as a drop zone. */
+  sessions: SessionInfo[];
+  collapsed: boolean;
+  onToggleCollapsed: () => void;
+  selectedSessionId: string | null;
+  runningSessionIds: Set<string>;
+  awaitingInputIds: Set<string>;
+  unreadSessionIds: Set<string>;
+  exitedSessions: Map<string, ExitedRpcSession>;
+  recentlyCompletedIds?: Set<string>;
+  relativeTimeNow: number;
+  onSelectSession: (s: SessionInfo) => void;
+  onRenamed?: () => void;
+  onOptimisticRename?: (id: string, name: string | null) => void;
+  onSessionDeleted?: (id: string) => void;
+  pinnedSessionIds: Set<string>;
+  onToggleSessionPin: (session: SessionInfo, pinned: boolean) => void;
+  /** Ids of sessions that have forks; pinned rows list none but must not archive. */
+  parentSessionIds: Set<string>;
+  /** A session was dropped on a pinned row (`target`: above or below that
+   *  row) or on the header or empty drop zone (null: pinned last). Move
+   *  up/down in a pinned row's menu reports a drop beside its neighbour. */
+  onDropSession: (draggedId: string, target: { id: string; side: PinDropSide } | null) => void;
+  /** With more than one host, the host each pinned session lives on (by session id): the group mixes hosts, so a row names its own. */
+  hostNodes?: ReadonlyMap<string, HostNodeLabel>;
+}
+
+/** The Pinned group above the workspaces: pinned sessions from any workspace,
+ *  in pin order, as flat rows (a pinned session's forks stay in its workspace).
+ *  Any session row can be dragged onto it to pin it, and pinned rows dragged
+ *  among themselves to reorder. */
+export function PinnedSessionsGroup({
+  sessions,
+  collapsed,
+  onToggleCollapsed,
+  selectedSessionId,
+  runningSessionIds,
+  awaitingInputIds,
+  unreadSessionIds,
+  exitedSessions,
+  recentlyCompletedIds,
+  relativeTimeNow,
+  onSelectSession,
+  onRenamed,
+  onOptimisticRename,
+  onSessionDeleted,
+  pinnedSessionIds,
+  onToggleSessionPin,
+  parentSessionIds,
+  onDropSession,
+  hostNodes,
+}: PinnedSessionsGroupProps) {
+  const { t } = useI18n();
+  const [hovered, setHovered] = useState(false);
+  const [dropOver, setDropOver] = useState(false);
+  const nodes = useMemo(() => sessions.map((session): SessionTreeNode => ({ session, children: [] })), [sessions]);
+  const label = t("sessionSidebar.pinnedSessions");
+  // The menu's Move up/down: what a drop on the neighbouring row does, for
+  // keyboards and touch screens.
+  const handleMove = useCallback((session: SessionInfo, delta: -1 | 1) => {
+    const index = sessions.findIndex((candidate) => candidate.id === session.id);
+    const neighbor = index === -1 ? undefined : sessions[index + delta];
+    if (neighbor) onDropSession(session.id, { id: neighbor.id, side: delta < 0 ? "before" : "after" });
+  }, [sessions, onDropSession]);
+  const handleDropOnto = useCallback((draggedId: string, targetId: string, side: PinDropSide) => {
+    onDropSession(draggedId, { id: targetId, side });
+  }, [onDropSession]);
+  const appendDropHandlers = {
+    onDragOver: (event: ReactDragEvent) => {
+      if (!isSessionDrag(event)) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "move";
+      setDropOver(true);
+    },
+    onDragLeave: (event: ReactDragEvent) => { if (leftDropTarget(event)) setDropOver(false); },
+    onDrop: (event: ReactDragEvent) => {
+      setDropOver(false);
+      const id = event.dataTransfer.getData(SESSION_DRAG_TYPE);
+      if (!id) return;
+      event.preventDefault();
+      onDropSession(id, null);
+    },
+  };
+  if (sessions.length === 0) {
+    return (
+      <section
+        className="sidebar-pinned-drop-zone"
+        {...appendDropHandlers}
+        style={{ display: "flex", alignItems: "center", gap: 7, minHeight: 30, marginBottom: 12, padding: "0 10px", border: `1px dashed ${dropOver ? "var(--accent)" : "var(--border)"}`, borderRadius: "var(--radius-control)", color: dropOver ? "var(--text)" : "var(--text-dim)", fontSize: 11.5 }}
+      >
+        <Pin size={14} strokeWidth={1.9} style={{ flexShrink: 0, color: "var(--accent)" }} aria-hidden="true" />
+        {t("sessionSidebar.pinDropZone")}
+      </section>
+    );
+  }
+  return (
+    <section className="sidebar-project sidebar-pinned-sessions" style={{ marginBottom: 12 }}>
+      <div
+        className="sidebar-project-header"
+        {...appendDropHandlers}
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => setHovered(false)}
+        style={{ display: "flex", alignItems: "center", minHeight: 30, borderRadius: "var(--radius-control)", background: hovered ? "var(--bg-hover)" : "transparent", transition: SIDEBAR_BUTTON_TRANSITION, ...(dropOver ? DROP_TARGET_OUTLINE : {}) }}
+      >
+        <button
+          type="button"
+          onClick={onToggleCollapsed}
+          aria-expanded={!collapsed}
+          aria-label={collapsed ? t("projects.expandProject", { name: label }) : t("projects.collapseProject", { name: label })}
+          style={{ flex: 1, minWidth: 0, alignSelf: "stretch", display: "flex", alignItems: "center", gap: 7, padding: "0 6px 0 10px", border: "none", background: "none", color: hovered ? "var(--text)" : "var(--text-muted)", cursor: "pointer", textAlign: "left" }}
+        >
+          <Pin size={14} strokeWidth={1.9} style={{ flexShrink: 0, color: "var(--accent)" }} aria-hidden="true" />
+          <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontFamily: "var(--font-mono)", fontSize: 12, fontWeight: 600, letterSpacing: "-0.01em", lineHeight: 1.25 }}>
+            {label}
+          </span>
+          <span style={{ flexShrink: 0, color: "var(--text-dim)", fontSize: 10.5, fontVariantNumeric: "tabular-nums" }}>{sessions.length}</span>
+          <ChevronRight size={13} strokeWidth={1.8} style={{ flexShrink: 0, color: "var(--text-dim)", transform: collapsed ? "none" : "rotate(90deg)", transition: "transform var(--dur-fast) var(--ease-out-warm)" }} aria-hidden="true" />
+        </button>
+      </div>
+      {!collapsed && (
+        <div className="sidebar-project-sessions" style={{ margin: "2px 0 0" }}>
+          {nodes.map((node) => (
+            <SessionTreeItem
+              key={node.session.id}
+              node={node}
+              selectedSessionId={selectedSessionId}
+              runningSessionIds={runningSessionIds}
+              awaitingInputIds={awaitingInputIds}
+              unreadSessionIds={unreadSessionIds}
+              exitedSessions={exitedSessions}
+              recentlyCompletedIds={recentlyCompletedIds}
+              relativeTimeNow={relativeTimeNow}
+              onSelectSession={onSelectSession}
+              onRenamed={onRenamed}
+              onOptimisticRename={onOptimisticRename}
+              onSessionDeleted={onSessionDeleted}
+              pinnedSessionIds={pinnedSessionIds}
+              onToggleSessionPin={onToggleSessionPin}
+              hasForksElsewhere={parentSessionIds.has(node.session.id)}
+              sessionDragEnabled
+              onDropSessionOnto={handleDropOnto}
+              onMovePinnedSession={handleMove}
+              hostNode={hostNodes?.get(node.session.id)}
+              depth={0}
+            />
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function HostGroup({ name, color, statusText, unavailableReason, collapsed, onToggle, onAdd, empty, children }: {
   name: string;
   color: string | undefined;
@@ -3382,6 +3784,13 @@ interface ProjectRowProps {
   node?: { label: string; statusText?: string | null; unavailableReason?: string | null };
   /** Bulk "Archive older than" finished; the ids were archived server-side. */
   onBulkArchived?: (ids: string[]) => void;
+  /** Ids of the sessions pinned to the Pinned group, in pin order. */
+  pinnedSessionIds: Set<string>;
+  onToggleSessionPin: (session: SessionInfo, pinned: boolean) => void;
+  /** Ids of sessions that have forks anywhere: a fork parent cannot archive. */
+  parentSessionIds: Set<string>;
+  /** Session rows can be dragged to the Pinned group (off while filtering). */
+  sessionDragEnabled?: boolean;
   activeWorktreeSwitcher?: ReactNode;
   /** Active worktree/branch label shown per the "Workspace git stats"
    *  placement setting (inline on the name row, below it, or hidden). */
@@ -3405,7 +3814,7 @@ interface ProjectRowProps {
  *  language, with the active project's worktree selector directly below and
  *  the project's session tree (capped at MAX_PROJECT_SESSIONS roots, with a
  *  show-more toggle) nested under it when expanded. */
-function ProjectRow({
+export function ProjectRow({
   project,
   isActive,
   isExpanded,
@@ -3439,6 +3848,10 @@ function ProjectRow({
   onOpenSearchMatch,
   node,
   onBulkArchived,
+  pinnedSessionIds,
+  onToggleSessionPin,
+  parentSessionIds,
+  sessionDragEnabled = false,
   activeWorktreeSwitcher,
   worktreeBranch,
   worktreeToggleRef,
@@ -4041,6 +4454,10 @@ function ProjectRow({
                   onSessionDeleted={onSessionDeleted}
                   searchQuery={searchQuery}
                   onOpenSearchMatch={onOpenSearchMatch}
+                  pinnedSessionIds={pinnedSessionIds}
+                  onToggleSessionPin={onToggleSessionPin}
+                  parentSessionIds={parentSessionIds}
+                  sessionDragEnabled={sessionDragEnabled}
                   depth={0}
                 />
               ))}
@@ -4380,6 +4797,14 @@ const SessionTreeItem = memo(function SessionTreeItem({
   onSessionDeleted,
   searchQuery,
   onOpenSearchMatch,
+  pinnedSessionIds,
+  onToggleSessionPin,
+  hasForksElsewhere = false,
+  parentSessionIds,
+  sessionDragEnabled = false,
+  onDropSessionOnto,
+  onMovePinnedSession,
+  hostNode,
   depth,
 }: {
   node: SessionTreeNode;
@@ -4396,6 +4821,20 @@ const SessionTreeItem = memo(function SessionTreeItem({
   onSessionDeleted?: (id: string) => void;
   searchQuery?: string;
   onOpenSearchMatch?: (session: SessionInfo, target: SearchMatchTarget) => void;
+  pinnedSessionIds: Set<string>;
+  onToggleSessionPin: (session: SessionInfo, pinned: boolean) => void;
+  /** The session has forks that are listed in its workspace, not under this row. */
+  hasForksElsewhere?: boolean;
+  /** Ids of sessions that have forks anywhere; a fork moved to Pinned still blocks archive. */
+  parentSessionIds?: Set<string>;
+  /** The row (and its forks) can be dragged to the Pinned group. */
+  sessionDragEnabled?: boolean;
+  /** The row is a pinned row: a session dropped on it goes above or below it. */
+  onDropSessionOnto?: (draggedId: string, targetId: string, side: PinDropSide) => void;
+  /** The row is a pinned row: its menu offers Move up/down. */
+  onMovePinnedSession?: (session: SessionInfo, delta: -1 | 1) => void;
+  /** A pinned row of a multi-host list: the host the session lives on. */
+  hostNode?: HostNodeLabel;
   depth: number;
 }) {
   const [collapsed, setCollapsed] = useState(false);
@@ -4407,11 +4846,14 @@ const SessionTreeItem = memo(function SessionTreeItem({
   // Pre-compute the booleans so SessionItem only sees primitives — its memo
   // check then never re-renders unless this row's flags actually changed.
   const isSelected = sessionId === selectedSessionId;
+  const subagentRows = isSelected ? use(SubagentRowsContext) : null;
   const isRunning = runningSessionIds.has(sessionId);
   const isAwaitingInput = awaitingInputIds.has(sessionId);
   const isUnread = unreadSessionIds.has(sessionId);
   const isRecentlyCompleted = !isRunning && (recentlyCompletedIds?.has(sessionId) ?? false);
   const exited = exitedSessions.get(sessionId);
+  const isPinned = pinnedSessionIds.has(sessionId);
+  const archiveBlocked = hasChildren || hasForksElsewhere || (parentSessionIds?.has(sessionId) ?? false);
   // Stable callbacks: depend only on primitives / stable parent callbacks so
   // SessionItem's React.memo stays effective across re-renders.
   const handleClick = useCallback(() => {
@@ -4429,6 +4871,15 @@ const SessionTreeItem = memo(function SessionTreeItem({
   const handleOpenMatch = useCallback((target: SearchMatchTarget) => {
     onOpenSearchMatch?.(node.session, target);
   }, [onOpenSearchMatch, node.session]);
+  const handleTogglePin = useCallback((pinned: boolean) => {
+    onToggleSessionPin(node.session, pinned);
+  }, [onToggleSessionPin, node.session]);
+  const handleSessionDrop = useCallback((draggedId: string, side: PinDropSide) => {
+    onDropSessionOnto?.(draggedId, sessionId, side);
+  }, [onDropSessionOnto, sessionId]);
+  const handleMovePin = useCallback((delta: -1 | 1) => {
+    onMovePinnedSession?.(node.session, delta);
+  }, [onMovePinnedSession, node.session]);
 
   return (
     <div>
@@ -4446,7 +4897,7 @@ const SessionTreeItem = memo(function SessionTreeItem({
         )}
         <SessionItem
           session={node.session}
-          isSelected={isSelected}
+          isSelected={isSelected && !subagentRows?.subagent}
           isRunning={isRunning}
           isAwaitingInput={isAwaitingInput}
           isUnread={isUnread}
@@ -4463,8 +4914,16 @@ const SessionTreeItem = memo(function SessionTreeItem({
           onToggleCollapse={handleToggleCollapse}
           matchesExpanded={matchesOpen}
           onToggleMatches={searchQuery && onOpenSearchMatch ? handleToggleMatches : undefined}
+          pinned={isPinned}
+          onTogglePin={handleTogglePin}
+          archiveBlocked={archiveBlocked}
+          dragEnabled={sessionDragEnabled}
+          onSessionDrop={onDropSessionOnto ? handleSessionDrop : undefined}
+          onMovePin={onMovePinnedSession ? handleMovePin : undefined}
+          hostNode={hostNode}
         />
       </div>
+      {subagentRows?.subagent && subagentRows.onSelectSubagent && <SubagentRow subagent={subagentRows.subagent} onSelectSubagent={subagentRows.onSelectSubagent} depth={depth} />}
       {matchesOpen && searchQuery && onOpenSearchMatch && (
         <SessionSearchMatches key={searchQuery} sessionId={sessionId} query={searchQuery} depth={depth} onOpen={handleOpenMatch} />
       )}
@@ -4487,6 +4946,10 @@ const SessionTreeItem = memo(function SessionTreeItem({
               onSessionDeleted={onSessionDeleted}
               searchQuery={searchQuery}
               onOpenSearchMatch={onOpenSearchMatch}
+              pinnedSessionIds={pinnedSessionIds}
+              onToggleSessionPin={onToggleSessionPin}
+              parentSessionIds={parentSessionIds}
+              sessionDragEnabled={sessionDragEnabled}
               depth={depth + 1}
             />
           ))}
@@ -4498,7 +4961,8 @@ const SessionTreeItem = memo(function SessionTreeItem({
   // Deep-changed inputs warrant a re-render; otherwise skip.
   if (prev.node !== next.node) return false;
   if (prev.selectedSessionId !== next.selectedSessionId) {
-    // Only re-render if THIS node's selection state flipped.
+    // A collapsed parent must re-render: the highlight can land on a descendant.
+    if (prev.node.children.length > 0) return false;
     const id = prev.node.session.id;
     if ((id === prev.selectedSessionId) !== (id === next.selectedSessionId)) return false;
   }
@@ -4515,8 +4979,23 @@ const SessionTreeItem = memo(function SessionTreeItem({
     if ((prev.recentlyCompletedIds?.has(id) ?? false) !== (next.recentlyCompletedIds?.has(id) ?? false)) return false;
   }
   if (prev.unreadSessionIds !== next.unreadSessionIds) {
+    // Nested rows render inside this memo boundary, so a parent must pass a
+    // changed set down even when only a descendant's unread state flipped.
+    if (prev.node.children.length > 0) return false;
     const id = prev.node.session.id;
     if (prev.unreadSessionIds.has(id) !== next.unreadSessionIds.has(id)) return false;
+  }
+  if (prev.pinnedSessionIds !== next.pinnedSessionIds) {
+    // Forks render under this node, so any pin change in the set may matter.
+    if (prev.node.children.length > 0) return false;
+    const id = prev.node.session.id;
+    if (prev.pinnedSessionIds.has(id) !== next.pinnedSessionIds.has(id)) return false;
+  }
+  if (prev.parentSessionIds !== next.parentSessionIds) {
+    // Descendants read the set too, so any change matters when this node has forks below.
+    if (prev.node.children.length > 0) return false;
+    const id = prev.node.session.id;
+    if ((prev.parentSessionIds?.has(id) ?? false) !== (next.parentSessionIds?.has(id) ?? false)) return false;
   }
   if (prev.relativeTimeNow !== next.relativeTimeNow) return false;
   if (prev.exitedSessions !== next.exitedSessions) {
@@ -4528,7 +5007,13 @@ const SessionTreeItem = memo(function SessionTreeItem({
     || prev.onOptimisticRename !== next.onOptimisticRename
     || prev.onSessionDeleted !== next.onSessionDeleted
     || prev.searchQuery !== next.searchQuery
-    || prev.onOpenSearchMatch !== next.onOpenSearchMatch) return false;
+    || prev.onOpenSearchMatch !== next.onOpenSearchMatch
+    || prev.onToggleSessionPin !== next.onToggleSessionPin
+    || prev.hasForksElsewhere !== next.hasForksElsewhere
+    || prev.sessionDragEnabled !== next.sessionDragEnabled
+    || prev.onDropSessionOnto !== next.onDropSessionOnto
+    || prev.onMovePinnedSession !== next.onMovePinnedSession
+    || prev.hostNode !== next.hostNode) return false;
   return true;
 });
 function ExitedSessionIndicator({ title, size = 14 }: { title: string; size?: number }) {
@@ -4651,6 +5136,13 @@ export const SessionItem = memo(function SessionItem({
   onToggleCollapse,
   matchesExpanded = false,
   onToggleMatches,
+  pinned = false,
+  onTogglePin,
+  archiveBlocked = false,
+  dragEnabled = false,
+  onSessionDrop,
+  onMovePin,
+  hostNode,
 }: {
   session: SessionInfo;
   isSelected: boolean;
@@ -4671,6 +5163,19 @@ export const SessionItem = memo(function SessionItem({
   /** Present while a search is active: shows the session's hits below the row. */
   matchesExpanded?: boolean;
   onToggleMatches?: () => void;
+  /** The session is in the Pinned group. */
+  pinned?: boolean;
+  onTogglePin?: (pinned: boolean) => void;
+  /** Archive blocked outside this row: its forks are listed elsewhere. */
+  archiveBlocked?: boolean;
+  /** The row can be dragged to the Pinned group. */
+  dragEnabled?: boolean;
+  /** The row is a pinned row: a dragged session lands above or below it. */
+  onSessionDrop?: (draggedId: string, side: PinDropSide) => void;
+  /** The row is a pinned row: its menu offers Move up/down. */
+  onMovePin?: (delta: -1 | 1) => void;
+  /** A pinned row of a multi-host list: the host the session lives on. */
+  hostNode?: HostNodeLabel;
 }) {
   const { t, locale } = useI18n();
   const [hovered, setHovered] = useState(false);
@@ -4686,6 +5191,9 @@ export const SessionItem = memo(function SessionItem({
   const inputRef = useRef<HTMLInputElement>(null);
   const contentButtonRef = useRef<HTMLButtonElement>(null);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
+  const hostReasonId = useId();
+  const [dragging, setDragging] = useState(false);
+  const [dropSide, setDropSide] = useState<PinDropSide | null>(null);
   const title = session.name || session.firstMessage.slice(0, 50) || session.id.slice(0, 12);
   // A session's composer draft is keyed by its id (ChatWindow's `draftKey`).
   const hasUnsentDraft = useSyncExternalStore(subscribeDrafts, () => hasDraft(session.id), () => false);
@@ -4740,18 +5248,27 @@ export const SessionItem = memo(function SessionItem({
  const handleArchive = useCallback(async () => {
  setConfirmArchive(false);
  setDeleting(true);
+ const controller = new AbortController();
+ const timeout = setTimeout(() => controller.abort(), ARCHIVE_TIMEOUT_MS);
  try {
- const response = await fetch(`/api/sessions/${encodeURIComponent(session.id)}/archive`, { method: "POST" });
- if (!response.ok) throw new Error("Session archive failed");
+ const response = await fetch(`/api/sessions/${encodeURIComponent(session.id)}/archive`, { method: "POST", signal: controller.signal });
+ if (!response.ok) {
+ const body = await response.json().catch(() => null) as { code?: unknown } | null;
+ setDeleting(false);
+ toast.error(t(body?.code === "session_has_children" ? "sessionSidebar.archiveLeafOnly" : "sessionSidebar.archiveFailed"));
+ return;
+ }
  onDeleted?.(session.id);
  } catch {
  setDeleting(false);
  toast.error(t("sessionSidebar.archiveFailed"));
+ } finally {
+ clearTimeout(timeout);
  }
  }, [session.id, onDeleted, t]);
 
-  const archiveBlocked = hasChildren;
-  const archiveTitle = hasChildren ? t("sessionSidebar.archiveLeafOnly") : t("sessionSidebar.archive");
+  const archiveDisabled = hasChildren || archiveBlocked;
+  const archiveTitle = archiveDisabled ? t("sessionSidebar.archiveLeafOnly") : t("sessionSidebar.archive");
 
   const handleDelete = useCallback(async () => {
     setConfirmDelete(false);
@@ -4806,6 +5323,7 @@ export const SessionItem = memo(function SessionItem({
 
   return (
     <div
+ className="session-item-row"
  onClick={confirmArchive || confirmDelete || renaming || deleting ? undefined : onClick}
       onContextMenu={(event) => {
         if (renaming || confirmArchive || confirmDelete || deleting) return;
@@ -4814,6 +5332,28 @@ export const SessionItem = memo(function SessionItem({
         setMenuPoint({ x: event.clientX, y: event.clientY });
         setActionMenuOpen(true);
       }}
+      draggable={dragEnabled && !renaming && !deleting}
+      onDragStart={dragEnabled ? (event) => {
+        event.dataTransfer.setData(SESSION_DRAG_TYPE, session.id);
+        event.dataTransfer.effectAllowed = "move";
+        setActionMenuOpen(false);
+        setDragging(true);
+      } : undefined}
+      onDragEnd={dragEnabled ? () => setDragging(false) : undefined}
+      onDragOver={onSessionDrop ? (event) => {
+        if (dragging || !isSessionDrag(event)) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+        setDropSide(pinDropSide(event));
+      } : undefined}
+      onDragLeave={onSessionDrop ? (event) => { if (leftDropTarget(event)) setDropSide(null); } : undefined}
+      onDrop={onSessionDrop ? (event) => {
+        setDropSide(null);
+        const id = event.dataTransfer.getData(SESSION_DRAG_TYPE);
+        if (!id || id === session.id) return;
+        event.preventDefault();
+        onSessionDrop(id, pinDropSide(event));
+      } : undefined}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
       onFocus={() => setFocusWithin(true)}
@@ -4845,9 +5385,10 @@ export const SessionItem = memo(function SessionItem({
         position: "relative",
         overflow: "hidden",
         background: rowBackground,
-        opacity: deleting ? 0.5 : 1,
+        opacity: deleting ? 0.5 : dragging ? 0.45 : hostNode?.unavailableReason ? 0.55 : 1,
         cursor: confirming || renaming ? "default" : "pointer",
         transition: "background var(--dur-fast) var(--ease-out-warm), opacity var(--dur-fast) var(--ease-out-warm)",
+        ...(dropSide ? PIN_DROP_LINE[dropSide] : {}),
       }}
     >
       {(isSelected || confirming) && (
@@ -4893,7 +5434,7 @@ export const SessionItem = memo(function SessionItem({
           </button>
         </>
       ) : renaming ? (
-        <input ref={inputRef} autoFocus aria-label={t("sessionSidebar.rename")} value={renameValue} onChange={(event) => setRenameValue(event.target.value)} onBlur={commitRename} onKeyDown={(event) => { if (event.key === "Enter") void commitRename(); if (event.key === "Escape") { event.preventDefault(); renameCancelRef.current = true; setRenaming(false); } }} style={{ flex: 1, height: 25, padding: "3px 7px", border: "1px solid var(--accent)", borderRadius: "var(--radius-control)", outline: "none", background: "var(--bg)", color: "var(--text)", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))" }} />
+        <input ref={inputRef} autoFocus aria-label={t("sessionSidebar.rename")} value={renameValue} onChange={(event) => setRenameValue(event.target.value)} onBlur={commitRename} onKeyDown={(event) => { if (event.key === "Enter" && !isImeConfirmEnter(event)) void commitRename(); if (event.key === "Escape") { event.preventDefault(); renameCancelRef.current = true; setRenaming(false); } }} style={{ flex: 1, height: 25, padding: "3px 7px", border: "1px solid var(--accent)", borderRadius: "var(--radius-control)", outline: "none", background: "var(--bg)", color: "var(--text)", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))" }} />
       ) : (
         <>
           {depth > 0 && <GitBranch size={11} strokeWidth={2} style={{ flexShrink: 0, color: "var(--text-dim)" }} aria-hidden="true" />}
@@ -4902,13 +5443,26 @@ export const SessionItem = memo(function SessionItem({
               <Clock size={11} strokeWidth={2} style={{ flexShrink: 0, color: "var(--text-dim)" }} aria-hidden="true" />
             </Tooltip>
           )}
-          <button ref={contentButtonRef} type="button" className="session-item-button" aria-current={isSelected ? "true" : undefined} onKeyDown={(event) => { if (event.key === "Delete") { event.preventDefault(); setConfirmDelete(true); } }} style={{ display: "flex", alignItems: "center", justifyContent: "flex-start", gap: titleCard ? 5 : 0, flex: 1, minWidth: 0 }}>
+          {hostNode?.unavailableReason && <span id={hostReasonId} className="sr-only">{hostNode.unavailableReason}</span>}
+          <button ref={contentButtonRef} type="button" className="session-item-button" aria-current={isSelected ? "true" : undefined} aria-describedby={hostNode?.unavailableReason ? hostReasonId : undefined} onKeyDown={(event) => { if (event.key === "Delete") { event.preventDefault(); setConfirmDelete(true); } }} style={{ display: "flex", alignItems: "center", justifyContent: "flex-start", gap: titleCard ? 5 : 0, flex: 1, minWidth: 0 }}>
             {titleCard && <TitleCardBadge card={titleCard} />}
             <Tooltip content={title}>
               <span style={{ minWidth: 0, maxWidth: "100%", width: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "var(--text)", fontSize: "calc(12.5px * var(--ui-font-scale-lg, 1))", fontWeight: "var(--session-name-weight, 500)", lineHeight: 1.35, letterSpacing: "-0.005em" }}>
               {titleCard ? titleCard.title : title}
             </span>
             </Tooltip>
+            {hostNode && (
+              <>
+                <span className="sr-only">{t("hosts.onNode", { node: hostNode.label })}</span>
+                <span
+                  aria-hidden="true"
+                  title={hostNode.unavailableReason ? `${t("hosts.onNode", { node: hostNode.label })}\n${hostNode.unavailableReason}` : t("hosts.onNode", { node: hostNode.label })}
+                  style={{ flexShrink: 1, minWidth: 0, marginLeft: 6, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: "calc(10.5px * var(--ui-font-scale-sm, 1))", color: "var(--text-dim)" }}
+                >
+                  {hostNode.statusText ? `${hostNode.label} · ${hostNode.statusText}` : hostNode.label}
+                </span>
+              </>
+            )}
             {isAwaitingInput && (
               <span role="img" title={t("sessionSidebar.awaitingInput")} aria-label={t("sessionSidebar.awaitingInput")} style={{ display: "inline-flex", flexShrink: 0, marginLeft: 5, color: "var(--accent)" }}>
                 <MessageCircleQuestion size={11} strokeWidth={2.2} aria-hidden="true" />
@@ -4928,7 +5482,7 @@ export const SessionItem = memo(function SessionItem({
           </Tooltip>}
           <div style={{ display: "flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
             <div style={{ position: "relative", display: "flex", alignItems: "center", justifyContent: "flex-end", width: 64, height: 24, flexShrink: 0 }}>
-              <div aria-hidden={showActions} style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 2, width: "100%", whiteSpace: "nowrap", opacity: showActions ? 0 : 1, pointerEvents: showActions ? "none" : "auto", transition: "opacity var(--dur-fast) var(--ease-out-warm)" }}>
+              <div aria-hidden={showActions} style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 2, width: "100%", whiteSpace: "nowrap", opacity: showActions ? 0 : 1, visibility: showActions ? "hidden" : "visible", transition: "opacity var(--dur-fast) var(--ease-out-warm), visibility var(--dur-fast) var(--ease-out-warm)" }}>
                 {isRunning && <RunningSessionIndicator size={12} />}
                 {!isRunning && (exited ? (
                   <ExitedSessionIndicator title={formatExitedSessionNotice(exited)} size={12} />
@@ -4936,8 +5490,13 @@ export const SessionItem = memo(function SessionItem({
                 {relativeTime && <Tooltip content={new Date(session.modified).toLocaleString(locale)}>
                   <span style={{ minWidth: 42, whiteSpace: "nowrap", textAlign: "right", color: isSelected ? "var(--accent)" : "var(--text-dim)", fontSize: "calc(10px * var(--ui-font-scale-sm, 1))", fontVariantNumeric: "tabular-nums" }}>{relativeTime}</span>
                 </Tooltip>}
+                {pinned && (
+                  <span role="img" title={t("sessionSidebar.pinnedSessions")} aria-label={t("sessionSidebar.pinnedSessions")} style={{ display: "inline-flex", alignItems: "center", flexShrink: 0, color: "var(--accent)" }}>
+                    <Pin size={11} strokeWidth={2} fill="currentColor" aria-hidden="true" />
+                  </span>
+                )}
               </div>
-              <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "flex-end", opacity: showActions ? 1 : 0, pointerEvents: showActions ? "auto" : "none", transition: "opacity var(--dur-fast) var(--ease-out-warm)" }}>
+              <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "flex-end", opacity: showActions ? 1 : 0, visibility: showActions ? "visible" : "hidden", transition: "opacity var(--dur-fast) var(--ease-out-warm), visibility var(--dur-fast) var(--ease-out-warm)" }}>
                 <Tooltip content={t("projects.actions")}>
                   <button type="button" ref={menuButtonRef} className="session-item-icon-button" onClick={(event) => { event.stopPropagation(); setMenuPoint(null); setActionMenuOpen((open) => !open); }} aria-label={t("projects.actions")} aria-expanded={actionMenuOpen} style={{ display: "flex", alignItems: "center", justifyContent: "center", width: 24, height: 24, padding: 0, lineHeight: 0, border: "none", borderRadius: "var(--radius-control)", background: actionMenuOpen ? "var(--bg-selected)" : "transparent", color: actionMenuOpen ? "var(--text)" : "var(--text-dim)", cursor: "pointer" }}>
                   <MoreHorizontal size={14} strokeWidth={2} aria-hidden="true" />
@@ -4945,14 +5504,24 @@ export const SessionItem = memo(function SessionItem({
                 </Tooltip>
                 <SidebarPortalMenu anchor={menuButtonRef} open={actionMenuOpen} onClose={() => setActionMenuOpen(false)} placement="above" point={menuPoint} minWidth={150}>
                   {canOpenInNewWindow && <button type="button" role="menuitem" className="sidebar-menu-item" onClick={(event) => { void handleOpenInNewWindow(event); }} style={{ display: "flex", alignItems: "center", gap: 6, width: "100%", padding: "6px 9px", border: "none", borderRadius: 6, background: "transparent", color: "var(--text-muted)", cursor: "pointer", textAlign: "left", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))" }}><PanelsTopLeft size={12} strokeWidth={1.9} aria-hidden="true" />{t("sessionSidebar.openInNewWindow")}</button>}
- <Tooltip content={archiveTitle}>
-   <button type="button" role="menuitem" data-menu-shortcut="a" aria-keyshortcuts="A" className="sidebar-menu-item" onClick={(event) => { event.stopPropagation(); setActionMenuOpen(false); setConfirmArchive(true); }} disabled={archiveBlocked} style={{ display: "block", width: "100%", padding: "6px 9px", border: "none", borderRadius: 6, background: "transparent", color: archiveBlocked ? "var(--text-dim)" : "var(--text-muted)", cursor: archiveBlocked ? "not-allowed" : "pointer", textAlign: "left", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))", opacity: archiveBlocked ? 0.55 : 1 }}><span>{t("sessionSidebar.archive")}</span><kbd style={{ float: "right", marginLeft: 16, color: "var(--text-dim)", fontFamily: "inherit" }}>A</kbd></button>
- </Tooltip>
+                  {onTogglePin && <button type="button" role="menuitem" data-menu-shortcut="p" aria-keyshortcuts="P" className="sidebar-menu-item" onClick={(event) => { event.stopPropagation(); setActionMenuOpen(false); onTogglePin(!pinned); }} style={{ display: "block", width: "100%", padding: "6px 9px", border: "none", borderRadius: 6, background: "transparent", color: "var(--text-muted)", cursor: "pointer", textAlign: "left", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))" }}><span>{pinned ? t("sessionSidebar.unpin") : t("sessionSidebar.pin")}</span><kbd style={{ float: "right", marginLeft: 16, color: "var(--text-dim)", fontFamily: "inherit" }}>P</kbd></button>}
+                  {onMovePin && (
+                    <>
+                      <button type="button" role="menuitem" className="sidebar-menu-item" onClick={(event) => { event.stopPropagation(); setActionMenuOpen(false); onMovePin(-1); }} style={{ display: "block", width: "100%", padding: "6px 9px", border: "none", borderRadius: 6, background: "transparent", color: "var(--text-muted)", cursor: "pointer", textAlign: "left", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))" }}>{t("projects.moveUp")}</button>
+                      <button type="button" role="menuitem" className="sidebar-menu-item" onClick={(event) => { event.stopPropagation(); setActionMenuOpen(false); onMovePin(1); }} style={{ display: "block", width: "100%", padding: "6px 9px", border: "none", borderRadius: 6, background: "transparent", color: "var(--text-muted)", cursor: "pointer", textAlign: "left", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))" }}>{t("projects.moveDown")}</button>
+                    </>
+                  )}
+<button type="button" role="menuitem" data-menu-shortcut="a" aria-keyshortcuts="A" className="sidebar-menu-item" onClick={(event) => { event.stopPropagation(); setActionMenuOpen(false); setConfirmArchive(true); }} disabled={archiveDisabled} title={archiveTitle} style={{ display: "block", width: "100%", padding: "6px 9px", border: "none", borderRadius: 6, background: "transparent", color: archiveDisabled ? "var(--text-dim)" : "var(--text-muted)", cursor: archiveDisabled ? "not-allowed" : "pointer", textAlign: "left", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))", opacity: archiveDisabled ? 0.55 : 1 }}><span>{t("sessionSidebar.archive")}</span><kbd style={{ float: "right", marginLeft: 16, color: "var(--text-dim)", fontFamily: "inherit" }}>A</kbd></button>
                   <button type="button" role="menuitem" data-menu-shortcut="r" aria-keyshortcuts="R" className="sidebar-menu-item" onClick={(event) => { startRename(event); setActionMenuOpen(false); }} style={{ display: "block", width: "100%", padding: "6px 9px", border: "none", borderRadius: 6, background: "transparent", color: "var(--text-muted)", cursor: "pointer", textAlign: "left", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))" }}><span>{t("sessionSidebar.rename")}</span><kbd style={{ float: "right", marginLeft: 16, color: "var(--text-dim)", fontFamily: "inherit" }}>R</kbd></button>
                   <button type="button" role="menuitem" data-menu-shortcut="c" aria-keyshortcuts="C" className="sidebar-menu-item" onClick={(event) => { event.stopPropagation(); setActionMenuOpen(false); void handleCopyTranscript(); }} disabled={copyingTranscript} style={{ display: "block", width: "100%", padding: "6px 9px", border: "none", borderRadius: 6, background: "transparent", color: "var(--text-muted)", cursor: copyingTranscript ? "default" : "pointer", textAlign: "left", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))", opacity: copyingTranscript ? 0.55 : 1 }}><span>{t("sessionSidebar.copyTranscript")}</span><kbd style={{ float: "right", marginLeft: 16, color: "var(--text-dim)", fontFamily: "inherit" }}>C</kbd></button>
                   <button type="button" role="menuitem" data-menu-shortcut="d" aria-keyshortcuts="D" className="sidebar-menu-item" onClick={(event) => { event.stopPropagation(); setActionMenuOpen(false); setConfirmDelete(true); }} style={{ display: "block", width: "100%", padding: "6px 9px", border: "none", borderRadius: 6, background: "transparent", color: "var(--status-error)", cursor: "pointer", textAlign: "left", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))" }}><span>{t("sessionSidebar.delete")}</span><kbd style={{ float: "right", marginLeft: 16, color: "var(--text-dim)", fontFamily: "inherit" }}>D</kbd></button>
                 </SidebarPortalMenu>
               </div>
+              {onTogglePin && (
+                <button type="button" className="session-item-pin-button" onClick={(event) => { event.stopPropagation(); onTogglePin(!pinned); }} title={pinned ? t("sessionSidebar.unpin") : t("sessionSidebar.pin")} aria-label={pinned ? t("sessionSidebar.unpin") : t("sessionSidebar.pin")} aria-pressed={pinned} style={{ alignItems: "center", justifyContent: "center", padding: 0, lineHeight: 0, border: "none", borderRadius: "var(--radius-control)", background: "transparent", cursor: "pointer" }}>
+                  <Pin size={13} strokeWidth={2} fill={pinned ? "currentColor" : "none"} aria-hidden="true" />
+                </button>
+              )}
             </div>
           </div>
         </>

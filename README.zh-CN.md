@@ -75,6 +75,11 @@ ompweb 为你的本地 omp 运行时提供一个浏览器工作区：会话浏�
 | 移动端：Rosé Pine<br>![](screenshots/screenshot-theme-rose-pine-mobile.png) | 移动端：Rosé Pine Dawn<br>![](screenshots/screenshot-theme-rose-pine-dawn-mobile.png) |
 </details>
 
+## 环境要求
+
+- 无需另行安装 omp：ompweb 使用自己的 [omp](https://github.com/can1357/oh-my-pi) 构建 `ompweb-omp`，直接使用 `~/.omp` 中的设置、认证和会话。该构建由 [oh-my-pi 分支](https://github.com/ompweb-dev/oh-my-pi/releases)构建并发布，而不是 ompweb。每种安装方式（npm、npx 或单一可执行文件）都会在首次启动时从其 ompweb 版本固定的分支发布（`omp-runner.json`）下载 `ompweb-omp`，校验 SHA-256 后保存（单一可执行文件放在同一目录，其他方式放在 `~/.omp/agent/omp-web/omp/<version>/<发布标签>/`）；也可用 `ompweb fetch-omp` 手动获取。支持的平台为 linux-x64、linux-arm64、darwin-x64、darwin-arm64 和 windows-x64；在其他平台（musl 的 Linux、Arm 版 Windows、FreeBSD）上无法启动会话。无法访问 GitHub 的机器请将 `OMP_WEB_OMP_BIN` 指向该发布的 `ompweb-omp-<os>-<arch>` 副本
+- Node.js `>= 24`。服务器运行在 [Bun](https://bun.sh) 上，Bun 会作为 npm 包的依赖自动安装（找不到随包安装的 Bun 时使用 `PATH` 中的 Bun）
+
 ## 🐳 Docker 运行
 
 本项目也支持在 Docker（Linux）环境中运行：仓库根目录的 `docker-compose.yaml` 会构建镜像、挂载代码仓库并映射启动器端口。一条命令即可启动：
@@ -142,7 +147,7 @@ omp-web **不再把明文密码交给服务器**：每个 `omp` 会话都继承�
 | `OMP_WEB_NO_OPEN` | 启动后是否跳过自动打开浏览器 | `0` (`1` 表示不自动打开) |
 | `OMP_WEB_DISABLE_AUTOUPDATE` | 设为 `1` 时禁用更新检查和应用内更新；修改后需重启 | `0` |
 | `OMP_WEB_NAME` | 浏览器标签页和已安装应用中显示的名称。设为 `url`、`host` 或 `domain`（不区分大小写）时使用浏览器所连接的主机名（不含端口），localhost 和 IP 地址仍显示 `omp web`；其他值按原样使用。修改后需重启 | `omp web` |
-| `OMP_WEB_OMP_BIN` | 指定 `omp` 二进制可执行文件的绝对路径 | 自动从 `PATH` 环境变量中查找 |
+| `OMP_WEB_OMP_BIN` | 用于替代下载版的 `ompweb-omp` 构建路径（无法访问 GitHub 的机器上为分支发布的 `ompweb-omp-<os>-<arch>` 副本，或本检出自身的 `runner/` 构建）。原生 `omp` 不会说 ompweb 的通道，因此不可用 | _下载的 `ompweb-omp`_ |
 | `OMP_WEB_STT_ENDPOINT` | OpenAI 兼容的语音转文字接口 URL。不设置时使用 `OMP_WEB_STT_MODEL` 通过 omp 自身的凭据转录 | _无_ |
 | `OMP_WEB_STT_KEY` | STT 接口对应的 API Key | _无_ |
 | `OMP_WEB_STT_MODEL` | STT 接口的模型名称。未设置接口时：使用 omp 登录凭据运行的 omp 语音转文字模型，例如 `openai-codex/codex-transcribe`（ChatGPT 订阅；需要包含该模型的 omp 版本） | _无（未设置接口时禁用）_ |
@@ -150,6 +155,28 @@ omp-web **不再把明文密码交给服务器**：每个 `omp` 会话都继承�
 | `HTTP_PROXY` / `HTTPS_PROXY` | 后端请求所使用的代理配置 | *(系统默认)* |
 
 **`OMP_WEB_NAME` 与已安装应用。** 已安装应用（PWA）通常以安装时所在页面的名称命名。如果之后修改了 `OMP_WEB_NAME`，或在 `OMP_WEB_NAME` 为 `url`、`host` 或 `domain` 时通过其他地址访问 omp-web，操作系统可能也会重命名已安装的应用。建议将 `OMP_WEB_NAME` 留空，或设置一个无论通过哪个域名或地址访问都能识别这台 omp-web 服务器的名称。
+
+## 本地开发
+
+```bash
+git clone https://github.com/Splinterjke/ompweb.git
+cd ompweb
+npm install
+npm run fetch-omp   # ompweb 的 omp runner（omp-runner.json 固定的分支发布）
+npm run dev
+```
+
+本地开发服务器运行在 [http://127.0.0.1:30178](http://127.0.0.1:30178)。它使用 `npm run fetch-omp` 下载的 runner（每个固定版本一次）；`npm run smoke` 和 `npm run build:binary` 会自行下载。
+
+`npm run dev` 以 Bun 热重载方式运行服务器。`npm run build` 将浏览器端应用打包到 `dist/`，`npm start` 在 30177 端口提供该产物（可用 `npm run smoke` 检查结果）。`npm run dev:lan` 会将开发服务器绑定到所有网络接口。
+
+### 代码检查
+
+```bash
+npm run typecheck   # TypeScript 类型检查
+npm run lint        # ESLint 检查
+npm test            # 运行测试套件 (bun test)
+```
 
 ## 📄 开源协议
 

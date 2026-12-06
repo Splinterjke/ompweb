@@ -3,7 +3,7 @@ import { Tooltip } from "./ui/primitives";
 
 import React, { useRef, useState, useCallback, useEffect, useLayoutEffect, useImperativeHandle, forwardRef, memo, KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
-import { Ban, ChevronDown, ClipboardPaste, Clock3, CornerDownRight, ListChecks, Loader2, Mic, Paperclip, Pause, Play, Plus, Radar, RotateCw, Search, Shrink, Snail, Sparkles, Target, Terminal, Wrench, X, Zap } from "lucide-react";
+import { Ban, Brain, ChevronDown, ClipboardPaste, Clock3, CornerDownRight, ListChecks, Loader2, Maximize2, Mic, Paperclip, Pause, Play, Plus, Radar, RotateCw, Search, Shrink, Snail, Sparkles, Target, Terminal, Wrench, X, Zap } from "lucide-react";
 import { ContextDetailPanel } from "./ComposerPanels";
 import { SessionInfoButton } from "./SessionInfoPopover";
 import type { ToolPreset } from "@/lib/tool-presets";
@@ -70,6 +70,7 @@ import { FolderIcon, getFileIcon } from "./FileIcons";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useI18n } from "@/lib/i18n";
 import { selectableThinkingLevels, DEFAULT_THINKING_LEVELS } from "@/lib/thinking-levels";
+import { getToolPresetToolCount } from "@/lib/tool-presets";
 
 const SLOW_MODE_SAME_DAY_MS = 20 * 3_600_000;
 
@@ -206,10 +207,20 @@ interface Props {
   onAbortCompaction?: () => void;
   isCompacting?: boolean;
   compactResult?: CompactResultInfo | null;
-  thinkingLevel?: string;
+  configuredThinkingLevel?: string;
+  observedThinkingLevel?: string;
+  thinkingLevelDisabled?: boolean;
+  useDraftThinkingDefault?: boolean;
   onThinkingLevelChange?: (level: string) => void;
   availableThinkingLevels?: string[] | null;
   thinkingLevelMap?: Record<string, string | null> | null;
+  /** Tool preset the current session was spawned with (#356 item 2): null
+   * when unknown — a session from before this was recorded, or from
+   * another browser or process. The badge then shows the preset for new
+   * sessions instead, and no banner is shown. */
+  sessionToolPreset?: ToolPreset | null;
+  /** True for a brand-new chat: the preset shown is the one the next spawn will use. */
+  isNewSession?: boolean;
   /** Display name for the current model when the catalog does not know it. */
   modelNameOverride?: string | null;
   retryInfo?: { attempt: number; maxAttempts: number; delayMs?: number; startedAt?: number; errorMessage?: string } | null;
@@ -682,7 +693,8 @@ function ComposerModeStatus({ goal, goalInfo, onGoalCommand, onTrackGoal, showGo
 export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatInput({
   onSend, onPredictWord, onPredictWordFeedback, onAbort, onSteer, onFollowUp, isStreaming, sendPending, modelSwitching, model, isAutoModelSelection, modelNames, modelList, modelError, modelsLoading, onModelChange, fastModeEnabled, fastModeActive, usageLimit, fastModeSupported, onFastModeChange, slowModeSupported, slowModeEnabled, slowModeScope, onSlowModeChange,
   onAbortCompaction, isCompacting, compactResult,
-  thinkingLevel, onThinkingLevelChange, availableThinkingLevels, thinkingLevelMap, modelNameOverride,
+  configuredThinkingLevel, observedThinkingLevel, thinkingLevelDisabled, useDraftThinkingDefault, onThinkingLevelChange, availableThinkingLevels, thinkingLevelMap, modelNameOverride,
+  toolPreset, onToolPresetChange, sessionToolPreset, isNewSession,
   retryInfo, queuedMessages, inputHistory = [], onAbortRetry,
   slashCommands, slashCommandsLoading, onLoadSlashCommands,
   onBuiltinCommand,
@@ -692,8 +704,6 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   advisorActive,
   advisorModel,
   onCompact,
-  toolPreset,
-  onToolPresetChange,
   contextUsage,
   sessionStats,
   modelCapacity,
@@ -736,6 +746,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const historyListboxId = `${composerId}-history`;
   const slashListboxId = `${composerId}-slash`;
   const atListboxId = `${composerId}-at`;
+  const thinkingMenuId = `${composerId}-thinking-menu`;
   const sessionInfoWrapRef = useRef<HTMLDivElement | null>(null);
   const [mobileEnterToSend, setMobileEnterToSend] = useState(false);
   useEffect(() => {
@@ -813,6 +824,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [plusExpanded, setPlusExpanded] = useState<"tools" | "advisor" | null>(null);
   const [contextOpen, setContextOpen] = useState(false);
+  // Full-screen editing surface for long prompts; shares the composer's draft
+  // value, so closing it (or sending from it) keeps the same text.
+  const [editorFullscreen, setEditorFullscreen] = useState(false);
   // The ring portals to its placement target: the AppShell top-bar mount on
   // phones with the "Context ring (mobile)" setting on "topbar", otherwise
   // the composer's own anchor (desktop always; phones on "composer"). On
@@ -839,6 +853,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     return () => clearInterval(interval);
   }, [retryInfo?.delayMs, retryInfo?.startedAt]);
 
+  const composerGroupRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const modelDropdownPanelRef = useRef<HTMLDivElement>(null);
@@ -1008,6 +1023,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   useEffect(() => {
     if (!(isRecording || isPaused || isReviewing || isTranscribing || transcribeError)) return;
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (composerGroupRef.current?.closest("[inert]")) return;
       if (e.key === "Escape") {
         e.preventDefault();
         cancelDictation();
@@ -1813,10 +1829,13 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
 
   // When the client index is truncated (repo larger than the index cap),
   // local filtering cannot see deep files, so queries are also ranked
-  // server-side against the full listing. Local matches render immediately
-  // and are replaced when the (debounced) server result for the current
-  // query arrives; stale responses are ignored via the query/cwd tag.
-  const needsServerSearch = Boolean(atQueryText && fileIndex?.truncated && fileIndex.workspaceKey === fileIndexOwner);
+  // server-side against the full listing. A query with a directory prefix
+  // goes to the server too: the server relaxes .gitignore filtering under
+  // an explicitly typed prefix (#583), which the local listing cannot see.
+  // Local matches render immediately and are replaced when the (debounced)
+  // server result for the current query arrives; stale responses are
+  // ignored via the query/cwd tag.
+  const needsServerSearch = Boolean(atQueryText && fileIndex?.workspaceKey === fileIndexOwner && (fileIndex?.truncated || atQueryText.includes("/")));
   useEffect(() => {
     if (!needsServerSearch || !cwd || !atQueryText) return;
     const workspaceKey = fileIndexOwner;
@@ -2579,21 +2598,35 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         saved: formatTokenCount(compactSavedTokens, locale),
       })
     : null;
+  // The session's active toolset (#356 item 2): what this session was spawned
+  // with when known, else the preset a new session would spawn with. A
+  // restricted toolset is loud: a badge by the context gauge, and a persistent
+  // banner while the session is known to run restricted.
+  const activeToolPreset = sessionToolPreset ?? toolPreset ?? "full";
+  const toolPresetKnown = sessionToolPreset != null || isNewSession === true;
+  const activeToolCount = getToolPresetToolCount(activeToolPreset);
+  const toolsetBadgeLabel = `tools: ${activeToolPreset}${activeToolCount === null ? "" : ` (${activeToolCount})`}`;
+  const restrictedToolPreset = toolPresetKnown && activeToolPreset !== "full" ? activeToolPreset : null;
+  const thinkingDisabled = isStreaming || !!thinkingLevelDisabled;
+  const autoOptionLabel = useDraftThinkingDefault ? t("chatInput.thinkingAuto") : t("chatInput.reasoningAuto");
   const thinkingDisplayLabel = (() => {
-    const lvl = thinkingLevel ?? "auto";
-    if (lvl === "auto" || !thinkingLevelMap) return lvl;
-    return thinkingLevelMap[lvl] ?? lvl;
+    if (configuredThinkingLevel === "auto") {
+      return observedThinkingLevel && observedThinkingLevel !== "auto"
+        ? t("chatInput.reasoningAutoTurn", { level: observedThinkingLevel })
+        : autoOptionLabel;
+    }
+    if (configuredThinkingLevel) return t("chatInput.reasoningFixed", { level: configuredThinkingLevel });
+    if (observedThinkingLevel) return t("chatInput.reasoningLevel", { level: observedThinkingLevel });
+    return t("chatInput.reasoningUnknown");
   })();
   const thinkingLevelOptions = React.useMemo(
     () => selectableThinkingLevels(availableThinkingLevels),
     [availableThinkingLevels],
   );
-  // A run starting mid-interaction must not leave the reasoning menu
-  // open: the level only applies to the next prompt, and the trigger is
-  // disabled while streaming.
+  // A run or a pending change can lock an already open picker.
   useEffect(() => {
-    if (isStreaming) setThinkingDropdownOpen(false);
-  }, [isStreaming]);
+    if (thinkingDisabled) setThinkingDropdownOpen(false);
+  }, [thinkingDisabled]);
 
   useLayoutEffect(() => {
     const wrap = contextWrapRef.current;
@@ -2684,6 +2717,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
 
   return (
     <div
+      ref={composerGroupRef}
       role="group"
       aria-label={t("chatInput.composerLabel")}
       style={{
@@ -3490,8 +3524,53 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
             )}
           </div>
         )}
+        {/* Restricted toolset banner (#356 item 2): persistent while this
+            session is known to run restricted. Changing the preset only
+            affects new sessions (see the toolPresetNotice); this session
+            keeps its tools, so the banner stays until a new session starts. */}
+        {restrictedToolPreset && onToolPresetChange && (
           <div
-            data-shell={shellMode}
+            role="status"
+            style={{
+              border: "1px solid var(--status-warning)",
+              borderBottom: "none",
+              borderRadius: "var(--radius-card) var(--radius-card) 0 0",
+              background: "color-mix(in srgb, var(--status-warning) 12%, var(--bg-panel))",
+              padding: "8px 14px",
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+              fontSize: 12,
+              color: "var(--text)",
+            }}
+          >
+            <span style={{ flex: 1, minWidth: 0 }}>
+              {restrictedToolPreset === "none"
+                ? t("chatInput.restrictedToolsBannerNone")
+                : t("chatInput.restrictedToolsBanner", { count: getToolPresetToolCount(restrictedToolPreset) ?? 0 })}
+            </span>
+            <button
+              type="button"
+              onClick={() => onToolPresetChange("full")}
+              style={{
+                flexShrink: 0,
+                height: 26,
+                padding: "0 10px",
+                background: "var(--bg-subtle)",
+                border: "1px solid var(--border)",
+                borderRadius: "var(--radius-control)",
+                color: "var(--text)",
+                cursor: "pointer",
+                fontSize: 12,
+                fontWeight: 600,
+              }}
+            >
+              {t("chatInput.restoreFullTools")}
+            </button>
+          </div>
+        )}
+        <div
+          data-shell={shellMode}
             className={`chat-input-shell ${isStreaming ? "chat-input-shell-streaming" : ""}`}
             style={{
               display: "flex",
@@ -3921,23 +4000,28 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                 <Tooltip content={t("chatInput.changeReasoningTitle", { level: thinkingDisplayLabel })}>
                   <button
                   onClick={() => setThinkingDropdownOpen((v) => !v)}
-                  disabled={isStreaming}
+                  disabled={thinkingDisabled}
+                  title={t("chatInput.changeReasoningTitle", { level: thinkingDisplayLabel })}
+                  aria-controls={thinkingMenuId}
                   aria-label={`${t("chatInput.changeReasoning")}: ${thinkingDisplayLabel}`}
                   aria-expanded={thinkingDropdownOpen}
                   aria-haspopup="menu"
                   style={{
                     display: "flex", alignItems: "center", gap: 5,
                     height: 28, padding: "0 8px", background: thinkingDropdownOpen ? "var(--bg-hover)" : "none",
-                    border: "none", borderRadius: 7, color: "var(--text-muted)", cursor: isStreaming ? "not-allowed" : "pointer",
-                    opacity: isStreaming ? 0.5 : 1, fontSize: "calc(12px * var(--ui-font-scale-lg, 1))",
+                    border: "none", borderRadius: 7, color: "var(--text-muted)", cursor: thinkingDisabled ? "not-allowed" : "pointer",
+                    opacity: thinkingDisabled ? 0.5 : 1, fontSize: "calc(12px * var(--ui-font-scale-lg, 1))",
                     transition: "background var(--dur-fast) var(--ease-out-warm), color var(--dur-fast) var(--ease-out-warm)",
                   }}
-                  onMouseEnter={(e) => { if (!isStreaming) { e.currentTarget.style.background = "var(--bg-hover)"; e.currentTarget.style.color = "var(--text)"; } }}
+                  onMouseEnter={(e) => { if (!thinkingDisabled) { e.currentTarget.style.background = "var(--bg-hover)"; e.currentTarget.style.color = "var(--text)"; } }}
                   onMouseLeave={(e) => { e.currentTarget.style.background = thinkingDropdownOpen ? "var(--bg-hover)" : "none"; e.currentTarget.style.color = "var(--text-muted)"; }}
                 >
-                  {/* TUI-style level icon; the name stays next to it on wide toolbars and
-                      in title/aria always. Provider-defined levels show just the name. */}
-                  <ThinkingGlyph level={thinkingLevel ?? "auto"} />
+                  {/* TUI-style level glyph; wide toolbars also show the level
+                      name (label hidden by CSS on narrow toolbars) and the
+                      label always stays in title/aria. */}
+                  {configuredThinkingLevel ? <ThinkingGlyph level={configuredThinkingLevel} /> : (
+                    <span className="composer-thinking-glyph" aria-hidden="true"><Brain /></span>
+                  )}
                   <span className="composer-thinking-label" style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", textTransform: "capitalize" }}>{thinkingDisplayLabel}</span>
                   <ChevronDown size={12} strokeWidth={1.8} style={{ flexShrink: 0, opacity: 0.7, transform: thinkingDropdownOpen ? "rotate(180deg)" : "none", transition: "transform var(--dur-fast) var(--ease-out-warm)" }} aria-hidden="true" />
                 </button>
@@ -3945,6 +4029,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                 {thinkingDropdownOpen && (
                   <div
                     className="picker-panel"
+                    id={thinkingMenuId}
                     role="menu"
                     style={{
                       position: "absolute", bottom: "calc(100% + 6px)", left: 0,
@@ -3961,9 +4046,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                     </div>
                     <div className="picker-thinking-cards">
                       {thinkingLevelOptions.map((lvl) => {
-                        const isActive = (thinkingLevel ?? "auto") === lvl;
-                        const mappedVal = (lvl !== "auto" && thinkingLevelMap) ? thinkingLevelMap[lvl] : undefined;
-                        const displayLabel = (mappedVal != null && mappedVal !== lvl) ? mappedVal : lvl;
+                        const isActive = configuredThinkingLevel === lvl;
+                        const mapped = thinkingLevelMap && Object.hasOwn(thinkingLevelMap, lvl) ? thinkingLevelMap[lvl] : undefined;
+                        const displayLabel = lvl === "auto" ? autoOptionLabel : mapped && mapped !== lvl ? `${lvl} → ${mapped}` : lvl;
                         return (
                           <button
                             className="picker-thinking-card"
@@ -3971,7 +4056,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                             role="menuitemradio"
                             aria-checked={isActive}
                             key={lvl}
-                            onClick={() => { setThinkingDropdownOpen(false); if (!isActive && !isStreaming) onThinkingLevelChange(lvl); }}
+                            onClick={() => { setThinkingDropdownOpen(false); if (!isActive && !thinkingDisabled) onThinkingLevelChange(lvl); }}
                           >
                             <span className="picker-check">
                               {isActive && <svg width="11" height="11" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="1.5 5 4 7.5 8.5 2.5" /></svg>}
@@ -4088,6 +4173,42 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                 <Zap size={14} strokeWidth={2} fill="currentColor" aria-hidden="true" />
               </button>
               </Tooltip>
+            )}
+
+            {/* Active toolset badge (#356 item 2): what this session runs
+                with, next to the model/context gauge. Select it to change
+                the preset (applies to new sessions). */}
+            {onToolPresetChange && (
+              <button
+                type="button"
+                onClick={() => { setPlusMenuOpen(true); setPlusExpanded("tools"); }}
+                title={toolPresetKnown
+                  ? t("chatInput.toolsetBadgeTitle", { preset: activeToolPreset })
+                  : t("chatInput.toolsetBadgeTitleUnknown", { preset: activeToolPreset })}
+                aria-label={toolPresetKnown
+                  ? t("chatInput.toolsetBadgeTitle", { preset: activeToolPreset })
+                  : t("chatInput.toolsetBadgeTitleUnknown", { preset: activeToolPreset })}
+                className="ui-focus-ring"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  height: 28,
+                  padding: "0 8px",
+                  flexShrink: 0,
+                  background: restrictedToolPreset ? "color-mix(in srgb, var(--status-warning) 12%, transparent)" : "none",
+                  border: restrictedToolPreset ? "1px solid var(--border)" : "1px solid var(--border)",
+                  borderRadius: 7,
+                  color: restrictedToolPreset ? "var(--status-warning)" : "var(--text-muted)",
+                  cursor: "pointer",
+                  fontSize: 11.5,
+                  fontFamily: "var(--font-mono)",
+                  fontWeight: 600,
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {toolsetBadgeLabel}
+              </button>
             )}
 
             {/* The ring's composer anchor: hidden while the ring portals to
@@ -4273,6 +4394,27 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
               )}
             </button>
             </Tooltip>
+            {/* Full-screen editor for long prompts */}
+            <button
+              type="button"
+              onClick={() => setEditorFullscreen(true)}
+              title={t("chatInput.expandEditor")}
+              aria-label={t("chatInput.expandEditor")}
+              style={{
+                display: "flex", alignItems: "center", justifyContent: "center",
+                width: 28, height: 28, padding: 0,
+                background: "none",
+                border: "none",
+                borderRadius: 7,
+                color: "var(--text-muted)",
+                cursor: "pointer",
+                transition: "background var(--dur-fast) var(--ease-out-warm), color var(--dur-fast) var(--ease-out-warm)",
+              }}
+              onMouseEnter={(e) => { e.currentTarget.style.background = "var(--bg-hover)"; }}
+              onMouseLeave={(e) => { e.currentTarget.style.background = "none"; }}
+            >
+              <Maximize2 size={14} strokeWidth={1.8} aria-hidden="true" />
+            </button>
             {/* Primary action: Send (idle) / Steer or Queue (typed while a run owns the session but is not streaming, per Settings) / Stop (running) */}
             {primaryActionQueuesMessage ? (
               <Tooltip content={t(primaryActionMode === "steer" ? "chatInput.steerNowTitle" : "chatInput.queueMessage")}>
@@ -4421,6 +4563,86 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
 
 
       </div>
+      {editorFullscreen && createPortal(
+        <div
+          role="dialog"
+          aria-label={t("chatInput.fullscreenEditor")}
+          aria-modal="true"
+          style={{
+            position: "fixed", inset: 0, zIndex: 100,
+            display: "flex", flexDirection: "column",
+            background: "var(--bg)", padding: "16px",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12 }}>
+            <span style={{ flex: 1, minWidth: 0, fontSize: 14, fontWeight: 600, color: "var(--text)" }}>{t("chatInput.fullscreenEditor")}</span>
+            <span style={{ fontSize: 12, color: "var(--text-dim)" }}>{t("chatInput.fullscreenEditorHint")}</span>
+            <button
+              type="button"
+              onClick={() => setEditorFullscreen(false)}
+              title={t("chatInput.doneEditing")}
+              aria-label={t("chatInput.doneEditing")}
+              style={{
+                display: "flex", alignItems: "center", justifyContent: "center",
+                width: 32, height: 32, padding: 0,
+                background: "var(--bg-panel)", border: "1px solid var(--border)",
+                borderRadius: 8, color: "var(--text)", cursor: "pointer",
+                fontSize: 13, fontWeight: 600,
+              }}
+            >
+              <X size={14} strokeWidth={1.8} aria-hidden="true" />
+            </button>
+          </div>
+          <textarea
+            autoFocus
+            value={value}
+            onChange={(e) => setValue(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") { e.stopPropagation(); setEditorFullscreen(false); }
+              else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); setEditorFullscreen(false); void handleSend(); }
+            }}
+            placeholder={t("chatInput.placeholder")}
+            aria-label={t("chatInput.fullscreenEditor")}
+            style={{
+              flex: 1, minHeight: 0, width: "100%",
+              background: "var(--bg-panel)",
+              border: "1px solid var(--border)", borderRadius: "var(--radius-card)",
+              outline: "none", resize: "none",
+              color: "var(--text)",
+              fontSize: "var(--chat-user-font-size)",
+              lineHeight: "var(--chat-line-height)",
+              fontFamily: "inherit",
+              padding: "12px 14px",
+            }}
+          />
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 12 }}>
+            <button
+              type="button"
+              onClick={() => setEditorFullscreen(false)}
+              style={{
+                display: "flex", alignItems: "center", height: 32, padding: "0 14px",
+                background: "var(--bg-panel)", border: "1px solid var(--border)", borderRadius: 8,
+                color: "var(--text)", cursor: "pointer", fontSize: 13, fontWeight: 600,
+              }}
+            >
+              {t("chatInput.doneEditing")}
+            </button>
+            <button
+              type="button"
+              onClick={() => { setEditorFullscreen(false); void handleSend(); }}
+              disabled={submissionBlocked || !(value.trim() || hasAttachments)}
+              style={{
+                display: "flex", alignItems: "center", height: 32, padding: "0 14px",
+                background: "var(--accent-strong)", border: "none", borderRadius: 8,
+                color: "var(--on-accent)", cursor: "pointer", fontSize: 13, fontWeight: 600,
+              }}
+            >
+              {t("chatInput.send")}
+            </button>
+          </div>
+        </div>,
+        document.body,
+      )}
     </div>
   );
 }));

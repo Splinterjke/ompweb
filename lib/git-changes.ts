@@ -97,18 +97,33 @@ async function findRepositoryRoot(cwd: string): Promise<string | null> {
   }
 }
 
+function canonicalizePath(p: string): string {
+  // Resolve symlinks so a project opened through a symlinked path compares
+  // equal to the canonical repository root git reports (#322). Missing paths
+  // (e.g. deleted files in a status listing) keep the lexical resolution.
+  // .native returns the on-disk casing on case-insensitive filesystems
+  // (macOS APFS), matching sameOnDiskEntry in lib/omp/agents-service.ts;
+  // the plain realpathSync preserves input casing and would let two
+  // spellings of the same directory compare unequal.
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
 function isWithinPath(parent: string, target: string): boolean {
-  // realpath both sides: `git rev-parse --show-toplevel` returns canonical
-  // paths (e.g. /private/var/...) while callers may pass symlink forms like
-  // /var/... — an unresolved lexical compare would drop every file.
-  const resolve = (p: string): string => {
-    try {
-      return fs.realpathSync(p);
-    } catch {
-      return path.resolve(p);
-    }
-  };
-  const relative = path.relative(resolve(parent), resolve(target));
+  const relative = path.relative(canonicalizePath(parent), canonicalizePath(target));
+  return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
+}
+
+// Lexical containment against an already-canonical parent: the target is a
+// git status entry, whose location is repo-relative, so following the entry
+// itself would drop a tracked symlink that points outside the selected
+// directory. The canonical parent is what fixes the symlinked-cwd case
+// (#322); the entry's own target is never resolved here.
+function isWithinCanonicalParent(canonicalParent: string, target: string): boolean {
+  const relative = path.relative(canonicalParent, path.resolve(target));
   return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
 }
 
@@ -192,23 +207,28 @@ export async function getGitStatus(cwd: string): Promise<GitStatusResponse> {
     return { isGitRepository: false, repositoryRoot: null, files: [], branch: null, upstream: null, ahead: 0, behind: 0, diffAdded: 0, diffDeleted: 0 };
   }
 
+  // The cwd is canonicalized once: it is constant across the filter, and
+  // entries are compared by location only (isWithinCanonicalParent) so a
+  // tracked symlink inside the selection is kept even when its target
+  // points outside it. getGitFileDiff below keeps the fully canonical
+  // check, since git reads the file content through the link there.
+  // Entries are repo-relative, so resolve them against the canonical root:
+  // findRepositoryRoot keeps cwd's own spelling since #450, which for a
+  // symlinked cwd is the link spelling — resolving entries against it
+  // would put them lexically outside the canonical cwd and drop them
+  // (#322). Only the root is canonicalized, never an entry itself.
+  const canonicalCwd = canonicalizePath(cwd);
+  const canonicalRoot = canonicalizePath(repositoryRoot);
   const entries = (await readStatusEntries(repositoryRoot))
-    .filter((entry) => isWithinPath(cwd, path.resolve(repositoryRoot, entry.path)));
+    .filter((entry) => isWithinCanonicalParent(canonicalCwd, path.resolve(canonicalRoot, entry.path)));
   const reasons = await readCollapseReasons(repositoryRoot, entries.map((entry) => entry.path));
-  const files = entries.map((entry): GitFileStatus => {
-    // Omit `collapseReason` entirely when the file has no .gitattributes
-    // reason: the Rust host (the default backend) never emits the key, and
-    // lib/git-parity.test.mjs deep-equals the two implementations, where an
-    // explicit `undefined` property is not equal to an absent one.
-    const reason = reasons.get(entry.path);
-    return {
-      filePath: path.resolve(repositoryRoot, entry.path),
-      ...classifyGitStatus(entry),
-      indexStatus: entry.indexStatus,
-      worktreeStatus: entry.worktreeStatus,
-      ...(reason !== undefined ? { collapseReason: reason } : {}),
-    };
-  });
+  const files = entries.map((entry): GitFileStatus => ({
+    filePath: path.resolve(canonicalRoot, entry.path),
+    ...classifyGitStatus(entry),
+    indexStatus: entry.indexStatus,
+    worktreeStatus: entry.worktreeStatus,
+    collapseReason: reasons.get(entry.path),
+  }));
 
   const [branch, upstream, counts, shortstat] = await Promise.all([
     git(repositoryRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"]).then((value) => value.trim()).catch(() => "HEAD"),
@@ -220,7 +240,11 @@ export async function getGitStatus(cwd: string): Promise<GitStatusResponse> {
   ]);
   const behind = Number.isFinite(counts[0]) ? counts[0] : 0;
   const ahead = Number.isFinite(counts[1]) ? counts[1] : 0;
-  return { isGitRepository: true, repositoryRoot, files, branch, upstream, ahead, behind, diffAdded: shortstat.added, diffDeleted: shortstat.deleted };
+  // The response is self-consistent: repositoryRoot is canonical, matching
+  // the canonical filePath entries, so callers can combine them with
+  // path.relative. findRepositoryRoot's lexical spelling is only used as
+  // git's -C cwd above, never returned here.
+  return { isGitRepository: true, repositoryRoot: canonicalRoot, files, branch, upstream, ahead, behind, diffAdded: shortstat.added, diffDeleted: shortstat.deleted };
 }
 
 function hasNullByte(content: Buffer): boolean {
@@ -322,35 +346,25 @@ export async function getGitFileDiff(cwd: string, filePath: string, withContents
   }
   if (!stat.isFile() || stat.size > TEXT_PREVIEW_MAX_BYTES) return { supported: false };
 
-  // realpath the file before deriving the git-relative path: `git rev-parse
-  // --show-toplevel` returns canonical paths (/private/var/... on macOS) while
-  // callers may pass the symlink form (/var/...) — path.relative against the
-  // raw form would produce a traversal string and drop every candidate. Same
-  // realpath discipline isWithinPath already applies to both sides.
-  let realFilePath = resolvedFilePath;
-  try {
-    realFilePath = fs.realpathSync(resolvedFilePath);
-  } catch {
-    // lstat succeeded, so realpath failing means the path vanished mid-check.
-    return { supported: false };
-  }
-  let realRepositoryRoot = repositoryRoot;
-  try {
-    realRepositoryRoot = fs.realpathSync(repositoryRoot);
-  } catch {
-    return { supported: false };
-  }
-  const relativePath = toGitPath(path.relative(realRepositoryRoot, realFilePath));
-  const entry = await findStatusEntry(realRepositoryRoot, relativePath);
+  // Derive the git-relative path from the canonical root and the
+  // canonicalized file directory, keeping the leaf name: a caller may pass
+  // the file through the symlinked cwd spelling, while a tracked symlink's
+  // own name must survive — only its directory is resolved, never the
+  // entry itself (resolving the entry would follow the link out of the
+  // repository and drop it, the #322 case in reverse).
+  const canonicalRoot = canonicalizePath(repositoryRoot);
+  const canonicalDir = canonicalizePath(path.dirname(resolvedFilePath));
+  const relativePath = toGitPath(path.relative(canonicalRoot, path.join(canonicalDir, path.basename(resolvedFilePath))));
+  const entry = await findStatusEntry(canonicalRoot, relativePath);
   if (!entry) return { supported: false };
 
   const { status } = classifyGitStatus(entry);
   if (status === "deleted") return { supported: false };
 
-  const currentBuffer = fs.readFileSync(realFilePath);
+  const currentBuffer = fs.readFileSync(resolvedFilePath);
   if (hasNullByte(currentBuffer)) return { supported: false };
   // `-diff` files: git itself prints no textual diff, so neither do we.
-  if ((await readCollapseReasons(realRepositoryRoot, [relativePath])).get(relativePath) === "no-diff") {
+  if ((await readCollapseReasons(canonicalRoot, [relativePath])).get(relativePath) === "no-diff") {
     return { supported: false };
   }
   const newContent = currentBuffer.toString("utf8");
@@ -359,7 +373,7 @@ export async function getGitFileDiff(cwd: string, filePath: string, withContents
   if (status === "untracked") {
     patch = createAddedFilePatch(relativePath, newContent);
   } else {
-    const trackedPatch = await createTrackedFilePatch(realRepositoryRoot, relativePath, entry.originalPath);
+    const trackedPatch = await createTrackedFilePatch(canonicalRoot, relativePath, entry.originalPath);
     if (trackedPatch === null) {
       if (status !== "added") return { supported: false };
       patch = createAddedFilePatch(relativePath, newContent);
@@ -374,7 +388,7 @@ export async function getGitFileDiff(cwd: string, filePath: string, withContents
   // their original path). Untracked files have no old side at all.
   const oldSide = status === "untracked"
     ? { text: "", oversize: false }
-    : await readRefFile(realRepositoryRoot, "HEAD", entry.originalPath ?? relativePath);
+    : await readRefFile(canonicalRoot, "HEAD", entry.originalPath ?? relativePath);
   return {
     supported: true,
     status,

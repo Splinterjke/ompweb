@@ -1007,6 +1007,7 @@ function ProviderDetail({ name, provider, onChange, onRename, onDelete, takenNam
             onBlurValidate={apiKeyV.onBlur}
             showLabel={t("modelsConfig.showApiKey")}
             hideLabel={t("modelsConfig.hideApiKey")}
+            selectAllOnFocus
           />
         </FormField>
 

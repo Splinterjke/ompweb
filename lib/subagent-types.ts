@@ -7,6 +7,17 @@ import { asNumber, asString, isRecord } from "./type-guards";
 /** A subagent id as omp writes it into artifact filenames (`<id>.jsonl`); rejects path separators and `..`. */
 export const SUBAGENT_ID_RE = /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/;
 
+const SUBAGENT_ID_MAX_LENGTH = 100;
+
+// Subagent ids are AdjectiveNoun names, optionally dotted for nested spawns
+// (OMP allocates hierarchical ids like `Parent.Child`). The grammar bounds the
+// value, rejects empty segments and traversal forms, and guarantees the joined
+// path cannot escape the sibling dir; symlink escapes are additionally blocked
+// by realpath confinement (resolveSubagentArtifact).
+export function isValidSubagentId(subagentId: string): boolean {
+  return SUBAGENT_ID_RE.test(subagentId) && subagentId.length <= SUBAGENT_ID_MAX_LENGTH;
+}
+
 export type SubagentAgentSource = "bundled" | "user" | "project";
 
 export interface SubagentRetryState {
