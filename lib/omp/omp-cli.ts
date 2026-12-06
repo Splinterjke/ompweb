@@ -151,9 +151,26 @@ function pointedOmpBin(): string | null {
   return pointerVerdict.ok ? pointer.path : null;
 }
 
-function probeOmpBin(): string | null {
+/** OMP_WEB_OMP_BIN must name a FILE. An override pointing at a directory or a missing path (the classic setx slip:
+ * the runner's folder without the exe) fails every spawn with an "Executable not found" that reads like a broken
+ * install; the daemon says once, plainly, what the variable points at instead. */
+let overrideWarned = false;
+function overrideOmpBin(): string | null {
   const override = process.env.OMP_WEB_OMP_BIN;
-  if (override) return existsSync(override) ? override : null;
+  if (!override) return null;
+  let isFile = false;
+  try { isFile = statSync(override).isFile(); } catch { /* absent */ }
+  if (isFile) return override;
+  if (!overrideWarned) {
+    overrideWarned = true;
+    console.error(`[omp-web] OMP_WEB_OMP_BIN points at "${override}", which is not a file. Unset it or point it at the ompweb-omp${process.platform === "win32" ? ".exe" : ""} binary; without a runner every agent run fails as "omp binary not found".`);
+  }
+  return null;
+}
+
+function probeOmpBin(): string | null {
+  const override = overrideOmpBin();
+  if (process.env.OMP_WEB_OMP_BIN) return override;
   // A source checkout pins its own build: nothing fetched or packaged below
   // it applies, and a checkout without a built runner resolves to none.
   const source = sourceCheckoutOmpBin();
