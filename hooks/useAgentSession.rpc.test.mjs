@@ -3072,6 +3072,9 @@ test("a `!` command the route refused is offered back to the composer with an er
 test("a `!` command during a run runs at once and its held-back output shows until the transcript has it", async () => {
   await inWebSocketMode(async () => {
     resetWorld();
+    // The held-run settlement rides the external-writer reload, which a
+    // hidden tab defers until it becomes visible again.
+    visibilityState = "visible";
     const run = (timestamp) => ({ role: "bashExecution", command: "echo hi", output: "hi\n", exitCode: 0, timestamp });
     primeSession("midrun-bash", [userMsg("u0", "q")]);
     const { w, es } = await startRun("midrun-bash", "q1");

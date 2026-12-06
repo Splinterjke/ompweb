@@ -2457,62 +2457,90 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // 5.0 W1: the channel is reached through the client interface so adapters
   // own the transport (the HTTP adapter delegates to the local bus).
   useEffect(() => {
-    return client.system.subscribeSessionsChanged((sessionIds) => {
+    // While this tab is hidden its transcript view is nobody's audience:
+    // a deferred reload runs once when the tab becomes visible again. Without
+    // this gate, every burst of an external run's file writes re-read and
+    // re-parsed the whole transcript in the daemon for a view no one sees —
+    // with a 50 MB session that starved every other request (2026-12-06 perf
+    // forensics: a long external run made ANY session slow to open).
+    const pendingHiddenReloadRef = { current: null as string | null };
+    // A web-owned run in flight owns the transcript: a file write right
+    // now comes from this run's own wrapper (its stream is attached, or
+    // is attaching on the cold path), and reloading from disk would erase
+    // the not-yet-persisted optimistic user bubble / live tail. External
+    // runs (no RPC channel here) are the watcher's actual audience. The
+    // one entry a web run's stream never carries is a held `!` result omp
+    // records once the next prompt starts (#376): settle those from the
+    // file's tail without touching the live transcript — and only while a
+    // held entry is actually waiting, so ordinary writes stay cheap.
+    const reloadForExternal = (reloadSid: string) => {
+      if (agentRunningRef.current && !externalRunningRef.current) {
+          if (heldBashRef.current.length === 0) return;
+          void fetch(`/api/sessions/${encodeURIComponent(reloadSid)}`)
+            .then((res) => (res.ok ? res.json() as Promise<{ context?: { messages?: AgentMessage[] } }> : null))
+            .then((ctx) => {
+              if (sessionIdRef.current !== reloadSid || !ctx?.context?.messages) return;
+              const recorded = ctx.context.messages.filter((message) => message.role === "bashExecution");
+              if (recorded.length) setRecordedBashRuns(recorded);
+            })
+            .catch(() => {
+              // transient — the next file event (or an idle reload) retries
+            });
+          return;
+        }
+        // A file write without an RPC stream means an external omp (a terminal
+        // run, or a session that outlived a server restart) is driving the
+        // transcript. If the reclaim poller cleared the running state during a
+        // quiet stretch, re-check the state route and re-enter external mode
+        // instead of letting the live turn render as a collapsed, idle
+        // transcript.
+        if (!agentRunningRef.current) {
+          void fetch(`/api/sessions/${encodeURIComponent(reloadSid)}/state`)
+            .then((res) => (res.ok ? res.json() as Promise<{ external?: boolean }> : null))
+            .then((st) => {
+              if (sessionIdRef.current === reloadSid && !eventSourceRef.current && !agentRunningRef.current && st?.external) {
+                enterExternalModeRef.current?.(reloadSid);
+              }
+            })
+            .catch(() => {
+              // transient — the next file event or mount recheck retries
+            });
+        }
+        // Preserve an open pre-compaction view: loadSession always fetches the
+        // compact context and resets the flag, which would close "View earlier
+        // history" on every external write. Pass null (no pinned leaf) so the
+        // context resolves to the file's live tail — a stale pinned leaf would
+        // hide the very messages the external write just appended.
+        // The full-transcript reload is the one heavy call: skip it for a
+        // hidden tab (checked strictly — a harness without visibilityState is
+        // treated as visible) and run it once when the tab returns.
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+          pendingHiddenReloadRef.current = reloadSid;
+          return;
+        }
+        if (showPreCompactionHistoryRef.current) {
+          void loadContext(reloadSid, null, true);
+        } else {
+          void loadSession(reloadSid);
+        }
+    };
+    const unsubscribe = client.system.subscribeSessionsChanged((sessionIds) => {
       const sid = sessionIdRef.current;
       if (!sid || !sessionIds.includes(sid) || editInFlightRef.current?.sessionId === sid) return;
       lastFileChangeAtRef.current = Date.now();
-      // A web-owned run in flight owns the transcript: a file write right
-      // now comes from this run's own wrapper (its stream is attached, or
-      // is attaching on the cold path), and reloading from disk would erase
-      // the not-yet-persisted optimistic user bubble / live tail. External
-      // runs (no RPC channel here) are the watcher's actual audience. The
-      // one entry a web run's stream never carries is a held `!` result omp
-      // records once the next prompt starts (#376): settle those from the
-      // file's tail without touching the live transcript — and only while a
-      // held entry is actually waiting, so ordinary writes stay cheap.
-      if (agentRunningRef.current && !externalRunningRef.current) {
-        if (heldBashRef.current.length === 0) return;
-        void fetch(`/api/sessions/${encodeURIComponent(sid)}`)
-          .then((res) => (res.ok ? res.json() as Promise<{ context?: { messages?: AgentMessage[] } }> : null))
-          .then((ctx) => {
-            if (sessionIdRef.current !== sid || !ctx?.context?.messages) return;
-            const recorded = ctx.context.messages.filter((message) => message.role === "bashExecution");
-            if (recorded.length) setRecordedBashRuns(recorded);
-          })
-          .catch(() => {
-            // transient — the next file event (or an idle reload) retries
-          });
-        return;
-      }
-      // A file write without an RPC stream means an external omp (a terminal
-      // run, or a session that outlived a server restart) is driving the
-      // transcript. If the reclaim poller cleared the running state during a
-      // quiet stretch, re-check the state route and re-enter external mode
-      // instead of letting the live turn render as a collapsed, idle
-      // transcript.
-      if (!agentRunningRef.current) {
-        void fetch(`/api/sessions/${encodeURIComponent(sid)}/state`)
-          .then((res) => (res.ok ? res.json() as Promise<{ external?: boolean }> : null))
-          .then((st) => {
-            if (sessionIdRef.current === sid && !eventSourceRef.current && !agentRunningRef.current && st?.external) {
-              enterExternalModeRef.current?.(sid);
-            }
-          })
-          .catch(() => {
-            // transient — the next file event or mount recheck retries
-          });
-      }
-      // Preserve an open pre-compaction view: loadSession always fetches the
-      // compact context and resets the flag, which would close "View earlier
-      // history" on every external write. Pass null (no pinned leaf) so the
-      // context resolves to the file's live tail — a stale pinned leaf would
-      // hide the very messages the external write just appended.
-      if (showPreCompactionHistoryRef.current) {
-        void loadContext(sid, null, true);
-      } else {
-        void loadSession(sid);
-      }
+      reloadForExternal(sid);
     });
+    const onVisible = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      const sid = pendingHiddenReloadRef.current;
+      pendingHiddenReloadRef.current = null;
+      if (sid && sessionIdRef.current === sid) reloadForExternal(sid);
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      unsubscribe();
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [client, loadSession, loadContext]);
 
   // Reconnect actions captured after their definitions (host-tool and URI

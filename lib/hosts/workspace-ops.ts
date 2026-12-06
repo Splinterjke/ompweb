@@ -23,7 +23,7 @@ import { WorkspaceReads } from "./workspace-reads";
 import { WorkspaceWatches } from "./workspace-watch";
 import { getGitFileDiff, getGitStatus } from "../git-changes";
 import { applyPerFileStats } from "../git-numstat";
-import { withGitReadCache } from "../git-cache";
+import { withGitStaleCache } from "../git-cache";
 import { resolveGithubRepo } from "../github-repo";
 import { repositoryKey } from "../git-clone";
 import { createGitEnvironment } from "../project-command-env";
@@ -214,11 +214,19 @@ export function createWorkspaceService(uploads: StagedUploads, emit: (id: string
       return { path: located.path };
     }),
     // Fork parity: per-file +/- stats are augmented inside the short-TTL read
-    // cache, so the three pollers (Git tab, composer bar, sidebar badges) still
-    // collapse into one `git status` on this machine.
+    // cache, so the pollers (Git tab, composer bar, sidebar badges, the
+    // per-workspace GitGraph probe) still collapse into one `git status` here.
+    // Stale-while-revalidate: a cold scan of a big Windows repository runs
+    // 11–16 s, and every poller waiting on one holds a browser connection and
+    // starves session hydration. Past the fresh window the last result is
+    // served at once and refreshed in the background. The cache key is
+    // case/separator-normalized on Windows: the same repository reaches the
+    // daemon as `C:/Work/x`, `C:\work\x` and `C:\Work\x` depending on which
+    // poller spells it, and each spelling used to pay its own cold scan.
     gitStatus: (cwd, owner) => result(async () => {
       const directory = await authorizeWorkspaceDirectory(cwd, owner);
-      return withGitReadCache(`status:${directory}`, 5000, () => getGitStatus(directory).then(applyPerFileStats));
+      const key = process.platform === "win32" ? directory.replace(/\//g, "\\").toLowerCase() : directory;
+      return withGitStaleCache(`status:${key}`, 10_000, () => getGitStatus(directory).then(applyPerFileStats));
     }),
     gitDiff: (cwd, requested, owner) => result(async () => {
       const directory = await authorizeWorkspaceDirectory(cwd, owner);
