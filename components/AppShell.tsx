@@ -24,6 +24,7 @@ import { ConnectionDiagnosticsPanel } from "./ConnectionDiagnostics";
 import { NotificationBell } from "./NotificationBell";
 import { TabBar, type Tab } from "./TabBar";
 import { BranchNavigator } from "./BranchNavigator";
+import { SessionLoading } from "./SessionLoading";
 import { WorkspaceState } from "./WorkspaceState";
 import { LanguageSwitcher } from "./LanguageSwitcher";
 import { Check, ChevronDown, Folder, GitBranch, GitFork, History, LocateFixed, Menu, Moon, MoreHorizontal, PanelLeft, PanelRight, Plus, ScrollText, Search, Server, Sun, TerminalSquare, Upload, Wand2, X } from "lucide-react";
@@ -185,7 +186,10 @@ const CommandPalette = dynamic(() => import("./CommandPalette").then((m) => m.Co
 
 function PanelLoadingFallback() {
   const { t } = useI18n();
-  return <WorkspaceState kind="loading" title={t("appShell.loading")} />;
+  // The same animated letter-build + glow trail the session load shows, so
+  // the pre-session frame and "Loading session" read as one continuous
+  // loading story (the old skeleton card preceded it as a different style).
+  return <SessionLoading label={t("appShell.loading")} />;
 }
 
 function UpdateToast({ currentVersion, availableVersion, command, onOpenSettings }: {
