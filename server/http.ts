@@ -143,10 +143,15 @@ export function renderIndex(html: string, request: Request): string {
   const name = getInstallName(request.headers).replace(/[&<>"']/g, (char) => ESCAPES[char]);
   // manifestHref only lets a 6-digit hex color through, so the href needs no escaping.
   const manifest = manifestHref(new Bun.CookieMap(request.headers.get("cookie") ?? "").get(THEME_COLOR_COOKIE));
+  // /api/manifest is behind the sign-in gate (its start_url carries credentials),
+  // so the public pages must not link it: the browser would fetch it without a
+  // session and log a 401 on the sign-in screen, and PWA install only makes
+  // sense inside the signed-in app.
+  const isPublicPage = /^\/(?:login|remote)$/.test(new URL(request.url).pathname);
   return html
     .replace("<title>omp web</title>", () => `<title>${name}</title>`)
     .replace('<meta name="apple-mobile-web-app-title" content="omp web"', () => `<meta name="apple-mobile-web-app-title" content="${name}"`)
-    .replace("</head>", () => `<link rel="manifest" href="${manifest}" crossorigin="use-credentials"></head>`);
+    .replace("</head>", () => (isPublicPage ? "</head>" : `<link rel="manifest" href="${manifest}" crossorigin="use-credentials"></head>`));
 }
 
 /**

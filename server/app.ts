@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { browserLink, type BrowserLinkData } from "@/lib/browser-link";
@@ -150,7 +150,20 @@ async function devIndex(server: Bun.Server<ServerSocketData>): Promise<string> {
 export function startServer(options: { port: number; hostname: string; dev: boolean; root: string; html?: Bun.HTMLBundle; worker?: string }): Bun.Server<ServerSocketData> {
   const { dev, root, html, worker } = options;
   // Dev serves the SPA from the HTML import (`html`) and never reads dist/.
-  const index = dev ? null : readFileSync(path.join(root, "dist", "index.html"), "utf8");
+  // Prod re-reads dist/index.html when it changes: `npm run build` replaces the
+  // bundle while the server runs, and a boot-time snapshot would keep serving a
+  // shell whose hashed assets no longer exist (a 404 app, mobile login included).
+  // The steady-state cost is one statSync per page navigation.
+  const indexFile = path.join(root, "dist", "index.html");
+  let indexCache: { mtimeMs: number; size: number; html: string } | null = null;
+  const readIndexShell = (): string => {
+    const stat = statSync(indexFile);
+    if (!indexCache || indexCache.mtimeMs !== stat.mtimeMs || indexCache.size !== stat.size) {
+      indexCache = { mtimeMs: stat.mtimeMs, size: stat.size, html: readFileSync(indexFile, "utf8") };
+    }
+    return indexCache.html;
+  };
+  const index = dev ? null : readIndexShell;
 
   const routes: Record<string, Bun.HTMLBundle | ((request: Bun.BunRequest, server: Bun.Server<ServerSocketData>) => Promise<Response | undefined>)> = {};
   for (const [key, mod] of Object.entries(ROUTE_MODULES)) {
@@ -228,7 +241,7 @@ export function startServer(options: { port: number; hostname: string; dev: bool
           && !pathname.slice(pathname.lastIndexOf("/") + 1).includes(".")
         );
         if (!isPage) return text("Not Found", 404);
-        const shell = index ?? await devIndex(server);
+        const shell = index ? index() : await devIndex(server);
         return new Response(renderIndex(shell, request), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": INDEX_CACHE } });
       });
       // Bun's HMR client runs each update as a blob: script; without it every edit in dev is a full reload.

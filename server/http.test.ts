@@ -207,3 +207,12 @@ test("renderIndex puts the remembered theme color into the manifest link, and no
   assert.equal(link("a=1; omp-theme-color=F2F0EA"), "/api/manifest?theme=F2F0EA");
   for (const value of ["zzzzzz", "%22%3E%3Cscript%3E", "abcdef0"]) assert.equal(link(`omp-theme-color=${value}`), "/api/manifest", value);
 });
+
+test("renderIndex leaves the manifest link off the public pages the gate would 401", () => {
+  for (const url of ["http://localhost/login", "http://localhost/remote"]) {
+    const rendered = renderIndex("<head></head>", new Request(url));
+    assert.ok(!rendered.includes("rel=\"manifest\""), url);
+    assert.match(rendered, /<\/head>/);
+  }
+  assert.match(renderIndex("<head></head>", new Request("http://localhost/?session=x")), /rel="manifest"/);
+});
