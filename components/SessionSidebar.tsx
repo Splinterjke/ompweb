@@ -5491,15 +5491,6 @@ export const SessionItem = memo(function SessionItem({
           <div style={{ display: "flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
             <div className="session-item-meta-slot" style={{ position: "relative", display: "flex", alignItems: "center", justifyContent: "flex-end", height: 24, flexShrink: 0 }}>
               <div aria-hidden={showActions} style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 2, width: "100%", whiteSpace: "nowrap", opacity: showActions ? 0 : 1, visibility: showActions ? "hidden" : "visible", transition: "opacity var(--dur-fast) var(--ease-out-warm), visibility var(--dur-fast) var(--ease-out-warm)" }}>
-                {/* The pinned chip leads the group, NOT after the time: a chip
-                    on the time's right would push the 30px time box left, and
-                    the check/running indicator would sit 13px away from where
-                    it sits on every other row. */}
-                {pinned && (
-                  <span role="img" title={t("sessionSidebar.pinnedSessions")} aria-label={t("sessionSidebar.pinnedSessions")} style={{ display: "inline-flex", alignItems: "center", flexShrink: 0, color: "var(--accent)" }}>
-                    <Pin size={11} strokeWidth={2} fill="currentColor" aria-hidden="true" />
-                  </span>
-                )}
                 {isRunning && <RunningSessionIndicator size={12} />}
                 {!isRunning && (exited ? (
                   <ExitedSessionIndicator title={formatExitedSessionNotice(exited)} size={12} />
