@@ -2698,24 +2698,21 @@ html[data-touch-targets="accessible"] .shell-run-header {
 
 /* Workspace-row action buttons (GitGraph, New session, Pin, More actions).
    The Interface & Behavior setting ("Workspace row buttons") defaults to
-   hover reveal: the buttons keep their space - the row never reflows - and
-   appear with the row. Visibility, not opacity: the disabled GitGraph/⋯
-   buttons carry an inline opacity (0.5 dim), which an inline-1 would beat.
-   A pinned workspace keeps its Pin visible (it carries the pinned state),
-   and an open row menu keeps the whole cluster shown so the ⋯ trigger never
-   disappears from under the portal menu. "Always" simply stops matching the
-   attribute gate. Devices without hover live outside the query entirely -
-   there is nothing that could reveal the buttons there. */
+   hover reveal: hidden buttons are REMOVED from the layout (display:none),
+   so the activity dot and the row hug the chevron instead of leaving a hole
+   where the buttons would be; hovering or focusing the row brings the buttons
+   back and shifts the dot left. !important: the buttons carry inline
+   display/opacity styles, which a plain rule could never override. A pinned
+   workspace keeps its Pin visible (it carries the pinned state), and an open
+   row menu keeps the whole cluster shown so the ⋯ trigger never disappears
+   from under the portal menu. "Always" simply stops matching the attribute
+   gate. Devices without hover live outside the query entirely - there is
+   nothing that could reveal the buttons there. */
 @media (hover: hover) and (pointer: fine) {
-  html[data-workspace-buttons-mode="hover"] .sidebar-project-header .sidebar-project-button {
-    visibility: hidden;
-    pointer-events: none;
-  }
-  html[data-workspace-buttons-mode="hover"] .sidebar-project-header:is(:hover, :focus-within) .sidebar-project-button,
-  html[data-workspace-buttons-mode="hover"] .sidebar-project-header:has(.sidebar-project-button[aria-expanded="true"]) .sidebar-project-button,
-  html[data-workspace-buttons-mode="hover"] .sidebar-project-header .sidebar-project-button[aria-pressed="true"] {
-    visibility: visible;
-    pointer-events: auto;
+  html[data-workspace-buttons-mode="hover"]
+    .sidebar-project-header:not(:is(:hover, :focus-within)):not(:has(.sidebar-project-button[aria-expanded="true"]))
+    .sidebar-project-button:not([aria-pressed="true"]) {
+    display: none !important;
   }
 }
 
