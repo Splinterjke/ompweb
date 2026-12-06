@@ -20,6 +20,9 @@ coverage/
 .turbo/
 .cache/
 
+# local omp runner build tree (runner/release/<asset> outranks the fetched runner; build scaffolding, never committed)
+/runner
+
 # rendered / generated artifacts (mockups, screenshots, images)
 /output/
 /mockups/
