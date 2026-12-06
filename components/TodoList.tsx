@@ -78,11 +78,13 @@ export function TodoList({ phases = [], liveStatus = null, collapsible = false, 
   // it changes in place instead of mounting a separate line above the
   // composer. role="status" keeps the live announcement the old line had.
   const liveStatusNode = liveStatus ? (
+    // No overflow on this wrapper: it would clip the live-pulse ring around
+    // the dot. The inner span owns the ellipsis.
     <span
       role="status"
       aria-live="polite"
       title={liveStatus}
-      style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", display: "inline-flex", alignItems: "center", gap: 6, color: "var(--text-muted)" }}
+      style={{ flex: 1, minWidth: 0, whiteSpace: "nowrap", display: "inline-flex", alignItems: "center", gap: 6, color: "var(--text-muted)" }}
     >
       <span aria-hidden className="live-status-dot live-pulse inline-block h-2 w-2 shrink-0 rounded-full bg-accent" />
       <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{liveStatus}</span>

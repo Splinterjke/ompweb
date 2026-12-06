@@ -589,11 +589,13 @@ export function SubagentHub({
         <Network size={15} strokeWidth={1.8} aria-hidden style={{ flexShrink: 0 }} />
         <strong className="font-medium text-text">{t("chatWindow.subagentsPanel")}</strong>
         {liveStatus ? (
+          // No overflow on this wrapper: it would clip the live-pulse ring
+          // around the dot. The inner span owns the ellipsis.
           <span
             role="status"
             aria-live="polite"
             title={liveStatus}
-            style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", display: "inline-flex", alignItems: "center", gap: 6, color: "var(--text-muted)" }}
+            style={{ flex: 1, minWidth: 0, whiteSpace: "nowrap", display: "inline-flex", alignItems: "center", gap: 6, color: "var(--text-muted)" }}
           >
             <span aria-hidden className="live-status-dot live-pulse inline-block h-2 w-2 shrink-0 rounded-full bg-accent" />
             <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{liveStatus}</span>
