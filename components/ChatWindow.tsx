@@ -950,6 +950,22 @@ export function ChatWindow({ session, selectedSubagentId, newSessionCwd, newSess
     setScrollTop(top);
     return false;
   }, [groups, win.startGroup, win.endGroup, layout, viewportHeight, scrollContainerRef]);
+  // Re-center a jumped-to element (a sidebar search hit) until the layout above
+  // it stops settling: the jump's scrollIntoView runs while the groups above
+  // are still height ESTIMATES, and every measurement batch moves the target.
+  // The pendingAnchor loop re-applies the centering on each layoutRevision and
+  // on its own 150 ms tick, resolving once the document top has held for
+  // NODE_JUMP_SETTLE_MS; a user scroll/press cancels it like any other anchor.
+  const stabilizeJump = useCallback((el: Element, entryId: string) => {
+    pendingAnchorRef.current = { kind: "node", el, entryId, lastMoveAt: 0 };
+    lastDomTopRef.current = null;
+    applyPendingAnchorRef.current();
+    if (anchorRetryTimerRef.current !== null) clearTimeout(anchorRetryTimerRef.current);
+    anchorRetryTimerRef.current = window.setTimeout(() => {
+      anchorRetryTimerRef.current = null;
+      applyPendingAnchorRef.current();
+    }, 300);
+  }, []);
   useChatSearchHighlights({
     container: scrollContainerRef,
     query: searchQuery,
@@ -958,6 +974,7 @@ export function ChatWindow({ session, selectedSubagentId, newSessionCwd, newSess
     entryIds,
     revealMessage,
     holdScrollPosition,
+    stabilizeAfterJump: stabilizeJump,
     onTargetHandled: onSearchTargetHandled,
   });
   // `onScroll` is not guaranteed to fire when the first session render sets
@@ -1002,11 +1019,16 @@ export function ChatWindow({ session, selectedSubagentId, newSessionCwd, newSess
   // 重新应用，直到目标位置稳定（收敛）或用户输入取消。另设一次性 300ms
   // 兜底重试，覆盖测量 revision 迟迟不到的极端环境。
   // 流式跟随由 useAgentSession 驱动，不经过这里。
-  const pendingAnchorRef = useRef<{ kind: "bottom" } | { kind: "group"; groupIndex: number } | null>(null);
+  // The document top of a jumped-to node must hold steady for this long before
+  // the anchor resolves; measurement batches land in bursts and a merely
+  // "stable twice" check resolves while more are still queued.
+  const NODE_JUMP_SETTLE_MS = 600;
+  const pendingAnchorRef = useRef<{ kind: "bottom" } | { kind: "group"; groupIndex: number } | { kind: "node"; el: Element; entryId: string; lastMoveAt: number } | null>(null);
   const lastAppliedAnchorTargetRef = useRef<number | null>(null);
   const lastDomTopRef = useRef<number | null>(null);
   const lastBottomScrollHeightRef = useRef<number | null>(null);
   const anchorRetryTimerRef = useRef<number | null>(null);
+  const nodeTickTimerRef = useRef<number | null>(null);
   const applyPendingAnchor = useCallback(() => {
     const anchor = pendingAnchorRef.current;
     if (!anchor) return;
@@ -1042,6 +1064,52 @@ export function ChatWindow({ session, selectedSubagentId, newSessionCwd, newSess
         return;
       }
       lastBottomScrollHeightRef.current = scrollHeight;
+      return;
+    }
+    if (anchor.kind === "node") {
+      // Search-hit jump: the row stays mounted; re-center it while the groups
+      // above it are still settling. Its DOCUMENT position only moves when the
+      // layout above changes (measured heights replace estimates), and those
+      // batches keep arriving long after the first two applications looked
+      // quiet — so the anchor resolves only after the document top has held
+      // for a full settling window, ticking on its own timer while pending.
+      if (!el) return;
+      const node = anchor.el.isConnected
+        ? anchor.el
+        : el.querySelector(`[data-message-text][data-entry-id="${CSS.escape(anchor.entryId)}"]`);
+      if (!node) {
+        pendingAnchorRef.current = null;
+        lastDomTopRef.current = null;
+        if (nodeTickTimerRef.current !== null) { clearTimeout(nodeTickTimerRef.current); nodeTickTimerRef.current = null; }
+        return;
+      }
+      const nodeRect = node.getBoundingClientRect();
+      const elBox = el.getBoundingClientRect();
+      const docTop = nodeRect.top - elBox.top + el.scrollTop;
+      const now = performance.now();
+      if (lastDomTopRef.current === null || Math.abs(docTop - lastDomTopRef.current) >= 2) {
+        lastDomTopRef.current = docTop;
+        anchor.lastMoveAt = now;
+      }
+      const max = el.scrollHeight - el.clientHeight;
+      el.scrollTop = Math.max(0, Math.min(max, docTop - (el.clientHeight - nodeRect.height) / 2));
+      setScrollTop((prev) => (prev === el.scrollTop ? prev : el.scrollTop));
+      setViewportHeight((prev) => (prev === el.clientHeight ? prev : el.clientHeight));
+      // Programmatic scrollTop writes may not fire a scroll event (see the
+      // bottom branch): keep the at-bottom tracking in sync.
+      syncAtBottom(el);
+      if (now - anchor.lastMoveAt >= NODE_JUMP_SETTLE_MS) {
+        pendingAnchorRef.current = null;
+        lastDomTopRef.current = null;
+        if (nodeTickTimerRef.current !== null) { clearTimeout(nodeTickTimerRef.current); nodeTickTimerRef.current = null; }
+        return;
+      }
+      if (nodeTickTimerRef.current === null) {
+        nodeTickTimerRef.current = window.setTimeout(() => {
+          nodeTickTimerRef.current = null;
+          applyPendingAnchorRef.current();
+        }, 150);
+      }
       return;
     }
     if (!el || anchor.groupIndex >= layout.count) return;
@@ -1139,6 +1207,7 @@ export function ChatWindow({ session, selectedSubagentId, newSessionCwd, newSess
   }, [layout, scrollContainerRef, applyPendingAnchor]);
   useEffect(() => () => {
     if (anchorRetryTimerRef.current !== null) clearTimeout(anchorRetryTimerRef.current);
+    if (nodeTickTimerRef.current !== null) clearTimeout(nodeTickTimerRef.current);
   }, []);
   // Follow growth that moves no tracked state: expanding a tool row or a
   // Process-details group changes no message/stream dependency and fires no
@@ -1163,10 +1232,13 @@ export function ChatWindow({ session, selectedSubagentId, newSessionCwd, newSess
   // 之外（rail 上），必须 window 级才能覆盖；节点点击的 pointerdown 会先
   // 清掉旧锚定，随后 onMouseDown 再设新锚定，顺序安全。
   useEffect(() => {
-    const cancelAnchor = () => { pendingAnchorRef.current = null; };
+    const cancelAnchor = () => {
+      pendingAnchorRef.current = null;
+      if (nodeTickTimerRef.current !== null) { clearTimeout(nodeTickTimerRef.current); nodeTickTimerRef.current = null; }
+    };
     const cancelOnKey = (ev: KeyboardEvent) => {
       if ([" ", "PageUp", "PageDown", "ArrowUp", "ArrowDown", "Home", "End"].includes(ev.key)) {
-        pendingAnchorRef.current = null;
+        cancelAnchor();
       }
     };
     window.addEventListener("wheel", cancelAnchor, { passive: true });

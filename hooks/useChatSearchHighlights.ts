@@ -54,7 +54,7 @@ export function findTarget(container: Element, query: CompiledSearchQuery, targe
  * is used once, then `onTargetHandled` lets the owner drop it), painting it as
  * the current hit. An empty query clears everything.
  */
-export function useChatSearchHighlights({ container, query: rawQuery, target, ready, entryIds, revealMessage, holdScrollPosition, onTargetHandled }: {
+export function useChatSearchHighlights({ container, query: rawQuery, target, ready, entryIds, revealMessage, holdScrollPosition, stabilizeAfterJump, onTargetHandled }: {
   container: RefObject<HTMLDivElement | null>;
   query: string;
   target: SearchMatchTarget | null;
@@ -65,6 +65,9 @@ export function useChatSearchHighlights({ container, query: rawQuery, target, re
   revealMessage: (messageIndex: number) => boolean;
   /** Stops the chat from following new output back to the bottom. */
   holdScrollPosition: () => void;
+  /** Re-centers the jumped-to element until the heights above it settle (the
+   *  virtualized rows above are still estimates at jump time). */
+  stabilizeAfterJump?: (el: Element, entryId: string) => void;
   onTargetHandled?: () => void;
 }) {
   // The hit last jumped to, repainted as current until the query changes.
@@ -128,11 +131,16 @@ export function useChatSearchHighlights({ container, query: rawQuery, target, re
     // Instant: a smooth scroll would race the lazy-load sentinel the reveal just put on screen.
     // The parent first (it may sit in an inner scroller, e.g. a capped user bubble), then centre
     // the range itself: a paragraph taller than the viewport holds hits far from its centre.
-    (range?.startContainer.parentElement ?? message)?.scrollIntoView({ block: "center", behavior: "instant" });
+    const jumpEl = range?.startContainer.parentElement ?? message;
+    jumpEl?.scrollIntoView({ block: "center", behavior: "instant" });
     if (range) {
       const rect = range.getBoundingClientRect();
       const view = element.getBoundingClientRect();
       element.scrollTo({ top: element.scrollTop + rect.top + rect.height / 2 - (view.top + view.height / 2), behavior: "instant" });
     }
-  }, [container, rawQuery, target, ready, entryIds, revealMessage, holdScrollPosition, onTargetHandled]);
+    // The rows above are height estimates until their first measurement, and
+    // every measurement batch moves the target; keep it centered until the
+    // layout settles (a user scroll cancels the correction).
+    if (jumpEl) stabilizeAfterJump?.(jumpEl, target.entryId);
+  }, [container, rawQuery, target, ready, entryIds, revealMessage, holdScrollPosition, stabilizeAfterJump, onTargetHandled]);
 }
