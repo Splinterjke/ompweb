@@ -2646,6 +2646,24 @@ html[data-touch-targets="accessible"] .shell-run-header {
 .session-item-pin-button[aria-pressed="true"] {
   color: var(--accent);
 }
+/* The time/menu slot: 64px holds the time text; the hover actions (the ⋯ at
+ * flex-end) only ever need 24px. While the row is hovered the time is hidden,
+ * so the slot shrinks to the button — otherwise the pin toggle (the static
+ * item directly left of the slot) sat 40px away from the ⋯. The ⋯ itself
+ * never moves: the slot's RIGHT edge is fixed, only its left edge grows in.
+ * An open menu keeps the slot shrunk through :has, or the focused row losing
+ * :hover would slide the trigger away from the open portal menu. */
+.session-item-meta-slot {
+  width: 64px;
+}
+.session-item-meta-slot:has([aria-expanded="true"]) {
+  width: 24px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .session-item-row:is(:hover, :focus-within) .session-item-meta-slot {
+    width: 24px;
+  }
+}
 .session-item-pin-button:hover {
   color: var(--text);
   background: var(--bg-selected) !important;
