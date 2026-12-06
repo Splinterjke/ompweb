@@ -28,7 +28,7 @@ const VIEW_META: Record<WorkbenchView, { icon: typeof Files; labelKey: string; f
   files: { icon: Files, labelKey: "rightWorkbench.files", fallback: "Files", descKey: "rightWorkbench.emptyDesc.files", descFallback: "Browse workspace files" },
   agents: { icon: Bot, labelKey: "rightWorkbench.agents", fallback: "Agents", descKey: "rightWorkbench.emptyDesc.agents", descFallback: "View task progress" },
   git: { icon: GitBranch, labelKey: "rightWorkbench.git", fallback: "Git", descKey: "rightWorkbench.emptyDesc.git", descFallback: "Working tree changes" },
-  worktrees: { icon: GitFork, labelKey: "tabBar.worktrees", fallback: "Worktrees", descKey: "rightWorkbench.emptyDesc.worktrees", descFallback: "Switch or create git worktrees" },
+  worktrees: { icon: GitFork, labelKey: "tabBar.worktrees", fallback: "Worktrees", descKey: "rightWorkbench.emptyDesc.worktrees", descFallback: "Manage git worktrees" },
   sidechat: { icon: MessageCircle, labelKey: "rightWorkbench.sideChat", fallback: "Side Chat", descKey: "rightWorkbench.emptyDesc.sidechat", descFallback: "Draft a follow-up question" },
   browser: { icon: Globe2, labelKey: "rightWorkbench.browser", fallback: "Browser", descKey: "rightWorkbench.emptyDesc.browser", descFallback: "Preview web pages" },
   memory: { icon: Brain, labelKey: "rightWorkbench.memory", fallback: "Memories", descKey: "rightWorkbench.emptyDesc.memory", descFallback: "Search saved memories" },

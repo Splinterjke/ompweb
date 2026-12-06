@@ -2303,7 +2303,7 @@
   "rightWorkbench.emptyDesc.files": "浏览工作区文件",
   "rightWorkbench.emptyDesc.agents": "查看任务进度",
   "rightWorkbench.emptyDesc.git": "工作树变更",
-  "rightWorkbench.emptyDesc.worktrees": "切换或创建 git 工作树",
+  "rightWorkbench.emptyDesc.worktrees": "管理 git 工作树",
   "rightWorkbench.emptyDesc.sidechat": "起草追问问题",
   "rightWorkbench.emptyDesc.browser": "预览网页",
   "rightWorkbench.emptyDesc.memory": "搜索已保存的记忆",

@@ -2318,7 +2318,7 @@
   "rightWorkbench.emptyDesc.files": "瀏覽工作區檔案",
   "rightWorkbench.emptyDesc.agents": "檢視任務進度",
   "rightWorkbench.emptyDesc.git": "工作樹變更",
-  "rightWorkbench.emptyDesc.worktrees": "切換或建立 git 工作樹",
+  "rightWorkbench.emptyDesc.worktrees": "管理 git 工作樹",
   "rightWorkbench.emptyDesc.sidechat": "草擬後續問題",
   "rightWorkbench.emptyDesc.browser": "預覽網頁",
   "rightWorkbench.emptyDesc.memory": "搜尋已儲存的記憶",

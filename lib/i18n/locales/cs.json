@@ -2064,7 +2064,7 @@
   "rightWorkbench.emptyDesc.files": "Procházet soubory pracovního prostoru",
   "rightWorkbench.emptyDesc.agents": "Zobrazit průběh úkolů",
   "rightWorkbench.emptyDesc.git": "Změny v pracovním stromu",
-  "rightWorkbench.emptyDesc.worktrees": "Přepínat nebo vytvářet git worktree",
+  "rightWorkbench.emptyDesc.worktrees": "Spravovat git worktree",
   "rightWorkbench.emptyDesc.sidechat": "Navrhnout doplňující otázku",
   "rightWorkbench.emptyDesc.browser": "Náhled webových stránek",
   "rightWorkbench.emptyDesc.memory": "Prohledat uložené paměti",

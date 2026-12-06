@@ -2318,7 +2318,7 @@
   "rightWorkbench.emptyDesc.files": "Browse workspace files",
   "rightWorkbench.emptyDesc.agents": "View task progress",
   "rightWorkbench.emptyDesc.git": "Working tree changes",
-  "rightWorkbench.emptyDesc.worktrees": "Switch or create git worktrees",
+  "rightWorkbench.emptyDesc.worktrees": "Manage git worktrees",
   "rightWorkbench.emptyDesc.sidechat": "Draft a follow-up question",
   "rightWorkbench.emptyDesc.browser": "Preview web pages",
   "rightWorkbench.emptyDesc.memory": "Search saved memories",

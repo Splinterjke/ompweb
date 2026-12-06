@@ -2303,7 +2303,7 @@
   "rightWorkbench.emptyDesc.files": "ワークスペースのファイルを参照",
   "rightWorkbench.emptyDesc.agents": "タスクの進捗を表示",
   "rightWorkbench.emptyDesc.git": "作業ツリーの変更",
-  "rightWorkbench.emptyDesc.worktrees": "gitワークツリーの切り替え・作成",
+  "rightWorkbench.emptyDesc.worktrees": "gitワークツリーの管理",
   "rightWorkbench.emptyDesc.sidechat": "フォローアップの質問を下書き",
   "rightWorkbench.emptyDesc.browser": "ウェブページをプレビュー",
   "rightWorkbench.emptyDesc.memory": "保存された記憶を検索",
