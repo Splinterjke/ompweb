@@ -3167,17 +3167,23 @@ export function AppShell({ appName }: { appName: string }) {
         {/* Backend health banner: appears only when the omp backend is
             abnormal, with refresh/restart actions + inline diagnostics. */}
         <BackendHealthBanner />
+        {/* Session tabs live at the <main> level, NOT inside the chat
+            container: the docked Git graph panel expands with flex-basis
+            100%, which starves the chat container to zero and would clip
+            (and let the panel paint over) a tab strip that lives inside
+            it. As a shrink-proof sibling row the strip always stays above
+            the panel; with no tabs the panel starts where it always did. */}
+        {openSessionTabs.length > 0 && (
+          <SessionTabs
+            tabs={openSessionTabs}
+            selectedId={selectedSession?.id ?? null}
+            onSelect={handleSelectSession}
+            onClose={handleCloseSessionTab}
+          />
+        )}
         {/* Chat content: flex column so the chat fills only the space left
             below SessionTabs (h-full pushed the composer off-screen). */}
         <div style={{ flex: 1, minHeight: 0, overflow: "hidden", position: "relative", display: "flex", flexDirection: "column" }}>
-          {openSessionTabs.length > 0 && (
-            <SessionTabs
-              tabs={openSessionTabs}
-              selectedId={selectedSession?.id ?? null}
-              onSelect={handleSelectSession}
-              onClose={handleCloseSessionTab}
-            />
-          )}
           {showChat ? (
             <ChatWindow
               key={sessionKey}
