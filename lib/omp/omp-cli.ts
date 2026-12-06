@@ -17,6 +17,11 @@ import { getAgentDir } from "./paths";
 
 let cachedBin: string | null = null;
 let binMissAt = 0;
+/** A runner deleted or moved while the process runs is fetched back in the background (the start-time
+ * `ensureOmpRunner` alone never re-runs until the next start, so every spawn would keep failing "omp binary
+ * not found" forever — what turned a stale daemon into hours of browser "Not sent"). One nudge per
+ * disappearance: a resolve hit re-arms it; the miss TTL throttles the next one. */
+let runnerFetchNudged = false;
 // Keyed by the executable's identity: a replaced or updated runner must never be answered from the old probe (upstream b112755c).
 let cachedVersion: { fingerprint: string; value: string; expiresAt: number } | null = null;
 let versionMiss: { fingerprint: string | null; retryAt: number } | null = null;
@@ -195,28 +200,44 @@ export const OMP_NOT_FOUND = "ompweb's omp binary (ompweb-omp) not found. Reinst
  * keep theirs. */
 export function resolveOmpBin(fresh = false): string | null {
   if (fresh) binMissAt = 0;
+  const hit = (bin: string) => {
+    runnerFetchNudged = false;
+    return bin;
+  };
   // OMP_WEB_OMP_BIN names its own runner and suppresses everything below it.
   // Next: the checkout's own build — it beats even a pointed runner, so a dev
   // tree runs what it just built, and ensureOmpRunner (lib/omp/runner-fetch.ts)
   // then never fetches.
   if (!process.env.OMP_WEB_OMP_BIN) {
     const source = sourceCheckoutOmpBin();
-    if (source && existsSync(source)) return source;
+    if (source && existsSync(source)) return hit(source);
   }
   const pointed = pointedOmpBin();
-  if (pointed) return pointed;
+  if (pointed) return hit(pointed);
   // A global Bun/npm update can replace or remove its launcher while this
   // server process is still alive. Never keep returning a stale cache entry.
-  if (cachedBin && existsSync(cachedBin)) return cachedBin;
+  if (cachedBin && existsSync(cachedBin)) return hit(cachedBin);
   cachedBin = null;
   if (Date.now() - binMissAt < MISS_TTL_MS) return null;
   const found = probeOmpBin();
   if (found) {
     cachedBin = found;
     binMissAt = 0;
-    return found;
+    return hit(found);
   }
   binMissAt = Date.now();
+  // Runtime self-heal: the same fetch the process start performs, fired once per disappearance. Without it a
+  // runner deleted after start (or an install layout this build no longer writes) keeps failing every session
+  // until someone restarts the server or the daemon. The override names its own runner, so it stays silent.
+  if (!process.env.OMP_WEB_OMP_BIN && !runnerFetchNudged) {
+    runnerFetchNudged = true;
+    void import("./runner-fetch")
+      .then(({ ensureOmpRunner }) => ensureOmpRunner())
+      .then(
+        (bin) => { if (bin) console.log(`[omp-web] the omp runner was missing; fetched it back: ${bin}`); },
+        (error) => console.error(`[omp-web] background omp runner fetch failed: ${error instanceof Error ? error.message : String(error)}`),
+      );
+  }
   return null;
 }
 

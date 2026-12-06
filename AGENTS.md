@@ -232,7 +232,11 @@ Shared foundations in `lib/omp/`:
 - `runner-fetch.ts` — `fetchOmpRunner`/`ensureOmpRunner`/`ompweb fetch-omp`: downloads `ompweb-omp-<platform>` from the fork
   release this build pins (`downloadRunner`), checks it against that release's `ompweb-omp.sha256` and writes it atomically; a
   release without the asset fails naming it. The web server and the daemon run it in the background at start when the runner
-  is missing. There are no runner npm packages. "Update omp" takes the same download and checks from the newest fork release
+  is missing, and `resolveOmpBin` nudges it again on a runtime miss — once per disappearance (a resolve hit re-arms it), so a
+  runner deleted or moved after the process started comes back without a restart instead of failing every spawn until one. A
+  daemon whose spawn hits the missing runner also drops its `ompVersion` claim (the next hello says "omp missing" rather than
+  the stale version) and runs the same fetch-and-read loop, re-announcing with `omp_version` when the runner returns.
+  There are no runner npm packages. "Update omp" takes the same download and checks from the newest fork release
   whose `ompweb-omp.json` names `RUNNER_PROTOCOL` and that attaches this platform's runner and the checksum listing
   (`findRunnerRelease`: releases read newest first, 100 a page up to `RELEASE_PAGE_CAP` pages, each tag's protocol asked once;
   `latestOmpRunnerRelease` caches the answer 5 min). `installOmpRunner` stages the download in a fresh `.staging-*` directory

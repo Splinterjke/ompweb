@@ -2,7 +2,7 @@ import { lstatSync, realpathSync, mkdirSync, watch } from "node:fs";
 import { access, constants } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { getOmpVersion } from "../omp/omp-cli";
+import { getOmpVersion, OMP_NOT_FOUND } from "../omp/omp-cli";
 import { getAgentDir, getSessionsDir } from "../omp/paths";
 import { ProjectPathError } from "../project-registry";
 import { isValidSessionId } from "../session-file-references-core";
@@ -168,7 +168,20 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
         if (launch.credentialsServer === undefined) throw new HostOpError(409, "cluster_config_failed", "A cluster session must start through the web server that shares its configuration");
         await config.ensure(launch.configVersion, launch.credentialsServer);
       }
-      const spawned = await localHost.spawnRpc({ ...launch, cwd: resolved.cwd }, null, { env });
+      let spawned: Awaited<ReturnType<typeof localHost.spawnRpc>>;
+      try {
+        spawned = await localHost.spawnRpc({ ...launch, cwd: resolved.cwd }, null, { env });
+      } catch (error) {
+        // The runner vanished after this daemon started (deleted, or moved to a layout the pinned fetch no longer
+        // writes). The hello would go on claiming the old version while every session fails opaquely: stop claiming
+        // it, and run the fetch-and-read loop that brings it back and re-announces it to every linked server.
+        if (error instanceof Error && error.message === OMP_NOT_FOUND && ompVersion !== null) {
+          ompVersion = null;
+          log("the omp binary is gone; reporting omp-missing until the runner is fetched back and its version re-read");
+          void refreshOmpVersion();
+        }
+        throw error;
+      }
       return { ...spawned, fellBack: resolved.fellBack || spawned.fellBack };
     },
     prepareLaunch: launch => {
