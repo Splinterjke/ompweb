@@ -108,6 +108,7 @@ const MESSAGE_TIME_FORMAT_STORAGE_KEY = "omp-web:message-time-format";
 const PANELS_SWAPPED_STORAGE_KEY = "omp-web:panels-swapped";
 const GIT_STATS_PLACEMENT_STORAGE_KEY = "omp-web:git-stats-placement";
 const WORKSPACE_GIT_GRAPH_STORAGE_KEY = "omp-web:workspace-git-graph-button";
+const WORKSPACE_BUTTONS_MODE_STORAGE_KEY = "omp-web:workspace-buttons-mode";
 const HUB_BAR_LAYOUT_STORAGE_KEY = "omp-web:hub-bar-layout";
 const LIVE_STATUS_PLACEMENT_STORAGE_KEY = "omp-web:live-status-placement";
 const HUB_BARS_VISIBLE_STORAGE_KEY = "omp-web:hub-bars-visible";
@@ -118,6 +119,10 @@ export type GitStatsPlacement = "inline" | "second" | "hidden";
 /** The GitGraph button on a sidebar workspace row: shown for folders that answer
  *  they are a Git repository (default), shown for every workspace, or never. */
 export type WorkspaceGitGraphButton = "auto" | "always" | "hidden";
+/** The action buttons on a sidebar workspace row (GitGraph, New session, Pin,
+ *  More actions): revealed while the row is hovered (default, like the session
+ *  rows' actions), or always visible. Devices without hover always show them. */
+export type WorkspaceButtonsMode = "hover" | "always";
 export type HubBarLayout = "stack" | "row";
 export type LiveStatusPlacement = "bar" | "inline";
 export type ComposerAccentBg = "off" | "dimmed" | "themed";
@@ -411,6 +416,17 @@ export function AppShell({ appName }: { appName: string }) {
       return "auto";
     }
   });
+  // The workspace row's buttons (GitGraph / New session / Pin / More actions):
+  // hidden until the row is hovered (the CSS hook on <html data-workspace-buttons-mode>),
+  // or always shown - the pick for touch devices and anyone who prefers visible chrome.
+  const [workspaceButtonsMode, setWorkspaceButtonsMode] = useState<WorkspaceButtonsMode>(() => {
+    if (typeof window === "undefined") return "hover";
+    try {
+      return window.localStorage.getItem(WORKSPACE_BUTTONS_MODE_STORAGE_KEY) === "always" ? "always" : "hover";
+    } catch {
+      return "hover";
+    }
+  });
   // Context info ring placement on phone screen sizes (Interface & Behavior
   // select): the ring portals to the top bar (default, port of upstream
   // 3c1e8449), stays in the composer like desktop, or is hidden entirely.
@@ -617,6 +633,9 @@ export function AppShell({ appName }: { appName: string }) {
   useEffect(() => {
     document.documentElement.dataset.toolOutputCap = String(toolOutputCapEnabled);
   }, [toolOutputCapEnabled]);
+  useEffect(() => {
+    document.documentElement.dataset.workspaceButtonsMode = workspaceButtonsMode;
+  }, [workspaceButtonsMode]);
   const handleToolCallsDefaultCollapsedChange = useCallback((collapsed: boolean) => {
     setToolCallsDefaultCollapsed(collapsed);
     try {
@@ -711,6 +730,14 @@ export function AppShell({ appName }: { appName: string }) {
     setWorkspaceGitGraphButton(mode);
     try {
       window.localStorage.setItem(WORKSPACE_GIT_GRAPH_STORAGE_KEY, mode);
+    } catch {
+      // The preference still applies for this page load.
+    }
+  }, []);
+  const handleWorkspaceButtonsModeChange = useCallback((mode: WorkspaceButtonsMode) => {
+    setWorkspaceButtonsMode(mode);
+    try {
+      window.localStorage.setItem(WORKSPACE_BUTTONS_MODE_STORAGE_KEY, mode);
     } catch {
       // The preference still applies for this page load.
     }
@@ -3666,6 +3693,8 @@ export function AppShell({ appName }: { appName: string }) {
         onGitStatsPlacementChange={handleGitStatsPlacementChange}
         workspaceGitGraphButton={workspaceGitGraphButton}
         onWorkspaceGitGraphButtonChange={handleWorkspaceGitGraphButtonChange}
+        workspaceButtonsMode={workspaceButtonsMode}
+        onWorkspaceButtonsModeChange={handleWorkspaceButtonsModeChange}
         contextRingMobile={contextRingMobile}
         onContextRingMobileChange={handleContextRingMobileChange}
         hubBarLayout={hubBarLayout}

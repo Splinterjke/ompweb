@@ -4236,41 +4236,9 @@ export function ProjectRow({
           )}
         </div>
         <div style={{ flex: 1 }} />
-        {/* Open GitGraph for this workspace (matches the top-panel GitGraph
-            button). "auto" hides it only when the host ANSWERS that the folder
-            is not a Git repository; a probe that could not be answered leaves
-            the button in place, disabled and naming the reason, because an
-            offline host or an unauthorized folder is not a statement about Git.
-            The Interface & Behavior setting can also pin it on or remove it. */}
-        {workspaceGitGraphButton !== "hidden" && (workspaceGitGraphButton === "always" || gitWorkspace.isRepository === true || gitWorkspace.unavailable) && (() => {
-          const blocked = workspaceGitGraphButton === "auto" && gitWorkspace.unavailable;
-          return (
-            <Tooltip content={blocked ? t("appShell.githubStatusUnavailable") : t("appShell.githubStatus")}>
-              <button
-                type="button"
-                className="sidebar-project-action"
-                onClick={blocked ? undefined : () => onOpenGitGraph?.(project.path)}
-                aria-label={t("appShell.githubStatus")}
-                aria-disabled={blocked || undefined}
-                style={{ display: "flex", alignItems: "center", justifyContent: "center", width: 24, height: 24, padding: 0, border: "none", borderRadius: "var(--radius-control)", background: "transparent", color: "var(--text-dim)", cursor: blocked ? "default" : "pointer", opacity: blocked ? 0.5 : 1, lineHeight: 0, transition: SIDEBAR_BUTTON_TRANSITION }}
-              >
-                <GitBranch size={13} strokeWidth={2} aria-hidden="true" />
-              </button>
-            </Tooltip>
-          );
-        })()}
-        {/* Start a new session in this project (replaces Quick scripts). */}
-        <Tooltip content={t("sessionSidebar.newSessionIn", { cwd: project.path })}>
-          <button
-            type="button"
-            className="sidebar-project-action"
-            onClick={() => onNewSession?.(project)}
-            aria-label={t("sessionSidebar.newSessionIn", { cwd: project.path })}
-            style={{ display: "flex", alignItems: "center", justifyContent: "center", width: 24, height: 24, padding: 0, border: "none", borderRadius: "var(--radius-control)", background: "transparent", color: "var(--text-dim)", cursor: "pointer", lineHeight: 0, transition: SIDEBAR_BUTTON_TRANSITION }}
-          >
-            <Plus size={13} strokeWidth={2} aria-hidden="true" />
-          </button>
-        </Tooltip>
+        {/* The workspace's session activity dot leads the action cluster - it is
+            a status, not a button, and it stays where it always was when the
+            Interface & Behavior setting hides the buttons until hover. */}
         {hasActivity && (
           <Tooltip content={t("projects.activity", { running: activity?.running ?? 0, unread: activity?.unread ?? 0, exited: activity?.exited ?? 0 })}>
             <span
@@ -4279,7 +4247,7 @@ export function ProjectRow({
             data-running={(activity?.running ?? 0) > 0 ? "true" : "false"}
             role="status"
             aria-live="polite"
-            style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 11, height: 11, margin: "0 2px 0 0", flexShrink: 0, lineHeight: 0 }}
+            style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 11, height: 11, margin: "0 4px 0 0", flexShrink: 0, lineHeight: 0 }}
           >
             {(activity?.exited ?? 0) > 0 ? (
               <ExitedSessionIndicator title={t("projects.exited", { count: activity?.exited ?? 0 })} size={11} />
@@ -4298,6 +4266,41 @@ export function ProjectRow({
           </span>
           </Tooltip>
         )}
+        {/* Open GitGraph for this workspace (matches the top-panel GitGraph
+            button). "auto" hides it only when the host ANSWERS that the folder
+            is not a Git repository; a probe that could not be answered leaves
+            the button in place, disabled and naming the reason, because an
+            offline host or an unauthorized folder is not a statement about Git.
+            The Interface & Behavior setting can also pin it on or remove it. */}
+        {workspaceGitGraphButton !== "hidden" && (workspaceGitGraphButton === "always" || gitWorkspace.isRepository === true || gitWorkspace.unavailable) && (() => {
+          const blocked = workspaceGitGraphButton === "auto" && gitWorkspace.unavailable;
+          return (
+            <Tooltip content={blocked ? t("appShell.githubStatusUnavailable") : t("appShell.githubStatus")}>
+              <button
+                type="button"
+                className="sidebar-project-action sidebar-project-button"
+                onClick={blocked ? undefined : () => onOpenGitGraph?.(project.path)}
+                aria-label={t("appShell.githubStatus")}
+                aria-disabled={blocked || undefined}
+                style={{ display: "flex", alignItems: "center", justifyContent: "center", width: 24, height: 24, padding: 0, border: "none", borderRadius: "var(--radius-control)", background: "transparent", color: "var(--text-dim)", cursor: blocked ? "default" : "pointer", opacity: blocked ? 0.5 : 1, lineHeight: 0, transition: SIDEBAR_BUTTON_TRANSITION }}
+              >
+                <GitBranch size={13} strokeWidth={2} aria-hidden="true" />
+              </button>
+            </Tooltip>
+          );
+        })()}
+        {/* Start a new session in this project (replaces Quick scripts). */}
+        <Tooltip content={t("sessionSidebar.newSessionIn", { cwd: project.path })}>
+          <button
+            type="button"
+            className="sidebar-project-action sidebar-project-button"
+            onClick={() => onNewSession?.(project)}
+            aria-label={t("sessionSidebar.newSessionIn", { cwd: project.path })}
+            style={{ display: "flex", alignItems: "center", justifyContent: "center", width: 24, height: 24, padding: 0, border: "none", borderRadius: "var(--radius-control)", background: "transparent", color: "var(--text-dim)", cursor: "pointer", lineHeight: 0, transition: SIDEBAR_BUTTON_TRANSITION }}
+          >
+            <Plus size={13} strokeWidth={2} aria-hidden="true" />
+          </button>
+        </Tooltip>
         <div
           style={{
             display: "flex",
@@ -4309,7 +4312,7 @@ export function ProjectRow({
           {pinnable && (
             <button
               type="button"
-              className="sidebar-project-action"
+              className="sidebar-project-action sidebar-project-button"
               onClick={() => void onTogglePin(project)}
               aria-label={t("projects.pin", { name: label })}
               title={pinned ? t("projects.unpin", { name: label }) : t("projects.pin", { name: label })}
@@ -4323,7 +4326,7 @@ export function ProjectRow({
             <button
             type="button"
             ref={actionButtonRef}
-            className="sidebar-project-action"
+            className="sidebar-project-action sidebar-project-button"
             onClick={() => {
               if (actionMenuOpen) setArchiveSubmenuOpen(false);
               setActionMenuOpen((open) => !open);
@@ -5493,7 +5496,7 @@ export const SessionItem = memo(function SessionItem({
                   <ExitedSessionIndicator title={formatExitedSessionNotice(exited)} size={12} />
                 ) : isUnread ? <UnreadSessionIndicator size={11} /> : isRecentlyCompleted ? <RecentlyCompletedIndicator size={12} /> : null)}
                 {relativeTime && <Tooltip content={new Date(session.modified).toLocaleString(locale)}>
-                  <span style={{ whiteSpace: "nowrap", color: isSelected ? "var(--accent)" : "var(--text-dim)", fontSize: "calc(10px * var(--ui-font-scale-sm, 1))", fontVariantNumeric: "tabular-nums" }}>{relativeTime}</span>
+                  <span style={{ minWidth: "calc(30px * var(--ui-font-scale-sm, 1))", whiteSpace: "nowrap", textAlign: "right", color: isSelected ? "var(--accent)" : "var(--text-dim)", fontSize: "calc(10px * var(--ui-font-scale-sm, 1))", fontVariantNumeric: "tabular-nums" }}>{relativeTime}</span>
                 </Tooltip>}
                 {pinned && (
                   <span role="img" title={t("sessionSidebar.pinnedSessions")} aria-label={t("sessionSidebar.pinnedSessions")} style={{ display: "inline-flex", alignItems: "center", flexShrink: 0, color: "var(--accent)" }}>
