@@ -90,6 +90,7 @@ export function SessionTabs({ tabs, selectedId, onSelect, onClose }: {
       style={{
         display: "flex", alignItems: "stretch", gap: 4,
         padding: "6px 12px 0", overflowX: "auto", flexShrink: 0,
+        borderBottom: "1px solid var(--border)",
       }}
     >
       {visible.map((tab) => {

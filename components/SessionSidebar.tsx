@@ -5480,6 +5480,11 @@ export const SessionItem = memo(function SessionItem({
           {hasChildren && <Tooltip content={collapsed ? t("sessionSidebar.expandForks") : t("sessionSidebar.collapseForks")}>
             <button className="session-item-icon-button" onClick={(event) => { event.stopPropagation(); onToggleCollapse?.(); }} aria-label={collapsed ? t("sessionSidebar.expandForks") : t("sessionSidebar.collapseForks")} aria-expanded={!collapsed} style={{ display: "flex", alignItems: "center", justifyContent: "center", width: 24, height: 24, padding: 0, flexShrink: 0, border: "none", background: "none", color: "var(--text-dim)", cursor: "pointer", transform: collapsed ? "rotate(-90deg)" : "none", transition: "transform var(--dur-fast) var(--ease-out-warm)" }}><ChevronDown size={12} strokeWidth={1.8} aria-hidden="true" /></button>
           </Tooltip>}
+          {onTogglePin && (
+            <button type="button" className="session-item-pin-button" onClick={(event) => { event.stopPropagation(); onTogglePin(!pinned); }} title={pinned ? t("sessionSidebar.unpin") : t("sessionSidebar.pin")} aria-label={pinned ? t("sessionSidebar.unpin") : t("sessionSidebar.pin")} aria-pressed={pinned} style={{ alignItems: "center", justifyContent: "center", padding: 0, lineHeight: 0, border: "none", borderRadius: "var(--radius-control)", background: "transparent", cursor: "pointer" }}>
+              <Pin size={13} strokeWidth={2} fill={pinned ? "currentColor" : "none"} aria-hidden="true" />
+            </button>
+          )}
           <div style={{ display: "flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
             <div style={{ position: "relative", display: "flex", alignItems: "center", justifyContent: "flex-end", width: 64, height: 24, flexShrink: 0 }}>
               <div aria-hidden={showActions} style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 2, width: "100%", whiteSpace: "nowrap", opacity: showActions ? 0 : 1, visibility: showActions ? "hidden" : "visible", transition: "opacity var(--dur-fast) var(--ease-out-warm), visibility var(--dur-fast) var(--ease-out-warm)" }}>
@@ -5496,7 +5501,7 @@ export const SessionItem = memo(function SessionItem({
                   </span>
                 )}
               </div>
-              <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "flex-end", opacity: showActions ? 1 : 0, visibility: showActions ? "visible" : "hidden", transition: "opacity var(--dur-fast) var(--ease-out-warm), visibility var(--dur-fast) var(--ease-out-warm)" }}>
+              <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 2, opacity: showActions ? 1 : 0, visibility: showActions ? "visible" : "hidden", transition: "opacity var(--dur-fast) var(--ease-out-warm), visibility var(--dur-fast) var(--ease-out-warm)" }}>
                 <Tooltip content={t("projects.actions")}>
                   <button type="button" ref={menuButtonRef} className="session-item-icon-button" onClick={(event) => { event.stopPropagation(); setMenuPoint(null); setActionMenuOpen((open) => !open); }} aria-label={t("projects.actions")} aria-expanded={actionMenuOpen} style={{ display: "flex", alignItems: "center", justifyContent: "center", width: 24, height: 24, padding: 0, lineHeight: 0, border: "none", borderRadius: "var(--radius-control)", background: actionMenuOpen ? "var(--bg-selected)" : "transparent", color: actionMenuOpen ? "var(--text)" : "var(--text-dim)", cursor: "pointer" }}>
                   <MoreHorizontal size={14} strokeWidth={2} aria-hidden="true" />
@@ -5517,11 +5522,6 @@ export const SessionItem = memo(function SessionItem({
                   <button type="button" role="menuitem" data-menu-shortcut="d" aria-keyshortcuts="D" className="sidebar-menu-item" onClick={(event) => { event.stopPropagation(); setActionMenuOpen(false); setConfirmDelete(true); }} style={{ display: "block", width: "100%", padding: "6px 9px", border: "none", borderRadius: 6, background: "transparent", color: "var(--status-error)", cursor: "pointer", textAlign: "left", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))" }}><span>{t("sessionSidebar.delete")}</span><kbd style={{ float: "right", marginLeft: 16, color: "var(--text-dim)", fontFamily: "inherit" }}>D</kbd></button>
                 </SidebarPortalMenu>
               </div>
-              {onTogglePin && (
-                <button type="button" className="session-item-pin-button" onClick={(event) => { event.stopPropagation(); onTogglePin(!pinned); }} title={pinned ? t("sessionSidebar.unpin") : t("sessionSidebar.pin")} aria-label={pinned ? t("sessionSidebar.unpin") : t("sessionSidebar.pin")} aria-pressed={pinned} style={{ alignItems: "center", justifyContent: "center", padding: 0, lineHeight: 0, border: "none", borderRadius: "var(--radius-control)", background: "transparent", cursor: "pointer" }}>
-                  <Pin size={13} strokeWidth={2} fill={pinned ? "currentColor" : "none"} aria-hidden="true" />
-                </button>
-              )}
             </div>
           </div>
         </>

@@ -827,6 +827,11 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   // Full-screen editing surface for long prompts; shares the composer's draft
   // value, so closing it (or sending from it) keeps the same text.
   const [editorFullscreen, setEditorFullscreen] = useState(false);
+  // The fullscreen overlay leaves the open desktop sidebar visible: its left
+  // edge is the sidebar's right edge, measured when the editor opens (the
+  // modal blocks resizing meanwhile). On phones the sidebar is a drawer, so
+  // the overlay covers the whole viewport.
+  const [editorFullscreenLeft, setEditorFullscreenLeft] = useState(0);
   // The ring portals to its placement target: the AppShell top-bar mount on
   // phones with the "Context ring (mobile)" setting on "topbar", otherwise
   // the composer's own anchor (desktop always; phones on "composer"). On
@@ -2604,8 +2609,6 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   // banner while the session is known to run restricted.
   const activeToolPreset = sessionToolPreset ?? toolPreset ?? "full";
   const toolPresetKnown = sessionToolPreset != null || isNewSession === true;
-  const activeToolCount = getToolPresetToolCount(activeToolPreset);
-  const toolsetBadgeLabel = `tools: ${activeToolPreset}${activeToolCount === null ? "" : ` (${activeToolCount})`}`;
   const restrictedToolPreset = toolPresetKnown && activeToolPreset !== "full" ? activeToolPreset : null;
   const thinkingDisabled = isStreaming || !!thinkingLevelDisabled;
   const autoOptionLabel = useDraftThinkingDefault ? t("chatInput.thinkingAuto") : t("chatInput.reasoningAuto");
@@ -2617,6 +2620,14 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     }
     if (configuredThinkingLevel) return t("chatInput.reasoningFixed", { level: configuredThinkingLevel });
     if (observedThinkingLevel) return t("chatInput.reasoningLevel", { level: observedThinkingLevel });
+    return t("chatInput.reasoningUnknown");
+  })();
+  // The toolbar button shows only the level word — the "Fixed:"/"Level:"
+  // prefixes live in the tooltip, the aria label and the popover footer.
+  const thinkingButtonLabel = (() => {
+    if (configuredThinkingLevel === "auto") return autoOptionLabel;
+    if (configuredThinkingLevel) return configuredThinkingLevel;
+    if (observedThinkingLevel) return observedThinkingLevel;
     return t("chatInput.reasoningUnknown");
   })();
   const thinkingLevelOptions = React.useMemo(
@@ -4022,7 +4033,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                   {configuredThinkingLevel ? <ThinkingGlyph level={configuredThinkingLevel} /> : (
                     <span className="composer-thinking-glyph" aria-hidden="true"><Brain /></span>
                   )}
-                  <span className="composer-thinking-label" style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", textTransform: "capitalize" }}>{thinkingDisplayLabel}</span>
+                  <span className="composer-thinking-label" style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", textTransform: "capitalize" }}>{thinkingButtonLabel}</span>
                   <ChevronDown size={12} strokeWidth={1.8} style={{ flexShrink: 0, opacity: 0.7, transform: thinkingDropdownOpen ? "rotate(180deg)" : "none", transition: "transform var(--dur-fast) var(--ease-out-warm)" }} aria-hidden="true" />
                 </button>
                 </Tooltip>
@@ -4033,7 +4044,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                     role="menu"
                     style={{
                       position: "absolute", bottom: "calc(100% + 6px)", left: 0,
-                      zIndex: 100, width: 190, maxWidth: "calc(100vw - 32px)",
+                      zIndex: 100, width: 260, maxWidth: "calc(100vw - 32px)",
                     }}
                   >
                     <div className="picker-panel-header">
@@ -4068,8 +4079,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                       })}
                     </div>
                     <div className="picker-panel-footer">
-                      <span>{t("chatInput.appliesNextPrompt")}</span>
-                      <span style={{ fontWeight: 600, color: "var(--text-muted)", textTransform: "capitalize" }}>{thinkingDisplayLabel}</span>
+                      <span style={{ whiteSpace: "nowrap" }}>{t("chatInput.appliesNextPrompt")}</span>
+                      <span style={{ fontWeight: 600, color: "var(--text-muted)", textTransform: "capitalize", whiteSpace: "nowrap" }}>{thinkingDisplayLabel}</span>
                     </div>
                   </div>
                 )}
@@ -4173,42 +4184,6 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                 <Zap size={14} strokeWidth={2} fill="currentColor" aria-hidden="true" />
               </button>
               </Tooltip>
-            )}
-
-            {/* Active toolset badge (#356 item 2): what this session runs
-                with, next to the model/context gauge. Select it to change
-                the preset (applies to new sessions). */}
-            {onToolPresetChange && (
-              <button
-                type="button"
-                onClick={() => { setPlusMenuOpen(true); setPlusExpanded("tools"); }}
-                title={toolPresetKnown
-                  ? t("chatInput.toolsetBadgeTitle", { preset: activeToolPreset })
-                  : t("chatInput.toolsetBadgeTitleUnknown", { preset: activeToolPreset })}
-                aria-label={toolPresetKnown
-                  ? t("chatInput.toolsetBadgeTitle", { preset: activeToolPreset })
-                  : t("chatInput.toolsetBadgeTitleUnknown", { preset: activeToolPreset })}
-                className="ui-focus-ring"
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  height: 28,
-                  padding: "0 8px",
-                  flexShrink: 0,
-                  background: restrictedToolPreset ? "color-mix(in srgb, var(--status-warning) 12%, transparent)" : "none",
-                  border: restrictedToolPreset ? "1px solid var(--border)" : "1px solid var(--border)",
-                  borderRadius: 7,
-                  color: restrictedToolPreset ? "var(--status-warning)" : "var(--text-muted)",
-                  cursor: "pointer",
-                  fontSize: 11.5,
-                  fontFamily: "var(--font-mono)",
-                  fontWeight: 600,
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {toolsetBadgeLabel}
-              </button>
             )}
 
             {/* The ring's composer anchor: hidden while the ring portals to
@@ -4397,12 +4372,18 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
             {/* Full-screen editor for long prompts */}
             <button
               type="button"
-              onClick={() => setEditorFullscreen(true)}
+              onClick={() => {
+                const shell = document.querySelector(".sidebar-shell");
+                const right = !isMobile && shell ? shell.getBoundingClientRect().right : 0;
+                setEditorFullscreenLeft(right > 0 ? Math.round(right) : 0);
+                setEditorFullscreen(true);
+              }}
               title={t("chatInput.expandEditor")}
               aria-label={t("chatInput.expandEditor")}
               style={{
                 display: "flex", alignItems: "center", justifyContent: "center",
                 width: 28, height: 28, padding: 0,
+                marginRight: 6,
                 background: "none",
                 border: "none",
                 borderRadius: 7,
@@ -4569,7 +4550,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
           aria-label={t("chatInput.fullscreenEditor")}
           aria-modal="true"
           style={{
-            position: "fixed", inset: 0, zIndex: 100,
+            position: "fixed", top: 0, right: 0, bottom: 0, left: editorFullscreenLeft,
+            zIndex: 100,
             display: "flex", flexDirection: "column",
             background: "var(--bg)", padding: "16px",
           }}

@@ -2390,8 +2390,9 @@ stored `omp-web:submit-during-run` choice overrides it.
   (unread, running, waiting for input, recently completed) as workspace rows.
   While a search or the running filter is active, pinned sessions stay in their
   workspaces so results read as one ranked list. Pin/Unpin is one click on the
-  row (`.session-item-pin-button`, shown in place of the timestamp on hover or
-  keyboard focus, pointer devices only) and sits first in the session context
+  row (`.session-item-pin-button`, a static row flex item just left of the
+  time/menu slot, revealed on hover or keyboard focus, pointer devices only) and
+  sits first in the session context
   menu (shortcut P); waiting-for-input and unsent-draft marks stay beside the title.
 - Session rows drag (`SESSION_DRAG_TYPE`, the id; never `text/plain`, so a row
   does not drop as text into the composer) onto the Pinned group: a pinned row

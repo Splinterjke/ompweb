@@ -369,6 +369,59 @@ const CommittedTranscript = memo(function CommittedTranscript({
   const groupRoRef = useRef<ResizeObserver | null>(null);
   const onLayoutChangedRef = useRef(onLayoutChanged);
   onLayoutChangedRef.current = onLayoutChanged;
+  // Large height corrections glided, not snapped. A measurement landing on a
+  // mounted group changes the virtual spacers and with them the scroll height
+  // — the browser's scroll anchoring keeps the content still, so the whole
+  // delta lands on the scrollbar thumb. On long transcripts the first frame
+  // after a mount corrected several thousand px at once: the thumb visibly
+  // kicked (the "juddering scrollbar"). Applying such a delta over a few
+  // frames keeps the content exactly as stable (anchoring compensates every
+  // frame) and turns the thumb kick into a short glide.
+  const HEIGHT_GLIDE_PX = 400;
+  const heightTargetsRef = useRef(new Map<number, number>());
+  const heightGlideRafRef = useRef<number | null>(null);
+  const runHeightGlide = useCallback(() => {
+    heightGlideRafRef.current = null;
+    const targets = heightTargetsRef.current;
+    if (targets.size === 0) return;
+    let changed = false;
+    for (const [groupIdx, target] of [...targets]) {
+      const current = layoutRef.current.height(groupIdx);
+      const delta = target - current;
+      if (!Number.isFinite(delta) || Math.abs(delta) < 1) {
+        targets.delete(groupIdx);
+        continue;
+      }
+      const step = Math.max(40, Math.ceil(Math.abs(delta) / 10));
+      const next = delta > 0 ? Math.min(target, current + step) : Math.max(target, current - step);
+      layoutRef.current.measure(groupIdx, next);
+      changed = true;
+      if (next === target) targets.delete(groupIdx);
+    }
+    if (changed) {
+      onLayoutChangedRef.current?.();
+      if (targets.size > 0 && heightGlideRafRef.current === null) {
+        heightGlideRafRef.current = typeof requestAnimationFrame === "function"
+          ? requestAnimationFrame(runHeightGlide)
+          : window.setTimeout(runHeightGlide, 16);
+      }
+    }
+  }, []);
+  const scheduleHeightGlide = useCallback(() => {
+    if (heightGlideRafRef.current === null) {
+      heightGlideRafRef.current = typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame(runHeightGlide)
+        : window.setTimeout(runHeightGlide, 16);
+    }
+  }, [runHeightGlide]);
+  // A rebuilt cache has its own anchors and seeds; targets of the old one
+  // must not leak into it.
+  useEffect(() => {
+    heightTargetsRef.current.clear();
+  }, [layout]);
+  useEffect(() => () => {
+    heightTargetsRef.current.clear();
+  }, []);
 
   const flushMeasurements = useCallback(() => {
     measureRafRef.current = null;
@@ -391,14 +444,22 @@ const CommittedTranscript = memo(function CommittedTranscript({
         }
         height = el.offsetHeight;
       }
-      const delta = layoutRef.current.measure(groupIdx, height);
-      if (delta !== 0) {
-        changed = true;
+      const delta = height - layoutRef.current.height(groupIdx);
+      if (Math.abs(delta) > HEIGHT_GLIDE_PX) {
+        // Big correction: glide the thumb (see HEIGHT_GLIDE_PX above). A
+        // fresher measurement replaces the running target.
+        heightTargetsRef.current.set(groupIdx, height);
+      } else {
+        heightTargetsRef.current.delete(groupIdx);
+        if (layoutRef.current.measure(groupIdx, height) !== 0) {
+          changed = true;
+        }
       }
     }
     pendingHeights.clear();
+    if (heightTargetsRef.current.size > 0) scheduleHeightGlide();
     if (changed) onLayoutChangedRef.current?.();
-  }, []);
+  }, [scheduleHeightGlide]);
 
   const scheduleMeasurement = useCallback(() => {
     if (measureRafRef.current === null) {
@@ -569,9 +630,23 @@ const CommittedTranscript = memo(function CommittedTranscript({
   const virtualKeyPrefix = sessionId ?? "new-session";
   const windowGroups: ReactNode[] = [];
   for (let g = win.startGroup; g < win.endGroup; g++) {
+    // Reserve the group's cached height while it is not settled (unmeasured,
+    // or a glide target is still running): the mounted DOM then occupies
+    // exactly what the spacers account for, so a group entering the window
+    // cannot inflate the scroll document by its estimate error — the
+    // document height only ever moves through the cache, and large
+    // corrections glide. The inner div keeps the natural box for the
+    // ResizeObserver while the clamped wrapper clips it.
+    const settled = layout.isMeasured(g) && !heightTargetsRef.current.has(g);
     windowGroups.push(
-      <div key={virtualKeyPrefix + "-vg-" + (entryIds[groups[g].userIdx] ?? g)} data-vg={g} data-committed="true" ref={attachGroupRef(g)}>
-        {renderGroup(groups[g], g)}
+      <div
+        key={virtualKeyPrefix + "-vg-" + (entryIds[groups[g].userIdx] ?? g)}
+        data-committed="true"
+        style={settled ? undefined : { height: layout.height(g), overflow: "hidden" }}
+      >
+        <div data-vg={g} ref={attachGroupRef(g)}>
+          {renderGroup(groups[g], g)}
+        </div>
       </div>,
     );
   }

@@ -32,13 +32,39 @@ export interface GroupEstimator {
 }
 
 /** Default per-group estimate used before the group is measured. */
+// Height model fitted against the real renderer (1280px desktop): a row's
+// pitch is ~58px (bubble padding + margins) plus ~16px per wrapped line at
+// 100% font scale, wrapping at ~84 chars for the user bubble and ~122 for
+// assistant markdown. Tool calls, tool results and thinking fold into the
+// "Process details" rows, so they cost one short line each, not their text.
+// The old model charged the folded activity's full text at ~2.9 px/char — a
+// systematic 2-4x overestimate on tool-heavy turns. Every measurement that
+// landed above the viewport then shrank the scroll height by hundreds of px,
+// and the browser's scroll anchoring turned each shrink into a
+// scrollbar-thumb kick while the reader scrolled.
+const ROW_PITCH = 58;
+const LINE_HEIGHT = 16;
+const IMAGE_HEIGHT = 220;
+const FOLDED_BLOCK = 14;
+
+function estimateTextLines(role: string | undefined, textChars: number): number {
+  const charsPerLine = role === "user" ? 84 : 122;
+  return Math.max(1, Math.ceil(textChars / charsPerLine));
+}
+
 export function estimateGroupHeight(group: ChatGroup, messages: unknown[]): number {
-  let textChars = 0;
-  let images = 0;
+  let total = 0;
   for (let i = group.startIdx; i < group.endIdx; i++) {
-    const msg = messages[i] as { content?: unknown } | undefined;
-      const content = msg?.content;
-    if (typeof content === "string") {
+    const msg = messages[i] as { role?: string; content?: unknown } | undefined;
+    const role = msg?.role;
+    const content = msg?.content;
+    let textChars = 0;
+    let images = 0;
+    let folded = 0;
+    if (role === "toolResult") {
+      // Its content folds into the activity row; the row itself is one line.
+      folded += 1;
+    } else if (typeof content === "string") {
       textChars += content.length;
     } else if (Array.isArray(content)) {
       for (const block of content as Array<{ type?: string; text?: string }>) {
@@ -47,12 +73,18 @@ export function estimateGroupHeight(group: ChatGroup, messages: unknown[]): numb
           textChars += Number.isFinite(length) ? length : 0;
         }
         else if (block.type === "image") images += 1;
+        else if (block.type === "toolCall" || block.type === "thinking") folded += 1;
       }
     }
+    const lines = estimateTextLines(role, textChars);
+    const hasText = textChars > 0 || images > 0;
+    const estimate = role === "toolResult"
+      ? FOLDED_BLOCK
+      : (hasText || folded === 0 ? ROW_PITCH + lines * LINE_HEIGHT : 0)
+        + images * IMAGE_HEIGHT + folded * FOLDED_BLOCK;
+    total += Number.isFinite(estimate) && estimate > 0 ? estimate : ROW_PITCH;
   }
-  const count = group.endIdx - group.startIdx;
-  const estimate = count * 52 + (textChars / 55) * 19 + images * 220 + 24;
-  return Number.isFinite(estimate) && estimate >= 0 ? estimate : count * 52 + 24;
+  return total > 0 ? total : ROW_PITCH;
 }
 
 /**

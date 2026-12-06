@@ -7,12 +7,12 @@ import { ChatInput } from "./ChatInput.tsx";
 
 window.matchMedia = globalThis.matchMedia;
 
-for (const [configuredThinkingLevel, observedThinkingLevel, label] of [
-  ["auto", "low", "Auto (this turn: low)"],
-  ["auto", undefined, "Auto"],
-  ["low", "low", "Fixed: low"],
-  [undefined, "low", "Level: low"],
-  [undefined, undefined, "Thinking level"],
+for (const [configuredThinkingLevel, observedThinkingLevel, label, ariaLabel] of [
+  ["auto", "low", "Auto", "Auto (this turn: low)"],
+  ["auto", undefined, "Auto", "Auto"],
+  ["low", "low", "low", "Fixed: low"],
+  [undefined, "low", "low", "Level: low"],
+  [undefined, undefined, "Thinking level", "Thinking level"],
 ]) {
   test(`reasoning picker: ${label}`, (t) => {
     t.after(cleanup);
@@ -26,7 +26,7 @@ for (const [configuredThinkingLevel, observedThinkingLevel, label] of [
       assert.ok(trigger.querySelector('.composer-thinking-glyph[aria-hidden="true"] svg'), "compact picker needs a neutral glyph");
     }
     assert.equal(trigger.textContent, label);
-    assert.ok(trigger.getAttribute("aria-label").endsWith(label));
+    assert.ok(trigger.getAttribute("aria-label").endsWith(ariaLabel));
     fireEvent.click(trigger);
     assert.deepEqual(view.queryAllByRole("menuitemradio", { checked: true }).map(row => row.textContent),
       configuredThinkingLevel ? [configuredThinkingLevel === "auto" ? "Auto" : configuredThinkingLevel] : []);
@@ -44,9 +44,9 @@ for (const locked of ["thinkingLevelDisabled", "isStreaming"]) {
 }
 
 for (const [mode, observed, useDraftThinkingDefault, label, selected] of [
-  ["medium", "low", false, "Fixed: medium", "medium → low"],
-  ["auto", "low", false, "Auto (this turn: low)", "Auto"],
-  [undefined, "low", false, "Level: low", undefined],
+  ["medium", "low", false, "medium", "medium → low"],
+  ["auto", "low", false, "Auto", "Auto"],
+  [undefined, "low", false, "low", undefined],
   ["auto", undefined, true, "Use omp default", "Use omp default"],
 ]) {
   test(`model mapping and draft semantics: ${label}`, (t) => {

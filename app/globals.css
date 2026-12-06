@@ -2628,17 +2628,19 @@ html[data-touch-targets="accessible"] .shell-run-header {
   min-width: 24px;
   position: relative;
 }
-/* The row's pin toggle sits where the timestamp is and shows on hover or
-   keyboard focus, so pinning is one click (as in Codex). Touch rows have no
-   hover and keep Pin in the row menu. */
+/* The row's pin toggle shows on hover or keyboard focus (as in Codex), in
+   the actions layer left of the ⋯ menu button, so pinning is one click.
+   Touch rows have no hover and keep Pin in the row menu. */
 .session-item-pin-button {
+  /* A static row flex item directly left of the time/menu slot (never
+   * absolutely positioned — an overlap with the menu button was the
+   * complaint), revealed on hover/keyboard focus. */
   display: none;
-  position: absolute;
-  top: 50%;
-  right: 0;
+  align-items: center;
+  justify-content: center;
   width: 24px;
   height: 24px;
-  transform: translateY(-50%);
+  flex-shrink: 0;
   color: var(--text-dim);
 }
 .session-item-pin-button[aria-pressed="true"] {
