@@ -4,6 +4,7 @@ import { useId } from "react";
 import { useI18n } from "@/lib/i18n";
 import type { NativeSettings, TinyModelDevice, TinyModelDtype } from "@/lib/omp/settings-config";
 import { ToggleSwitch } from "./ui/field";
+import { ThemedSelect } from "./ui/primitives";
 
 interface Props {
   settings: NativeSettings;
@@ -244,26 +245,28 @@ export function NativeExtrasSetting({ settings, loading = false, error = null, o
             <span style={cardTitleStyle}>{t("settingsConfig.sessionTitlesCard")}</span>
             <label style={fieldLabelStyle}>
               {t("settingsConfig.titleGenerator")}
-              <select
+              <ThemedSelect
                 value={settings.title?.generator ?? "fork"}
-                onChange={(e) => onPatchSection("title", { generator: e.target.value as "fork" | "tiny" })}
+                onChange={(nextValue) => onPatchSection("title", { generator: nextValue as "fork" | "tiny" })}
                 style={inputStyle}
-              >
-                <option value="fork">{t("settingsConfig.titleGeneratorFork")}</option>
-                <option value="tiny">{t("settingsConfig.titleGeneratorTiny")}</option>
-              </select>
+                options={[
+                  { value: "fork", label: t("settingsConfig.titleGeneratorFork") },
+                  { value: "tiny", label: t("settingsConfig.titleGeneratorTiny") },
+                ]}
+              />
             </label>
             <label style={fieldLabelStyle}>
               {t("settingsConfig.titleIcons")}
-              <select
+              <ThemedSelect
                 value={settings.title?.icons ?? "nf+emoji"}
-                onChange={(e) => onPatchSection("title", { icons: e.target.value as "nf+emoji" | "emoji" | "boring" })}
+                onChange={(nextValue) => onPatchSection("title", { icons: nextValue as "nf+emoji" | "emoji" | "boring" })}
                 style={inputStyle}
-              >
-                <option value="nf+emoji">{t("settingsConfig.titleIconsNfEmoji")}</option>
-                <option value="emoji">{t("settingsConfig.titleIconsEmoji")}</option>
-                <option value="boring">{t("settingsConfig.titleIconsBoring")}</option>
-              </select>
+                options={[
+                  { value: "nf+emoji", label: t("settingsConfig.titleIconsNfEmoji") },
+                  { value: "emoji", label: t("settingsConfig.titleIconsEmoji") },
+                  { value: "boring", label: t("settingsConfig.titleIconsBoring") },
+                ]}
+              />
             </label>
             <SwitchRow
               label={t("settingsConfig.titleRefreshOnReplan")}
@@ -280,27 +283,21 @@ export function NativeExtrasSetting({ settings, loading = false, error = null, o
             <p style={{ margin: 0, color: "var(--text-muted)", fontSize: "calc(12px * var(--ui-font-scale-lg, 1))" }}>{t("settingsConfig.tinyModelCardDesc")}</p>
             <label style={fieldLabelStyle}>
               {t("settingsConfig.tinyModelDevice")}
-              <select
+              <ThemedSelect
                 value={settings.providers?.tinyModelDevice ?? "default"}
-                onChange={(e) => onPatchSection("providers", { tinyModelDevice: e.target.value as TinyModelDevice })}
+                onChange={(nextValue) => onPatchSection("providers", { tinyModelDevice: nextValue as TinyModelDevice })}
                 style={inputStyle}
-              >
-                {TINY_DEVICE_OPTIONS.map((option) => (
-                  <option key={option.value} value={option.value}>{option.label}</option>
-                ))}
-              </select>
+                options={TINY_DEVICE_OPTIONS}
+              />
             </label>
             <label style={fieldLabelStyle}>
               {t("settingsConfig.tinyModelDtype")}
-              <select
+              <ThemedSelect
                 value={settings.providers?.tinyModelDtype ?? "default"}
-                onChange={(e) => onPatchSection("providers", { tinyModelDtype: e.target.value as TinyModelDtype })}
+                onChange={(nextValue) => onPatchSection("providers", { tinyModelDtype: nextValue as TinyModelDtype })}
                 style={inputStyle}
-              >
-                {TINY_DTYPE_OPTIONS.map((option) => (
-                  <option key={option.value} value={option.value}>{option.label}</option>
-                ))}
-              </select>
+                options={TINY_DTYPE_OPTIONS}
+              />
             </label>
           </div>
 
@@ -331,15 +328,16 @@ export function NativeExtrasSetting({ settings, loading = false, error = null, o
             </label>
             <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: "calc(12px * var(--ui-font-scale-lg, 1))", color: "var(--text-muted)" }}>
               {t("settingsConfig.cacheWarming")}
-              <select
+              <ThemedSelect
                 value={settings.providers?.cacheWarming ?? "idle"}
-                onChange={(e) => onPatchSection("providers", { cacheWarming: e.target.value as "off" | "streaming" | "idle" })}
+                onChange={(nextValue) => onPatchSection("providers", { cacheWarming: nextValue as "off" | "streaming" | "idle" })}
                 style={inputStyle}
-              >
-                <option value="off">{t("settingsConfig.cacheWarmingOff")}</option>
-                <option value="streaming">{t("settingsConfig.cacheWarmingStreaming")}</option>
-                <option value="idle">{t("settingsConfig.cacheWarmingIdle")}</option>
-              </select>
+                options={[
+                  { value: "off", label: t("settingsConfig.cacheWarmingOff") },
+                  { value: "streaming", label: t("settingsConfig.cacheWarmingStreaming") },
+                  { value: "idle", label: t("settingsConfig.cacheWarmingIdle") },
+                ]}
+              />
             </label>
             <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: "calc(12px * var(--ui-font-scale-lg, 1))", color: "var(--text-muted)" }}>
               {t("settingsConfig.editMode")}

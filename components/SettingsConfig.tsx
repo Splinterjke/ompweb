@@ -112,12 +112,6 @@ const nativeSelectStyle = {
   cursor: "pointer",
 } as const;
 
-const nativeOptionStyle = {
-  background: "var(--bg-panel)",
-  color: "var(--text)",
-  fontFamily: "inherit",
-} as const;
-
 const nativeInputStyle = {
   minHeight: 32,
   width: "100%",
@@ -1726,14 +1720,15 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                     <ToggleSwitch checked={messageActionsVisible} onChange={(next) => onMessageActionsVisibleChange?.(next)} />
                   </NativeSetting>
                   <NativeSetting searchId="message-time-format" label={t("settingsConfig.timeFormat")} description={t("settingsConfig.timeFormatDesc")} scope="UI">
-                    <select
+                    <ThemedSelect
                       style={nativeSelectStyle}
                       value={messageTimeFormat}
-                      onChange={(event) => onMessageTimeFormatChange?.(event.target.value as "24h" | "ampm")}
-                    >
-                      <option value="24h" style={nativeOptionStyle}>{t("settingsConfig.timeFormat24h")}</option>
-                      <option value="ampm" style={nativeOptionStyle}>{t("settingsConfig.timeFormatAmPm")}</option>
-                    </select>
+                      onChange={(nextValue) => onMessageTimeFormatChange?.(nextValue as "24h" | "ampm")}
+                      options={[
+                        { value: "24h", label: t("settingsConfig.timeFormat24h") },
+                        { value: "ampm", label: t("settingsConfig.timeFormatAmPm") },
+                      ]}
+                    />
                   </NativeSetting>
                 </SettingsSubsection>
 
@@ -1745,17 +1740,18 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                     />
                   </NativeSetting>
                   <NativeSetting searchId="thinking-display-mode" label={t("settingsConfig.thinkingDisplayMode")} description={t("settingsConfig.thinkingDisplayModeDesc")} scope="UI">
-                    <select
+                    <ThemedSelect
                       style={nativeSelectStyle}
                       value={thinkingDisplayMode}
-                      onChange={(event) => {
-                        onThinkingDisplayModeChange?.(event.target.value as "auto" | "collapsed" | "expanded");
+                      onChange={(nextValue) => {
+                        onThinkingDisplayModeChange?.(nextValue as "auto" | "collapsed" | "expanded");
                       }}
-                    >
-                      <option value="auto" style={nativeOptionStyle}>{t("settingsConfig.thinkingModeAuto")}</option>
-                      <option value="collapsed" style={nativeOptionStyle}>{t("settingsConfig.thinkingModeCollapsed")}</option>
-                      <option value="expanded" style={nativeOptionStyle}>{t("settingsConfig.thinkingModeExpanded")}</option>
-                    </select>
+                      options={[
+                        { value: "auto", label: t("settingsConfig.thinkingModeAuto") },
+                        { value: "collapsed", label: t("settingsConfig.thinkingModeCollapsed") },
+                        { value: "expanded", label: t("settingsConfig.thinkingModeExpanded") },
+                      ]}
+                    />
                   </NativeSetting>
                   <NativeSetting searchId="thinking-auto-follow" label={t("settingsConfig.thinkingAutoFollow")} description={t("settingsConfig.thinkingAutoFollowDesc")} scope="UI">
                     <ToggleSwitch checked={thinkingAutoFollowEnabled} onChange={(next) => onThinkingAutoFollowChange?.(next)} />
@@ -1764,33 +1760,35 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
 
                 <SettingsSubsection isMobile={isMobile} title={t("settingsConfig.sectionComposer")} description={t("settingsConfig.sectionComposerDesc")}>
                   <NativeSetting searchId="message-during-active-run" label={t("settingsConfig.messageDuringActiveRun")} description={t("settingsConfig.messageDuringActiveRunDesc")} scope="UI">
-                    <select
+                    <ThemedSelect
                       style={nativeSelectStyle}
                       value={submitBehavior}
-                      onChange={(event) => {
-                        const next = event.target.value as SubmitDuringRunBehavior;
+                      onChange={(nextValue) => {
+                        const next = nextValue as SubmitDuringRunBehavior;
                         setSubmitDuringRunBehavior(next);
                         setSubmitBehavior(next);
                       }}
-                    >
-                      <option value="steer" style={nativeOptionStyle}>{t("settingsConfig.steerCurrentRun")}</option>
-                      <option value="queue" style={nativeOptionStyle}>{t("settingsConfig.queueFollowUp")}</option>
-                    </select>
+                      options={[
+                        { value: "steer", label: t("settingsConfig.steerCurrentRun") },
+                        { value: "queue", label: t("settingsConfig.queueFollowUp") },
+                      ]}
+                    />
                   </NativeSetting>
                   <NativeSetting searchId="word-completion" label={t("settingsConfig.wordCompletion")} description={t("settingsConfig.wordCompletionDesc")} scope="UI">
-                    <select
+                    <ThemedSelect
                       style={nativeSelectStyle}
                       value={wordCompletion}
-                      onChange={(event) => {
-                        const next = event.target.value as WordCompletionMode;
+                      onChange={(nextValue) => {
+                        const next = nextValue as WordCompletionMode;
                         setWordCompletionMode(next);
                         setWordCompletion(next);
                       }}
-                    >
-                      <option value="auto" style={nativeOptionStyle}>{t("settingsConfig.wordCompletionAuto")}</option>
-                      <option value="on" style={nativeOptionStyle}>{t("settingsConfig.wordCompletionOn")}</option>
-                      <option value="off" style={nativeOptionStyle}>{t("settingsConfig.wordCompletionOff")}</option>
-                    </select>
+                      options={[
+                        { value: "auto", label: t("settingsConfig.wordCompletionAuto") },
+                        { value: "on", label: t("settingsConfig.wordCompletionOn") },
+                        { value: "off", label: t("settingsConfig.wordCompletionOff") },
+                      ]}
+                    />
                   </NativeSetting>
                   <NativeSetting searchId="hub-bar-visibility" label={t("settingsConfig.hubBarVisibility")} description={t("settingsConfig.hubBarVisibilityDesc")} scope="UI">
                     <div style={{ display: "flex", flexWrap: "wrap", gap: "6px 14px" }}>
@@ -1827,29 +1825,31 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                     <ToggleSwitch checked={sessionInfoButtonVisible} onChange={(next) => onSessionInfoButtonChange?.(next)} />
                   </NativeSetting>
                   <NativeSetting searchId="context-ring-mobile" label={t("settingsConfig.contextRingMobile")} description={t("settingsConfig.contextRingMobileDesc")} scope="UI">
-                    <select
+                    <ThemedSelect
                       style={nativeSelectStyle}
                       value={contextRingMobile}
-                      onChange={(event) => onContextRingMobileChange?.(event.target.value as ContextRingMobilePlacement)}
-                    >
-                      <option value="composer" style={nativeOptionStyle}>{t("settingsConfig.contextRingComposer")}</option>
-                      <option value="topbar" style={nativeOptionStyle}>{t("settingsConfig.contextRingTopbar")}</option>
-                      <option value="hidden" style={nativeOptionStyle}>{t("settingsConfig.contextRingHidden")}</option>
-                    </select>
+                      onChange={(nextValue) => onContextRingMobileChange?.(nextValue as ContextRingMobilePlacement)}
+                      options={[
+                        { value: "composer", label: t("settingsConfig.contextRingComposer") },
+                        { value: "topbar", label: t("settingsConfig.contextRingTopbar") },
+                        { value: "hidden", label: t("settingsConfig.contextRingHidden") },
+                      ]}
+                    />
                   </NativeSetting>
                   <NativeSetting searchId="jump-to-bottom-button" label={t("settingsConfig.jumpToBottomButton")} description={t("settingsConfig.jumpToBottomButtonDesc")} scope="UI">
                     <ToggleSwitch checked={showJumpToBottomButton} onChange={(next) => onShowJumpToBottomButtonChange?.(next)} />
                   </NativeSetting>
                   <NativeSetting searchId="composer-accent-bg" label={t("settingsConfig.composerAccentBg")} description={t("settingsConfig.composerAccentBgDesc")} scope="UI">
-                    <select
+                    <ThemedSelect
                       style={nativeSelectStyle}
                       value={composerAccentBg}
-                      onChange={(event) => onComposerAccentBgChange?.(event.target.value as ComposerAccentBg)}
-                    >
-                      <option value="off" style={nativeOptionStyle}>{t("settingsConfig.composerAccentBgOff")}</option>
-                      <option value="dimmed" style={nativeOptionStyle}>{t("settingsConfig.composerAccentBgDimmed")}</option>
-                      <option value="themed" style={nativeOptionStyle}>{t("settingsConfig.composerAccentBgThemed")}</option>
-                    </select>
+                      onChange={(nextValue) => onComposerAccentBgChange?.(nextValue as ComposerAccentBg)}
+                      options={[
+                        { value: "off", label: t("settingsConfig.composerAccentBgOff") },
+                        { value: "dimmed", label: t("settingsConfig.composerAccentBgDimmed") },
+                        { value: "themed", label: t("settingsConfig.composerAccentBgThemed") },
+                      ]}
+                    />
                   </NativeSetting>
                 </SettingsSubsection>
 
@@ -1914,36 +1914,39 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                     <ToggleSwitch checked={panelsSwapped} onChange={(next) => onPanelsSwappedChange?.(next)} />
                   </NativeSetting>
                   <NativeSetting searchId="session-git-stats" label={t("settingsConfig.sessionGitStats")} description={t("settingsConfig.sessionGitStatsDesc")} scope="UI">
-                    <select
+                    <ThemedSelect
                       style={nativeSelectStyle}
                       value={gitStatsPlacement}
-                      onChange={(event) => onGitStatsPlacementChange?.(event.target.value as GitStatsPlacement)}
-                    >
-                      <option value="inline" style={nativeOptionStyle}>{t("settingsConfig.gitStatsInline")}</option>
-                      <option value="second" style={nativeOptionStyle}>{t("settingsConfig.gitStatsSecondLine")}</option>
-                      <option value="hidden" style={nativeOptionStyle}>{t("settingsConfig.gitStatsHidden")}</option>
-                    </select>
+                      onChange={(nextValue) => onGitStatsPlacementChange?.(nextValue as GitStatsPlacement)}
+                      options={[
+                        { value: "inline", label: t("settingsConfig.gitStatsInline") },
+                        { value: "second", label: t("settingsConfig.gitStatsSecondLine") },
+                        { value: "hidden", label: t("settingsConfig.gitStatsHidden") },
+                      ]}
+                    />
                   </NativeSetting>
                   <NativeSetting searchId="workspace-git-graph-button" label={t("settingsConfig.workspaceGitGraphButton")} description={t("settingsConfig.workspaceGitGraphButtonDesc")} scope="UI">
-                    <select
+                    <ThemedSelect
                       style={nativeSelectStyle}
                       value={workspaceGitGraphButton}
-                      onChange={(event) => onWorkspaceGitGraphButtonChange?.(event.target.value as WorkspaceGitGraphButton)}
-                    >
-                      <option value="auto" style={nativeOptionStyle}>{t("settingsConfig.workspaceGitGraphAuto")}</option>
-                      <option value="always" style={nativeOptionStyle}>{t("settingsConfig.workspaceGitGraphAlways")}</option>
-                      <option value="hidden" style={nativeOptionStyle}>{t("settingsConfig.workspaceGitGraphHidden")}</option>
-                    </select>
+                      onChange={(nextValue) => onWorkspaceGitGraphButtonChange?.(nextValue as WorkspaceGitGraphButton)}
+                      options={[
+                        { value: "auto", label: t("settingsConfig.workspaceGitGraphAuto") },
+                        { value: "always", label: t("settingsConfig.workspaceGitGraphAlways") },
+                        { value: "hidden", label: t("settingsConfig.workspaceGitGraphHidden") },
+                      ]}
+                    />
                   </NativeSetting>
                   <NativeSetting searchId="workspace-buttons-mode" label={t("settingsConfig.workspaceButtonsMode")} description={t("settingsConfig.workspaceButtonsModeDesc")} scope="UI">
-                    <select
+                    <ThemedSelect
                       style={nativeSelectStyle}
                       value={workspaceButtonsMode}
-                      onChange={(event) => onWorkspaceButtonsModeChange?.(event.target.value as WorkspaceButtonsMode)}
-                    >
-                      <option value="hover" style={nativeOptionStyle}>{t("settingsConfig.workspaceButtonsHover")}</option>
-                      <option value="always" style={nativeOptionStyle}>{t("settingsConfig.workspaceButtonsAlways")}</option>
-                    </select>
+                      onChange={(nextValue) => onWorkspaceButtonsModeChange?.(nextValue as WorkspaceButtonsMode)}
+                      options={[
+                        { value: "hover", label: t("settingsConfig.workspaceButtonsHover") },
+                        { value: "always", label: t("settingsConfig.workspaceButtonsAlways") },
+                      ]}
+                    />
                   </NativeSetting>
                   <NativeSetting searchId="recent-runs-limit" label={t("settingsConfig.recentRunsLimit")} description={t("settingsConfig.recentRunsLimitDesc")} scope="UI">
                     <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -1993,16 +1996,17 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                     <NativeSetting searchId="chat-border-beam" label="Chat Border Beam" description="Clockwise beam along the input border while responding" scope="UI">
                       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                         {motionPrefs.enabled && motionPrefs.chatBorderBeam && (
-                          <select
+                          <ThemedSelect
                             style={nativeSelectStyle}
                             value={motionPrefs.beamSpeed}
-                            onChange={(e) => setMotionPrefs({ beamSpeed: Number(e.target.value) })}
-                          >
-                            <option value={8} style={nativeOptionStyle}>Slow (8.0s)</option>
-                            <option value={5.5} style={nativeOptionStyle}>Slower (5.5s)</option>
-                            <option value={3.8} style={nativeOptionStyle}>Default (3.8s)</option>
-                            <option value={2.2} style={nativeOptionStyle}>Fast (2.2s)</option>
-                          </select>
+                            onChange={(nextValue) => setMotionPrefs({ beamSpeed: Number(nextValue) })}
+                            options={[
+                              { value: 8, label: "Slow (8.0s)" },
+                              { value: 5.5, label: "Slower (5.5s)" },
+                              { value: 3.8, label: "Default (3.8s)" },
+                              { value: 2.2, label: "Fast (2.2s)" },
+                            ]}
+                          />
                         )}
                         <ToggleSwitch
                           checked={motionPrefs.enabled && motionPrefs.chatBorderBeam}
@@ -2194,21 +2198,22 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                       />
                     </NativeSetting>
                     <NativeSetting searchId="compaction-threshold" label={t("settingsConfig.compactionThreshold")} description={t("settingsConfig.compactionThresholdDesc")} scope="Native OMP">
-                      <select
+                      <ThemedSelect
                         style={nativeSelectStyle}
                         value={String(nativeSettings?.compaction?.thresholdPercent ?? -1)}
                         aria-label={t("settingsConfig.compactionThreshold")}
-                        onChange={(e) => patchSection("compaction", { thresholdPercent: Number(e.target.value) })}
-                      >
-                        <option value={-1} style={nativeOptionStyle}>{t("settingsConfig.compactionThresholdDefault")}</option>
-                        <option value={50} style={nativeOptionStyle}>50%</option>
-                        <option value={70} style={nativeOptionStyle}>70%</option>
-                        <option value={80} style={nativeOptionStyle}>80%</option>
-                        <option value={85} style={nativeOptionStyle}>85%</option>
-                        <option value={90} style={nativeOptionStyle}>90%</option>
-                        <option value={95} style={nativeOptionStyle}>95%</option>
-                        <option value={98} style={nativeOptionStyle}>98%</option>
-                      </select>
+                        onChange={(nextValue) => patchSection("compaction", { thresholdPercent: Number(nextValue) })}
+                        options={[
+                          { value: -1, label: t("settingsConfig.compactionThresholdDefault") },
+                          { value: 50, label: "50%" },
+                          { value: 70, label: "70%" },
+                          { value: 80, label: "80%" },
+                          { value: 85, label: "85%" },
+                          { value: 90, label: "90%" },
+                          { value: 95, label: "95%" },
+                          { value: 98, label: "98%" },
+                        ]}
+                      />
                     </NativeSetting>
                     <NativeSetting searchId="compact-mid-turn" label={t("settingsConfig.compactMidTurn")} description={t("settingsConfig.compactMidTurnDesc")} scope="Native OMP">
                       <ToggleSwitch

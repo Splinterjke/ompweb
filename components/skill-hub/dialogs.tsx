@@ -6,6 +6,7 @@
 import { useEffect, type ReactNode } from 'react'
 import type { CollectionGroup, SkillTag } from '@/lib/skill-hub/protocol'
 import { tt } from './helpers'
+import { ThemedSelect } from '../ui/primitives'
 import { groupNamesOf } from './grouping'
 import css from './panel.module.css'
 
@@ -131,10 +132,10 @@ export function BranchChoiceDialog(props: {
     <DialogShell onClose={onCancel}>
       <h3 className={css.dialogTitle}>{tt('market.branchTitle')}</h3>
       <p className={css.dialogText}>{tt('market.branchHint')}</p>
-      <select className={css.select + ' ' + css.dialogSelect} value={choice.selected}
-        onChange={(event) => { onSelect(event.target.value) }}>
-        {choice.branches.map((branch) => <option key={branch} value={branch}>{branch}</option>)}
-      </select>
+      <ThemedSelect className={css.select + ' ' + css.dialogSelect} value={choice.selected}
+        onChange={(nextValue) => { onSelect(nextValue) }}
+        options={choice.branches.map((branch) => ({ value: branch, label: branch }))}
+      />
       <div className={css.dialogActions}>
         <button type="button" className={css.button} onClick={onCancel}>{tt('form.cancel')}</button>
         <button type="button" className={css.button + ' ' + css.primary} disabled={busy} onClick={onConfirm}>{tt('market.branchConfirm')}</button>
@@ -162,19 +163,19 @@ export function VersionChoiceDialog(props: {
           {choice.releases.length > 0 ? (
             <>
               <p className={css.dialogText} style={{ marginBottom: 4 }}>{tt('market.versionReleases')}</p>
-              <select className={css.select + ' ' + css.dialogSelect} value={choice.releases.includes(choice.selected) ? choice.selected : choice.releases[0]}
-                onChange={(event) => { onSelect(event.target.value); onCustom('') }}>
-                {choice.releases.map((tag) => <option key={tag} value={tag}>{tag}</option>)}
-              </select>
+              <ThemedSelect className={css.select + ' ' + css.dialogSelect} value={choice.releases.includes(choice.selected) ? choice.selected : choice.releases[0]}
+                onChange={(nextValue) => { onSelect(nextValue); onCustom('') }}
+                options={choice.releases.map((tag) => ({ value: tag, label: tag }))}
+              />
             </>
           ) : null}
           {choice.branches.length > 0 ? (
             <>
               <p className={css.dialogText} style={{ marginBottom: 4 }}>{tt('market.versionBranches')}</p>
-              <select className={css.select + ' ' + css.dialogSelect} value={choice.branches.includes(choice.selected) ? choice.selected : choice.branches[0]}
-                onChange={(event) => { onSelect(event.target.value); onCustom('') }}>
-                {choice.branches.map((branch) => <option key={branch} value={branch}>{branch}</option>)}
-              </select>
+              <ThemedSelect className={css.select + ' ' + css.dialogSelect} value={choice.branches.includes(choice.selected) ? choice.selected : choice.branches[0]}
+                onChange={(nextValue) => { onSelect(nextValue); onCustom('') }}
+                options={choice.branches.map((branch) => ({ value: branch, label: branch }))}
+              />
             </>
           ) : null}
           <p className={css.dialogText} style={{ marginBottom: 4 }}>{tt('market.versionCustom')}</p>

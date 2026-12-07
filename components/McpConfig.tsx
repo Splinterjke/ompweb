@@ -1,5 +1,5 @@
 "use client";
-import { Tooltip } from "./ui/primitives";
+import { ThemedSelect, Tooltip } from "./ui/primitives";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -631,7 +631,7 @@ export function McpConfig({ cwd, sessionId, liveOnly = false }: { cwd: string | 
             {t("mcpConfig.serverManagement")}
           </strong>
           <Tooltip content={t("mcpConfig.workspaceScopeHint")}>
-            <select
+            <ThemedSelect
             style={{
               marginLeft: "auto",
               flexShrink: 0,
@@ -646,22 +646,18 @@ export function McpConfig({ cwd, sessionId, liveOnly = false }: { cwd: string | 
               outline: "none",
             }}
             value={activeCwd ?? ""}
-            onChange={(e) => {
-              const value = e.target.value;
-              const next = value === "" ? null : value;
+            onChange={(nextValue) => {
+              const next = nextValue === "" ? null : nextValue;
               setSelected(null);
               add();
               if (next !== activeCwd) setActiveCwd(next);
               else void load();
             }}
-          >
-            <option value="">{t("mcpConfig.userLevelShort")}</option>
-            {workspaces.map((w) => (
-              <option key={w.cwd} value={w.cwd}>
-                {w.name}
-              </option>
-            ))}
-          </select>
+            options={[
+              { value: "", label: t("mcpConfig.userLevelShort") },
+              ...workspaces.map((w) => ({ value: w.cwd, label: w.name })),
+            ]}
+          />
           </Tooltip>
           {path && (
             <code style={{ flex: 1, minWidth: 0, color: "var(--text-dim)", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -859,15 +855,16 @@ export function McpConfig({ cwd, sessionId, liveOnly = false }: { cwd: string | 
                 <div style={{ display: "grid", gridTemplateColumns: "120px 1fr", gap: 10 }}>
                   <div>
                     <label style={{ display: "block", color: "var(--text-muted)", fontSize: "calc(11px * var(--ui-font-scale-sm, 1))", marginBottom: 4 }}>Transport</label>
-                    <select
+                    <ThemedSelect
                       value={formType}
-                      onChange={(e) => setFormType(e.target.value as "stdio" | "http" | "sse")}
+                      onChange={(nextValue) => setFormType(nextValue as "stdio" | "http" | "sse")}
                       style={{ ...inputStyle, cursor: "pointer" }}
-                    >
-                      <option value="stdio">stdio (local command)</option>
-                      <option value="http">http (remote endpoint)</option>
-                      <option value="sse">sse (streaming endpoint)</option>
-                    </select>
+                      options={[
+                        { value: "stdio", label: "stdio (local command)" },
+                        { value: "http", label: "http (remote endpoint)" },
+                        { value: "sse", label: "sse (streaming endpoint)" },
+                      ]}
+                    />
                   </div>
                   {formType === "stdio" ? (
                     <div>

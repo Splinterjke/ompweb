@@ -1,4 +1,4 @@
-import { Tooltip } from "../ui/primitives";
+import { ThemedSelect, Tooltip } from "../ui/primitives";
 /**
  * The skill hub panel: catalog grouped by tags + source collections,
  * search and filter, per-group tri-state switches with conflict dialogs,
@@ -191,18 +191,18 @@ export function SkillHubPanel(props: SkillHubPanelProps) {
           </div>
           <div className={css.formRow}>
             <label className={css.formLabel}>{tt('form.root')}</label>
-            <select className={css.select} value={formRoot} onChange={(event) => { setFormRoot(event.target.value as WritableRoot) }}>
-              <option value="user-agents">{tt('root.user-agents')}</option>
-              <option value="user-omp">{tt('root.user-omp')}</option>
-              <option value="user-dsh">{tt('root.user-dsh')}</option>
-              <option value="user-codex">{tt('root.user-codex')}</option>
-              {workspace ? (
-                <>
-                  <option value="project-agents">{tt('root.project-agents')}</option>
-                  <option value="project-omp">{tt('root.project-omp')}</option>
-                </>
-              ) : null}
-            </select>
+            <ThemedSelect className={css.select} value={formRoot} onChange={(nextValue) => { setFormRoot(nextValue as WritableRoot) }}
+              options={[
+                { value: "user-agents", label: tt('root.user-agents') },
+                { value: "user-omp", label: tt('root.user-omp') },
+                { value: "user-dsh", label: tt('root.user-dsh') },
+                { value: "user-codex", label: tt('root.user-codex') },
+                ...(workspace ? [
+                  { value: "project-agents", label: tt('root.project-agents') },
+                  { value: "project-omp", label: tt('root.project-omp') },
+                ] : []),
+              ]}
+            />
           </div>
           {formMessage !== null ? <div className={formMessage.kind === 'error' ? css.formError : css.formSuccess}>{formMessage.text}</div> : null}
           <div className={css.buttons}>
@@ -249,25 +249,31 @@ export function SkillHubPanel(props: SkillHubPanelProps) {
                   <button type="button" className={css.segBtn + (skillView === 'flat' ? ' ' + css.segBtnActive : '')} onClick={() => { setSkillView('flat') }}>{tt('view.flat')}</button>
                   <button type="button" className={css.segBtn + (skillView === 'groups' ? ' ' + css.segBtnActive : '')} onClick={() => { setSkillView('groups') }}>{tt('view.grouped')}</button>
                 </span>
-                <select className={css.select} value={sourceFilter} onChange={(event) => { setSourceFilter(event.target.value) }}>
-                  <option value="all">{tt('filter.allSources')}</option>
-                  {sourceOptions.map((source) => {
-                    const label = source === PRIVATE_SOURCE ? tt('filter.private') : source === 'user-codex' ? tt('src.user-codex') : source === 'user-agents' ? tt('src.user-agents') : source === 'user-omp' ? tt('src.user-omp') : source === 'user-dsh' ? tt('src.user-dsh') : source;
-                    return <option key={source} value={source}>{label}</option>;
-                  })}
-                </select>
+                <ThemedSelect className={css.select} value={sourceFilter} onChange={(nextValue) => { setSourceFilter(nextValue) }}
+                  options={[
+                    { value: "all", label: tt('filter.allSources') },
+                    ...sourceOptions.map((source) => ({
+                      value: source,
+                      label: source === PRIVATE_SOURCE ? tt('filter.private') : source === 'user-codex' ? tt('src.user-codex') : source === 'user-agents' ? tt('src.user-agents') : source === 'user-omp' ? tt('src.user-omp') : source === 'user-dsh' ? tt('src.user-dsh') : source,
+                    })),
+                  ]}
+                />
               </>
             ) : null}
-            <select className={css.select} value={sortKey} onChange={(event) => { setSortKey(event.target.value as SortKey) }}>
-              <option value="name">{tt('sort.name')}</option>
-              <option value="added">{tt('sort.added')}</option>
-              <option value="uses">{tt('sort.uses')}</option>
-            </select>
-            <select className={css.select} value={hub.invocationFilter} onChange={(event) => { hub.setInvocationFilter(event.target.value as 'all' | 'model' | 'user') }}>
-              <option value="all">{tt('filter.invocationAll')}</option>
-              <option value="model">{tt('filter.modelOnly')}</option>
-              <option value="user">{tt('filter.userOnly')}</option>
-            </select>
+            <ThemedSelect className={css.select} value={sortKey} onChange={(nextValue) => { setSortKey(nextValue as SortKey) }}
+              options={[
+                { value: "name", label: tt('sort.name') },
+                { value: "added", label: tt('sort.added') },
+                { value: "uses", label: tt('sort.uses') },
+              ]}
+            />
+            <ThemedSelect className={css.select} value={hub.invocationFilter} onChange={(nextValue) => { hub.setInvocationFilter(nextValue as 'all' | 'model' | 'user') }}
+              options={[
+                { value: "all", label: tt('filter.invocationAll') },
+                { value: "model", label: tt('filter.modelOnly') },
+                { value: "user", label: tt('filter.userOnly') },
+              ]}
+            />
             <input className={css.search} value={search} onChange={(event) => { setSearch(event.target.value) }} placeholder={tt('panel.search')} />
             <button type="button" className={css.button + (editMode ? ' ' + css.primary : '')} style={{ marginLeft: 'auto' }} onClick={() => setEditMode((v) => !v)}>{editMode ? tt('panel.done') : tt('panel.edit')}</button>
           </div>

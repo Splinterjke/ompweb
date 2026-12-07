@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Bot, Braces, ChevronDown, Cpu, Database, RefreshCw, RotateCcw, Save, Search, ShieldCheck, Wrench } from "lucide-react";
+import { Bot, Braces, Cpu, Database, RefreshCw, RotateCcw, Save, Search, ShieldCheck, Wrench } from "lucide-react";
 import { useI18n } from "@/lib/i18n";
 import { createOmpwebClient } from "@/lib/client";
 import {
@@ -11,7 +11,7 @@ import {
   translateEnumOption,
   formatSettingType,
 } from "@/lib/omp/settings-descriptions-zh";
-import { Dialog, DialogContent, DialogTitle, Tooltip } from "./ui/primitives";
+import { Dialog, DialogContent, DialogTitle, ThemedSelect, Tooltip } from "./ui/primitives";
 import { toast } from "./ui/toast";
 
 const client = createOmpwebClient("legacy-http");
@@ -182,23 +182,17 @@ function NativeSettingsRow({ row, saving, onSave, onReset }: { row: NativeSettin
             <span>{row.value === true ? (isZh ? "开启 (true)" : "true") : (isZh ? "关闭 (false)" : "false")}</span>
           </label>
         ) : enumOptions.length > 0 ? (
-          <div style={{ position: "relative" }}>
-            <select
-              aria-label={row.key}
-              value={String(row.value ?? "")}
-              disabled={readOnly || saving}
-              onChange={(e) => onSave(row.key, e.target.value)}
-              style={{ width: "100%", minHeight: 32, padding: "4px 28px 4px 8px", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", background: "var(--bg)", color: "var(--text)", appearance: "none", fontSize: "calc(11.5px * var(--ui-font-scale-sm, 1))" }}
-            >
-              <option value="">{isZh ? "— 默认 / 未指定 —" : "—"}</option>
-              {enumOptions.map((option) => (
-                <option key={option} value={option}>
-                  {translateEnumOption(locale, row.key, option)}
-                </option>
-              ))}
-            </select>
-            <ChevronDown size={13} style={{ position: "absolute", right: 8, top: 9, pointerEvents: "none", color: "var(--text-dim)" }} />
-          </div>
+          <ThemedSelect
+            aria-label={row.key}
+            value={String(row.value ?? "")}
+            disabled={readOnly || saving}
+            onChange={(nextValue) => onSave(row.key, nextValue)}
+            style={{ width: "100%", minHeight: 32, padding: "4px 28px 4px 8px", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", background: "var(--bg)", color: "var(--text)", fontSize: "calc(11.5px * var(--ui-font-scale-sm, 1))" }}
+            options={[
+              { value: "", label: isZh ? "— 默认 / 未指定 —" : "—" },
+              ...enumOptions.map((option) => ({ value: option, label: translateEnumOption(locale, row.key, option) })),
+            ]}
+          />
         ) : (
           <textarea
             aria-label={row.key}

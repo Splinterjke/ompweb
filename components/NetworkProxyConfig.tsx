@@ -3,6 +3,7 @@
 import { useEffect, useState, useCallback } from "react";
 import { useI18n } from "@/lib/i18n";
 import { Network } from "lucide-react";
+import { ThemedSelect } from "./ui/primitives";
 
 interface ProxyState {
   config: { mode: "auto" | "manual" | "off"; url?: string };
@@ -91,16 +92,17 @@ export function NetworkProxyConfig() {
 
       <div style={{ display: "flex", flexDirection: "column", gap: 10, maxWidth: 520 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <select
+          <ThemedSelect
             style={SELECT_STYLE}
             value={mode}
-            onChange={(e) => setMode(e.target.value as "auto" | "manual" | "off")}
+            onChange={(nextValue) => setMode(nextValue as "auto" | "manual" | "off")}
             aria-label={t("proxy.mode")}
-          >
-            <option value="auto" style={{ background: "var(--bg)" }}>{t("proxy.modeAuto")}</option>
-            <option value="manual" style={{ background: "var(--bg)" }}>{t("proxy.modeManual")}</option>
-            <option value="off" style={{ background: "var(--bg)" }}>{t("proxy.modeOff")}</option>
-          </select>
+            options={[
+              { value: "auto", label: t("proxy.modeAuto") },
+              { value: "manual", label: t("proxy.modeManual") },
+              { value: "off", label: t("proxy.modeOff") },
+            ]}
+          />
           {mode === "manual" && (
             <input
               type="text"
