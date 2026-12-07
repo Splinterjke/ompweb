@@ -4413,7 +4413,11 @@ export function ProjectRow({
           aria-expanded={isExpanded}
           style={{
             display: "flex", alignItems: "center", justifyContent: "center",
-            width: 22, height: 26, padding: 0, flexShrink: 0,
+            // 26px box with 4px left padding: the chevron stays at the same x,
+            // while the padding shifts the buttons sitting left of it (the pin)
+            // onto the session rows' indicator column (measured: pin center x
+            // 198 -> 194, identical to the checkmark/indicator center).
+            width: 26, height: 26, padding: "0 0 0 4px", flexShrink: 0,
             background: "none", border: "none",
             color: "var(--text-dim)", cursor: "pointer", lineHeight: 0,
             borderRadius: "var(--radius-control)",

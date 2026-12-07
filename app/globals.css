@@ -2726,6 +2726,7 @@ html[data-touch-targets="accessible"] .shell-run-header {
   .sidebar-project-toggle {
     width: 40px !important;
     height: 40px !important;
+    padding: 0 !important;
   }
   .sidebar-new-session {
     height: 44px !important;
