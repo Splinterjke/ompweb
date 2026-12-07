@@ -38,8 +38,14 @@ export const ThemedSelect = forwardRef<HTMLButtonElement, ThemedSelectProps>(fun
         <BaseSelect.Value className="themed-select-value" />
         <ChevronDown className="themed-select-chevron" size={14} strokeWidth={1.8} aria-hidden="true" />
       </BaseSelect.Trigger>
-      {/* Nonzero bounds let the positioner measure both axes of Interface Scale. */}
-      <BaseSelect.Portal style={{ position: "relative", height: 1, zIndex: 1100 }}>
+      {/* Nonzero bounds let the positioner measure both axes of Interface Scale.
+          The host must be FIXED: anchor/absolutely-positioned descendants take
+          their containing block from this box, and a relative host at the foot
+          of <body> would make every open menu stretch the document's scroll
+          area (the page visibly resized behind the open menu). A fixed host is
+          pinned to the viewport origin, contributes no scroll overflow, and
+          keeps the popup's viewport-space coordinates exact. */}
+      <BaseSelect.Portal style={{ position: "fixed", top: 0, left: 0, width: 2, height: 1, zIndex: 1100 }}>
         <BaseSelect.Positioner className="themed-select-positioner" sideOffset={6} align="start" alignItemWithTrigger={false}>
           <BaseSelect.Popup className="themed-select-popup">
             <BaseSelect.List className="themed-select-list">
