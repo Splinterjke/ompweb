@@ -2584,7 +2584,7 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
 
             {/* OMP NATIVE SETTINGS TAB (schema-driven, via omp CLI) */}
             {currentTab === "native" && (
-              <div className="settings-panel-inner" role="tabpanel" id="settings-panel-native" aria-labelledby="settings-tab-native" style={{ display: "flex", flexDirection: "column" }}>
+              <div className="settings-panel-inner" role="tabpanel" id="settings-panel-native" aria-labelledby="settings-tab-native" style={{ display: "flex", flexDirection: "column", flex: "1 1 0", minHeight: 0 }}>
                 <NativeSettingsPanel onOpenStandalone={() => setNativeWindowOpen(true)} />
                 {nativeWindowOpen && <NativeSettingsPanel standalone onClose={() => setNativeWindowOpen(false)} />}
               </div>
