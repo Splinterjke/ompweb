@@ -4413,11 +4413,11 @@ export function ProjectRow({
           aria-expanded={isExpanded}
           style={{
             display: "flex", alignItems: "center", justifyContent: "center",
-            // 26px box with 4px left padding: the chevron stays at the same x,
-            // while the padding shifts the buttons sitting left of it (the pin)
-            // onto the session rows' indicator column (measured: pin center x
-            // 198 -> 194, identical to the checkmark/indicator center).
-            width: 26, height: 26, padding: "0 0 0 4px", flexShrink: 0,
+            // 30px box (same width as the session rows' time box) with 10px
+            // left padding: the chevron stays about at its old x, and the pin
+            // button left of it lands on the column left of the 30px slot —
+            // the column the session rows' indicator/checkmark occupies.
+            width: 30, height: 26, padding: "0 0 0 10px", flexShrink: 0,
             background: "none", border: "none",
             color: "var(--text-dim)", cursor: "pointer", lineHeight: 0,
             borderRadius: "var(--radius-control)",
