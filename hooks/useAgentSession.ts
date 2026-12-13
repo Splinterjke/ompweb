@@ -835,6 +835,45 @@ function reconcileConfirmedLocalOutbox(sessionId: string, localEntries: LocalOut
   return ids.length ? reconcileOutbox(sessionId, ids) : Promise.resolve();
 }
 
+// Durable record of the last failed run, keyed by session. The shelf notice
+// is a 30 s ephemera, and a failed run is what the user asks about after a
+// reload ("the session just stopped") — while the error text never reaches the
+// JSONL (omp's notice/error frames are transient). Persisted client-side only
+// (omp owns the session file) and re-shown as a dismissible card until the
+// next clean run for that session.
+const LAST_RUN_ERROR_STORAGE_KEY = "omp-web:last-run-error";
+
+export type LastRunErrorRecord = { sessionId: string; message: string; at: number };
+
+export function readLastRunErrorRecord(): LastRunErrorRecord | null {
+  try {
+    const raw = localStorage.getItem(LAST_RUN_ERROR_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LastRunErrorRecord>;
+    if (
+      typeof parsed?.sessionId !== "string" ||
+      typeof parsed?.message !== "string" ||
+      typeof parsed?.at !== "number"
+    ) return null;
+    return { sessionId: parsed.sessionId, message: parsed.message, at: parsed.at };
+  } catch {
+    return null;
+  }
+}
+
+export function writeLastRunErrorRecord(record: LastRunErrorRecord): void {
+  try {
+    localStorage.setItem(LAST_RUN_ERROR_STORAGE_KEY, JSON.stringify(record));
+  } catch { /* storage unavailable: the shelf notice already carries the failure */ }
+}
+
+export function clearLastRunErrorRecord(sid: string): void {
+  try {
+    const record = readLastRunErrorRecord();
+    if (record?.sessionId === sid) localStorage.removeItem(LAST_RUN_ERROR_STORAGE_KEY);
+  } catch { /* nothing readable to clear */ }
+}
+
 export function useAgentSession(opts: UseAgentSessionOptions) {
   const {
     session, newSessionCwd, newSessionHostId, newSessionCreationId, newSessionPoolId, newSessionProjectId, newSessionInitialization, onNewSessionInitialization, advisorDefault, onAgentEnd, onSessionCreated, onSessionForked, onSessionMoved,
@@ -1341,6 +1380,58 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // Terminal of a run that ended with no visible content and no error at all:
   // re-checked against the reloaded transcript before declaring a failed stop.
   const silentStopCheckRef = useRef<{ sessionId: string | null; runId: number } | null>(null);
+  // Silence clock: the last frame this tab received for the live run. A run
+  // whose stream goes quiet (a long silent tool, a stalled model call) looks
+  // dead in the UI; the elapsed silence is the honest aliveness signal.
+  const lastFrameAtRef = useRef(Date.now());
+  const [silentSeconds, setSilentSeconds] = useState(0);
+  // Persistent last-run-error card state (see LAST_RUN_ERROR_STORAGE_KEY).
+  const [lastRunError, setLastRunError] = useState<LastRunErrorRecord | null>(null);
+  const viewedSessionIdRef = useRef<string | null>(opts.session?.id ?? null);
+  viewedSessionIdRef.current = opts.session?.id ?? null;
+
+  const recordRunError = useCallback((sid: string | null, message: string) => {
+    if (!sid) return;
+    const record: LastRunErrorRecord = { sessionId: sid, message, at: Date.now() };
+    writeLastRunErrorRecord(record);
+    if (viewedSessionIdRef.current === sid) setLastRunError(record);
+  }, []);
+  const clearRunError = useCallback((sid: string | null) => {
+    if (!sid) return;
+    clearLastRunErrorRecord(sid);
+    setLastRunError((current) => (current && current.sessionId === sid ? null : current));
+  }, []);
+  const dismissLastRunError = useCallback(() => {
+    try {
+      localStorage.removeItem(LAST_RUN_ERROR_STORAGE_KEY);
+    } catch { /* already gone */ }
+    setLastRunError(null);
+  }, []);
+  // The card belongs to the session the tab is on; the single stored record
+  // may belong to another session's newer failure — then nothing shows here.
+  useEffect(() => {
+    const sid = opts.session?.id ?? null;
+    const record = readLastRunErrorRecord();
+    setLastRunError(record && sid && record.sessionId === sid ? record : null);
+  }, [opts.session?.id]);
+  useEffect(() => {
+    if (!agentRunning) {
+      setSilentSeconds(0);
+      return;
+    }
+    const tick = () => {
+      // An externally-held run streams no frames to this tab at all: silence
+      // would grow forever and say nothing. The external notice covers it.
+      if (externalRunningRef.current) {
+        setSilentSeconds(0);
+        return;
+      }
+      setSilentSeconds(Math.floor((Date.now() - lastFrameAtRef.current) / 1000));
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [agentRunning]);
   // Bumped on every roster clear (run end): in-flight get_subagents/history
   // responses from the finished run must not merge into the cleared (or next
   // run's) roster. The prompt runId alone is not enough — it is not
@@ -3187,6 +3278,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // in-chat message.
         if (!transcriptRepresentsRunError(messagesRef.current, quotaMessage)) addNotice({ type: "error", message: quotaMessage });
       }
+      // Durable last-run-error card, same rules as the agent_end terminal.
+      if (runError) recordRunError(sid, runError);
+      else if (quotaMessage && isQuotaLikeError(quotaMessage)) recordRunError(sid, quotaMessage);
+      else if (hadContent) clearRunError(sid);
       // The empty-stop case (no content, no error, no quota) was armed before
       // the reload; the confirmation effect judges it against fresh rows.
       runHadContentRef.current = false;
@@ -3214,7 +3309,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       dispatch({ type: "end" });
       onAgentEnd?.();
     }
-  }, [addNotice, clearLiveToolResults, loadSession, onAgentEnd, refreshSubagentHistory, resetSubagentActivityState, surfaceQuotaOnStream]);
+  }, [addNotice, clearLiveToolResults, clearRunError, loadSession, onAgentEnd, recordRunError, refreshSubagentHistory, resetSubagentActivityState, surfaceQuotaOnStream]);
 
   const waitForPromptSettlement = useCallback(async (sid: string, runId?: number) => {
     await delay(PROMPT_SETTLE_INITIAL_DELAY_MS);
@@ -3516,6 +3611,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [addNotice]);
 
   const handleAgentEvent = useCallback((event: AgentEvent) => {
+    // Every arriving frame is progress: it re-arms the silence clock.
+    lastFrameAtRef.current = Date.now();
     // Correlation (#430): a user/custom shell opened with a client id is the
     // exact message of a held row — the row already IS that message, so the
     // stream must not open a bubble for it too. The committed copy arrives on
@@ -3658,6 +3755,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           // transcript before anything is declared (effect below).
           silentStopCheckRef.current = { sessionId: endedSid, runId: endedRunId };
         }
+        // Durable last-run-error card (the shelf entry above is a 30 s
+        // ephemera): the failure must still be here after a reload.
+        if (terminalError) recordRunError(endedSid, terminalError);
+        else if (quotaMessage && isQuotaLikeError(quotaMessage)) recordRunError(endedSid, quotaMessage);
+        else if (hadContent) clearRunError(endedSid);
         // The run's error bookkeeping is consumed; agent_start re-arms it.
         runHadContentRef.current = false;
         lastQuotaErrorRef.current = null;
@@ -4272,7 +4374,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         handleExtensionUiFrame(event as unknown as UiPresentationFrame);
         break;
     }
-  }, [addNotice, applyGoal, applySkillDiagnosticsSnapshot, applyThinking, applyLiveThinking, beginAuthoritativeModelSync, catchUp, clearLiveToolResults , connectEvents, endExtensionDialog, eventCoalescer, finishPromptWithoutStream, handleExtensionUiFrame, handleHostToolCall, handleHostUriRequest, loadSession, reloadActiveSessionHistory, mergeSubagents, onAgentEnd, openExtensionDialog, reconcileAgentState, refreshGoal, refreshLiveModelState, refreshSubagentRoster, resetSubagentActivityState, applyAuthoritativeModel, setLiveToolResult, setCompacting, surfaceQuotaOnStream, updateQueuedMessages, applyQueueStateSnapshot]);
+  }, [addNotice, applyGoal, applySkillDiagnosticsSnapshot, applyThinking, applyLiveThinking, beginAuthoritativeModelSync, catchUp, clearLiveToolResults , clearRunError, connectEvents, endExtensionDialog, eventCoalescer, finishPromptWithoutStream, handleExtensionUiFrame, handleHostToolCall, handleHostUriRequest, loadSession, recordRunError, reloadActiveSessionHistory, mergeSubagents, onAgentEnd, openExtensionDialog, reconcileAgentState, refreshGoal, refreshLiveModelState, refreshSubagentRoster, resetSubagentActivityState, applyAuthoritativeModel, setLiveToolResult, setCompacting, surfaceQuotaOnStream, updateQueuedMessages, applyQueueStateSnapshot]);
   handleAgentEventRef.current = handleAgentEvent;
 
 
@@ -4353,6 +4455,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     promptDispatchPendingRef.current = true;
     promptRunIdRef.current = promptRunId;
     agentRunningRef.current = true;
+    lastFrameAtRef.current = Date.now();
     clearLiveToolResults();
     setAgentRunning(true);
     setTurnStarting(true);
@@ -5790,6 +5893,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     void connectEvents(sid);
     if (agentState.state?.isStreaming || agentState.state?.isPromptRunning) {
       agentRunningRef.current = true;
+      lastFrameAtRef.current = Date.now();
       setAgentRunning(true);
       setAgentPhase(agentState.state.isStreaming ? { kind: "waiting_model" } : { kind: "running_command" });
       dispatch({ type: "start" });
@@ -6163,10 +6267,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         silentStopCheckRef.current = null;
         // No user prompt in the transcript proves nothing; a settled tail
         // means the answer arrived after the terminal frame.
-        if (idx >= 0 && !settled) addNotice({ type: "error", message: translate("agentSession.responseFailed") });
+        if (idx >= 0 && !settled) {
+          const message = translate("agentSession.responseFailed");
+          addNotice({ type: "error", message });
+          recordRunError(silent.sessionId, message);
+        }
       }
     }
-  }, [messages, dismissNotice, addNotice]);
+  }, [messages, dismissNotice, addNotice, recordRunError]);
 
   useEffect(() => {
     setSessionStatsOverride(null);
@@ -6214,6 +6322,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     liveToolResults,
     // Subscriptions
     handleAgentEventRef,
+    // Silence clock + the persistent last-run-error card (ChatWindow).
+    silentSeconds,
+    lastRunError,
+    dismissLastRunError,
   };
 }
 

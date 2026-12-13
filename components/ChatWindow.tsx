@@ -156,6 +156,17 @@ interface Props {
   onSearchTargetHandled?: () => void;
 }
 
+// Silence clock threshold: a live run whose stream has carried no frame to
+// this tab for this many seconds shows the elapsed silence on the live status.
+export const LIVE_STATUS_SILENCE_SECONDS = 15;
+
+export function formatSilence(seconds: number): string {
+  const whole = Math.max(0, Math.floor(seconds));
+  const minutes = Math.floor(whole / 60);
+  const rest = whole % 60;
+  return minutes > 0 ? `${minutes}:${String(rest).padStart(2, "0")}` : `${rest}s`;
+}
+
 function phaseLabel(phase: AgentPhase): string {
   if (phase?.kind === "running_tools") {
     const names = phase.tools.map((tool) => tool.name);
@@ -748,6 +759,7 @@ export function ChatWindow({ session, selectedSubagentId, newSessionCwd, newSess
     handleSend, handleAbort, handleFork, handleEdit, handleModelChange, retrySession, scrollToBottom,
     handleSteer, handleFollowUp, handlePromptWithStreamingBehavior, handleAbortCompaction, handleCompact,
     heldMessages, deleteHeldMessage, retryHeldMessage,
+    silentSeconds, lastRunError, dismissLastRunError,
     handleToolPresetChange,
     removeQueuedMessage, promoteQueuedToSteer,
     handleBuiltinSlashCommand, togglePreCompactionHistory,
@@ -1570,7 +1582,14 @@ export function ChatWindow({ session, selectedSubagentId, newSessionCwd, newSess
   // phase line). Hoisted so a hub bar header row can host it whenever one
   // exists (tasks bar preferred); the standalone line is suppressed only
   // then, so the status is never hidden.
-  const liveStatusText = (isCompacting || (agentRunning && !streamState.streamingMessage && pendingToolHeaders.length === 0))
+  // Silence clock: while a run is live but no frame has arrived for
+  // LIVE_STATUS_SILENCE_SECONDS (a long silent tool, a stalled model call),
+  // the clock is appended — and shown even beside pending tool headers, where
+  // the status line was otherwise suppressed and the run read as hung.
+  const silenceNotice = agentRunning && !isCompacting && silentSeconds >= LIVE_STATUS_SILENCE_SECONDS
+    ? t("chatWindow.silentFor", { time: formatSilence(silentSeconds) })
+    : null;
+  const liveStatusBits = (isCompacting || (agentRunning && !streamState.streamingMessage && pendingToolHeaders.length === 0))
     ? [
         phaseLabel(agentPhase),
         activeSubagentCount > 0 ? tn("chatWindow.subagentCount", activeSubagentCount) : null,
@@ -1582,8 +1601,9 @@ export function ChatWindow({ session, selectedSubagentId, newSessionCwd, newSess
               total: currentTodoPhase.total,
             })
           : null,
-      ].filter(Boolean).join(" · ")
-    : null;
+      ]
+    : [];
+  const liveStatusText = [...liveStatusBits, silenceNotice].filter(Boolean).join(" · ") || null;
   // Mirrors ComposerPanels' own bar gating exactly (showTodoBar /
   // showSubagentBar) so the standalone line vanishes only when a bar
   // actually hosts the text. The "inline" live-status placement setting
@@ -1951,6 +1971,61 @@ export function ChatWindow({ session, selectedSubagentId, newSessionCwd, newSess
             {heldMessages.map((held) => (
               <HeldMessageView key={held.id} held={held} hostLabel={hostLabel} timeFormat={messageTimeFormat} onDelete={deleteHeldMessage} onRetry={retryHeldMessage} />
             ))}
+
+            {/* Durable last-run-error card: the shelf notice was long gone by
+                the time the reader returned, and the error text never reaches
+                the JSONL — this is the only answer to "why did it stop". */}
+            {lastRunError && (
+              <div
+                role="alert"
+                style={{
+                  display: "flex",
+                  alignItems: "flex-start",
+                  gap: 8,
+                  margin: "10px 0 2px",
+                  padding: "8px 8px 8px 10px",
+                  borderRadius: "var(--radius-control)",
+                  border: "1px solid color-mix(in srgb, var(--status-error) 35%, var(--border))",
+                  background: "color-mix(in srgb, var(--status-error) 7%, var(--bg))",
+                  color: "var(--text)",
+                  fontSize: "calc(12px * var(--ui-font-scale-lg, 1))",
+                  lineHeight: 1.4,
+                  maxWidth: "min(100%, 640px)",
+                  boxShadow: "var(--shadow-card)",
+                }}
+              >
+                <span
+                  style={{
+                    width: 7,
+                    height: 7,
+                    borderRadius: "50%",
+                    background: "var(--status-error)",
+                    flexShrink: 0,
+                    marginTop: 6,
+                  }}
+                />
+                <span style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }} title={new Date(lastRunError.at).toLocaleString()}>
+                  <strong style={{ fontWeight: 600 }}>{t("chatWindow.lastRunError")}</strong>{" "}
+                  {lastRunError.message}
+                </span>
+                <button
+                  type="button"
+                  onClick={dismissLastRunError}
+                  aria-label={t("chatWindow.dismissLastRunError")}
+                  style={{
+                    background: "none",
+                    border: "none",
+                    color: "var(--text-dim)",
+                    cursor: "pointer",
+                    padding: 4,
+                    display: "flex",
+                    alignItems: "center",
+                  }}
+                >
+                  <span aria-hidden style={{ fontSize: 12, lineHeight: 1 }}>×</span>
+                </button>
+              </div>
+            )}
 
             <div ref={messagesEndRef} />
             </div>
